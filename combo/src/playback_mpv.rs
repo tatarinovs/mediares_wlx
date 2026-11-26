@@ -13,7 +13,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -708,6 +708,7 @@ const OBSERVED: &[(u64, &str, c_int)] = &[
     (4, "volume", FORMAT_NONE),
     (5, "mute", FORMAT_NONE),
     (6, "eof-reached", FORMAT_FLAG),
+    (7, "hwdec-current", FORMAT_STRING),
 ];
 
 /// A frame step that shows nothing (the end of the file) stops holding back the next one.
@@ -726,6 +727,7 @@ struct Shared {
     error: AtomicU16,
     /// A frame step was sent and its frame isn't on screen yet.
     stepping: AtomicBool,
+    hwdec: Mutex<Option<String>>,
 }
 
 /// `Handle` is thread-safe by libmpv's contract.
@@ -800,6 +802,7 @@ impl MpvPlayer {
             seeking: AtomicBool::new(false),
             error: AtomicU16::new(0),
             stepping: AtomicBool::new(false),
+            hwdec: Mutex::new(None),
         });
         let events = {
             let shared = shared.clone();
@@ -867,6 +870,16 @@ impl MpvPlayer {
     }
     pub fn is_ended(&self) -> bool {
         self.get_flag("eof-reached")
+    }
+
+    pub fn decoding_mode(&self) -> Option<String> {
+        self.shared.hwdec.lock().unwrap().as_deref().map(|mode| {
+            if mode == "no" {
+                crate::i18n::tr("Software decoding").to_owned()
+            } else {
+                format!("{} ({mode})", crate::i18n::tr("Hardware decoding"))
+            }
+        })
     }
 
     /// mpv presents frames itself; this only keeps the OSD text up to date.
@@ -1230,6 +1243,17 @@ fn event_loop(api: &'static Api, handle: Handle, shared: &Shared) {
                     {
                         post(MF_MEDIA_ENGINE_EVENT_ENDED);
                     }
+                }
+                7 if !event.data.is_null() => {
+                    let p = unsafe { &*(event.data as *const EventProperty) };
+                    let mode = if p.format == FORMAT_STRING && !p.data.is_null() {
+                        let value = unsafe { *p.data.cast::<*const c_char>() };
+                        (!value.is_null())
+                            .then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    *shared.hwdec.lock().unwrap() = mode;
                 }
                 _ => {}
             },

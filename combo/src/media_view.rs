@@ -124,6 +124,7 @@ pub struct OpenOptions {
     pub resume_threshold: f64,
     pub replay_gain: bool,
     pub seek_preview: bool,
+    pub defer_initial_video: bool,
 }
 
 impl Drop for MediaView {
@@ -185,6 +186,7 @@ impl MediaView {
                 path,
                 options.resume,
                 options.resume_threshold,
+                options.defer_initial_video,
             )?)),
             MediaType::Audio => {
                 Content::Audio(Box::new(AudioView::new(viewer, path, options.replay_gain)?))
@@ -210,6 +212,13 @@ impl MediaView {
         };
         view.layout();
         Some(view)
+    }
+
+    pub fn start_initial_video(&self) -> bool {
+        match &self.content {
+            Content::Video(video) => video.start_initial_video(),
+            Content::Audio(_) => true,
+        }
     }
 
     pub unsafe fn restart_timer(&self) {

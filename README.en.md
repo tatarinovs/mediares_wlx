@@ -94,7 +94,7 @@ Pressing **F3** or **Ctrl+Q** on a Windows shortcut plays or displays its target
 
 ### Additional codecs: libmpv
 
-For broader format support, place a 64-bit **`libmpv-2.dll`** next to the plugin or `totalcmd64.exe` and restart Total Commander. The library is not included.
+To play video with F3 on Windows without Media Foundation, or for broader format support, place **`libmpv-2.dll`** next to the plugin or the Total Commander executable and restart Total Commander. Use the DLL that matches your Total Commander architecture (32-bit or 64-bit). The library is not included.
 
 Download it from [shinchiro releases](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — archive **`mpv-dev-x86_64-<date>.7z`** — or [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). The `x86_64-v3` variant requires Intel Haswell / AMD Excavator or later.
 

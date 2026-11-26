@@ -35,9 +35,10 @@ if not exist "%GNU_BIN%\x86_64-w64-mingw32-gcc.exe" (
     echo [ERROR] Bundled MinGW linker not found in %GNU_BIN%
     exit /b 1
 )
+set "PATH=%GNU_BIN%;%PATH%"
 where dlltool.exe >nul 2>nul
 if errorlevel 1 (
-    echo [ERROR] Add the w64devkit bin directory to PATH before running this script.
+    echo [ERROR] dlltool.exe not found in %GNU_BIN% or PATH.
     exit /b 1
 )
 set "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=%GNU_BIN%\x86_64-w64-mingw32-gcc.exe"

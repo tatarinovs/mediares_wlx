@@ -19,6 +19,7 @@ pub mod image_decode;
 pub mod image_meta;
 pub mod jpeg;
 pub mod keyframes;
+pub mod mf_api;
 pub mod mf_audio;
 pub mod mf_init;
 pub mod orientation;

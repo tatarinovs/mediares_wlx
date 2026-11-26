@@ -70,6 +70,11 @@ unsafe fn enter(state: &mut ViewerState) {
     let _ = SetFocus(Some(hwnd));
     state.overlay = Some(Fullscreen::new(hwnd, rc));
     sync_overlay(state);
+    // WM_SIZE can be deferred by the viewer's reentrancy guard. Size the video
+    // surface now, including when there is no floating transport bar.
+    if let Some(media) = &state.media {
+        media.layout();
+    }
 }
 
 /// After entering/leaving fullscreen, switching files or changing options: which panel floats
@@ -123,6 +128,9 @@ unsafe fn exit(state: &mut ViewerState) {
         rc.bottom - rc.top,
         SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
     );
+    if let Some(media) = &state.media {
+        media.layout();
+    }
     let _ = SetForegroundWindow(state.lister);
     let _ = SetFocus(Some(hwnd));
     set_lister_transitions(state.lister, true);

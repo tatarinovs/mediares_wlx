@@ -10,6 +10,7 @@
 //! threads and are forwarded to the viewer as [`WM_MEDIA_EVENT`] (`wparam` = event, `lparam` =
 //! param 1).
 
+use mediares_core::mf_api;
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,12 +46,11 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HALFTONE, HBRUSH, HFONT, SRCCOPY,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
+    CLSID_MFMediaEngineClassFactory, IMFDXGIDeviceManager, IMFMediaEngine,
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFMediaType_Audio, MFARGB,
-    MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE,
-    MF_MEDIA_ENGINE_SEEK_MODE_NORMAL, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE,
-    MF_SD_LANGUAGE,
+    MFMediaType_Audio, MFARGB, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE, MF_SD_LANGUAGE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -445,9 +445,7 @@ impl VideoPlayer {
         let output = Output::new(surface)?;
 
         let mut reset_token = 0u32;
-        let mut manager: Option<IMFDXGIDeviceManager> = None;
-        MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)?;
-        let manager = manager.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let manager = mf_api::dxgi_device_manager(&mut reset_token)?;
         manager.ResetDevice(&output.device, reset_token)?;
 
         let factory: IMFMediaEngineClassFactory =
@@ -458,9 +456,7 @@ impl VideoPlayer {
         }
         .into();
 
-        let mut attributes: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attributes, 3)?;
-        let attributes = attributes.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let attributes = mf_api::attributes(3)?;
         attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
         attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
         attributes.SetUINT32(

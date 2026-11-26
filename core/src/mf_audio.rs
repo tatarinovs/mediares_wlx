@@ -3,15 +3,15 @@
 //! detection fields, and stream properties for WDX columns. The output depends on the installed
 //! decoders, so the pure-Rust path stays the first choice.
 
+use crate::mf_api;
 use std::io;
 use std::path::Path;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFSourceReader, MFAudioFormat_Float, MFCreateMediaType, MFMediaType_Audio,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    IMFSourceReader, MFAudioFormat_Float, MFMediaType_Audio, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
 };
 
 use crate::mf_init::{mf_scope, ComScope};
@@ -40,7 +40,7 @@ impl MfAudioReader {
         let com = mf_scope()?;
         unsafe {
             let reader = open_reader_for(path, STREAM, false).ok()?;
-            let wanted = MFCreateMediaType().ok()?;
+            let wanted = mf_api::media_type().ok()?;
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).ok()?;
             reader.SetCurrentMediaType(STREAM, None, &wanted).ok()?;

@@ -475,6 +475,7 @@ impl VideoView {
         path: &Path,
         resume: bool,
         resume_threshold: f64,
+        defer_initial_video: bool,
     ) -> Option<Self> {
         let (mut info, mut write_sharing) = Player::probe_meta(path)?;
         let surface = Surface::new(viewer, true)?;
@@ -483,7 +484,8 @@ impl VideoView {
             (info, write_sharing) = probe_video_source(path)?;
         }
         transport_bar::restore_audio_level(&*player);
-        if !player.open(path, write_sharing) {
+        let deferred = defer_initial_video && matches!(player, Player::Mpv(_));
+        if !deferred && !player.open(path, write_sharing) {
             return None;
         }
         player.set_frame_rate(info.frame_rate);
@@ -517,6 +519,13 @@ impl VideoView {
             settle_check: Cell::new(None),
             loupe: None,
         })
+    }
+
+    pub fn start_initial_video(&self) -> bool {
+        match &self.player {
+            Player::Mpv(player) => player.open(&self.path),
+            Player::Mf(_) => true,
+        }
     }
 
     /// Switches to another file, preserving the speed and audio level.
@@ -749,6 +758,10 @@ impl VideoView {
                 let text = osd.template.render(|key| match key {
                     "time" => Some(position.clone()),
                     "duration" => Some(duration.clone()),
+                    "hwdec" => match &self.player {
+                        Player::Mpv(player) => player.decoding_mode(),
+                        Player::Mf(_) => None,
+                    },
                     _ => osd.fields.get(key).cloned(),
                 });
                 self.player.render(Some(Osd {

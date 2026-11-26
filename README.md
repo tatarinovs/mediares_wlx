@@ -94,7 +94,7 @@ HEIC/HEIF, AVIF и JPEG XL открываются при наличии соот
 
 ### Дополнительные кодеки: libmpv
 
-Для расширенной поддержки форматов положите 64-битную **`libmpv-2.dll`** рядом с плагином или `totalcmd64.exe` и перезапустите Total Commander. Библиотека в комплект не входит.
+Для просмотра видео по F3 на Windows без Media Foundation или для расширенной поддержки форматов положите **`libmpv-2.dll`** рядом с плагином или EXE-файлом Total Commander и перезапустите Total Commander. Разрядность DLL должна совпадать с разрядностью Total Commander. Библиотека в комплект не входит.
 
 Скачать её можно из [релизов shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — архив **`mpv-dev-x86_64-<дата>.7z`** — или с [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). Вариант `x86_64-v3` требует Intel Haswell / AMD Excavator или новее.
 

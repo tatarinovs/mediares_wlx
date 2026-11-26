@@ -99,6 +99,7 @@ pub const VIDEO_FIELDS: FieldGroups = &[
             f("height", n("Height")),
             f("fps", n("Frames per second")),
             f("codec", n("Video codec")),
+            f("hwdec", n("Video decoding mode")),
             f("bitrate", n("Bitrate, kbps")),
             f("audio_codec", n("Audio codec")),
             f("channels", n("Audio channels")),

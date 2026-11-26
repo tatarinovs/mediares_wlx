@@ -8,6 +8,7 @@
 //! and the player shows them decoded from here while its own exact seeks take seconds (as mpv
 //! scrubs by key frames).
 
+use crate::mf_api;
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -17,8 +18,7 @@ use std::sync::Arc;
 use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFMediaBuffer, IMFSample, IMFSourceReader, IMFTransform,
-    MF2DBuffer_LockFlags_Read, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSampleExtension_CleanPoint, MFTEnumEx, MFVideoFormat_H264,
+    MF2DBuffer_LockFlags_Read, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -436,7 +436,7 @@ impl KeyFrameDecoder {
             let Some(mft) = find_decoder(&candidate) else {
                 continue;
             };
-            let input = MFCreateMediaType().ok()?;
+            let input = mf_api::media_type().ok()?;
             native.CopyAllItems(&input).ok()?;
             input.SetGUID(&MF_MT_SUBTYPE, &candidate).ok()?;
             if mft.SetInputType(0, &input, 0).is_err() {
@@ -491,7 +491,7 @@ impl KeyFrameDecoder {
         let mft = self.mft.clone();
         mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0).ok()?;
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        let input = MFCreateSample().ok()?;
+        let input = mf_api::sample().ok()?;
         input.AddBuffer(&memory_buffer(data)?).ok()?;
         let _ = input.SetSampleTime((seconds * HNS_PER_SEC) as i64);
         let _ = input.SetUINT32(&MFSampleExtension_CleanPoint, 1);
@@ -520,8 +520,8 @@ impl KeyFrameDecoder {
         let provides =
             (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
         let sample = if info.dwFlags & provides == 0 {
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&MFCreateMemoryBuffer(info.cbSize)?)?;
+            let sample = mf_api::sample()?;
+            sample.AddBuffer(&mf_api::memory_buffer(info.cbSize)?)?;
             Some(sample)
         } else {
             None
@@ -615,11 +615,10 @@ unsafe fn find_decoder(subtype: &GUID) -> Option<IMFTransform> {
     };
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    MFTEnumEx(
+    mf_api::enum_transforms(
         MFT_CATEGORY_VIDEO_DECODER,
         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        Some(&input),
-        None,
+        &input,
         &mut activates,
         &mut count,
     )
@@ -640,7 +639,7 @@ unsafe fn find_decoder(subtype: &GUID) -> Option<IMFTransform> {
 }
 
 unsafe fn memory_buffer(bytes: &[u8]) -> Option<IMFMediaBuffer> {
-    let buffer = MFCreateMemoryBuffer(u32::try_from(bytes.len()).ok()?).ok()?;
+    let buffer = mf_api::memory_buffer(u32::try_from(bytes.len()).ok()?).ok()?;
     let mut ptr = std::ptr::null_mut();
     buffer.Lock(&mut ptr, None, None).ok()?;
     if ptr.is_null() {

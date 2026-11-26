@@ -1,4 +1,5 @@
 /target
+/libmpv/
 **/*.rs.bk
 *.pdb
 *.exp

@@ -137,7 +137,10 @@ and more — whatever the Windows codecs can play.
 Audio: MP3, FLAC, WAV, OGG, M4A, AAC, AIFF, WMA, Opus, AC3 and more.
 Album art, title, artist, album and year are shown.
 
-Optional: libmpv. Put a 64-bit libmpv-2.dll (a full build, e.g. by
+On Windows without Media Foundation, install libmpv to play video with F3.
+Match the DLL architecture to Total Commander (32-bit or 64-bit).
+
+For 64-bit Total Commander, put a 64-bit libmpv-2.dll (a full build, e.g. by
 shinchiro or zhongfly) next to the plugin (mediares.wlx64) or next to
 totalcmd64.exe and restart Total Commander: video then plays through
 libmpv, with its own codecs, whatever the Windows codecs are. It adds

@@ -1,6 +1,7 @@
 //! Video metadata and keyframe hashing via Windows Media Foundation (IMFSourceReader); also the
 //! playability check for audio that only Media Foundation can decode.
 
+use crate::mf_api;
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
@@ -10,16 +11,15 @@ use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, E_FAIL};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSourceReader,
-    MF2DBuffer_LockFlags_Read, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFCreateSourceResolver,
-    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_RGB32,
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION,
-    MF_OBJECT_INVALID, MF_PD_DURATION, MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ,
-    MF_SD_LANGUAGE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_ROTATION, MF_OBJECT_INVALID, MF_PD_DURATION, MF_RESOLUTION_MEDIASOURCE,
+    MF_RESOLUTION_READ, MF_SD_LANGUAGE, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -172,14 +172,12 @@ unsafe fn open_reader_with_sharing(
     video_processing: bool,
 ) -> windows::core::Result<(IMFSourceReader, bool)> {
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut attributes: Option<IMFAttributes> = None;
-    MFCreateAttributes(&mut attributes, 1)?;
-    let attributes = attributes.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let attributes = mf_api::attributes(1)?;
     if video_processing {
         attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
     }
     let (reader, write_sharing) =
-        match MFCreateSourceReaderFromURL(PCWSTR(path_wide.as_ptr()), Some(&attributes)) {
+        match mf_api::reader_from_url(PCWSTR(path_wide.as_ptr()), &attributes) {
             Ok(reader) => (reader, false),
             // The URL resolver can report an unsupported stream when the default file open
             // conflicts with a writer. Retry through a stream we opened with write sharing.
@@ -203,7 +201,7 @@ unsafe fn open_shared_reader(
 ) -> windows::core::Result<IMFSourceReader> {
     let stream = open_shared_stream(path)?;
     let name = HSTRING::from(path.file_name().unwrap_or(path.as_os_str()));
-    let resolver = MFCreateSourceResolver()?;
+    let resolver = mf_api::source_resolver()?;
     let mut kind = MF_OBJECT_INVALID;
     let mut object = None;
     resolver.CreateObjectFromByteStream(
@@ -217,7 +215,7 @@ unsafe fn open_shared_reader(
     let source: IMFMediaSource = object
         .ok_or_else(|| windows::core::Error::from(E_FAIL))?
         .cast()?;
-    MFCreateSourceReaderFromMediaSource(&source, Some(attributes))
+    mf_api::reader_from_source(&source, attributes)
 }
 
 pub(crate) unsafe fn duration_hns(reader: &IMFSourceReader) -> u64 {
@@ -643,7 +641,7 @@ pub(crate) unsafe fn next_sample(reader: &IMFSourceReader) -> Option<IMFSample> 
 }
 
 unsafe fn set_output_format(reader: &IMFSourceReader, subtype: &GUID) -> windows::core::Result<()> {
-    let media_type = MFCreateMediaType()?;
+    let media_type = mf_api::media_type()?;
     media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     media_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
     reader.SetCurrentMediaType(STREAM, None, &media_type)

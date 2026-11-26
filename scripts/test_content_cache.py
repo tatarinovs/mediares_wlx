@@ -152,11 +152,17 @@ def quick_worker(dll_path, path):
 
 def viewer_worker(dll_path, image, media):
     # The caller stages the DLL without libmpv: this regression belongs to the MF backend.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel.GetModuleHandleW.restype = wintypes.HMODULE
+    # A hard import here would keep Total Commander from loading WLX on Windows N.
+    missing = [name for name in ("mfplat.dll", "mfreadwrite.dll") if not kernel.GetModuleHandleW(name)]
     dll = ctypes.WinDLL(str(dll_path))
+    for name in missing:
+        assert not kernel.GetModuleHandleW(name), f"Loading WLX eagerly loaded {name}"
     ole = ctypes.WinDLL("ole32")
     assert ole.CoInitializeEx(None, 2) in (0, 1)
     user = ctypes.WinDLL("user32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
                                    wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, wintypes.HWND, wintypes.HMENU,
@@ -167,8 +173,6 @@ def viewer_worker(dll_path, image, media):
                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel.GetModuleHandleW.restype = wintypes.HMODULE
     dll.ListLoadW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int]
     dll.ListLoadW.restype = wintypes.HWND
     dll.ListLoadNextW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int]

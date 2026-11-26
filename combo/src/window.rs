@@ -96,29 +96,43 @@ pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Optio
     .ok()?;
 
     // The window exists before loading: a video needs it to host its rendering surface.
-    let Some(mut state) = ViewerState::new(hwnd, lister, path, ViewerConfig::load()).map(Box::new)
+    let config = ViewerConfig::load();
+    // Only the standalone Lister (F3) starts fullscreen, not the Quick View panel (Ctrl+Q).
+    let start_fullscreen = config.start_fullscreen && !is_quick_view(lister);
+    let Some(mut state) =
+        ViewerState::new(hwnd, lister, path, config, start_fullscreen).map(Box::new)
     else {
         let _ = DestroyWindow(hwnd);
         return None;
     };
     snapshot::cleanup_on_start(&state.file_path);
     state.show_flags = show_flags;
-    // Only the standalone Lister (F3) starts fullscreen, not the Quick View panel (Ctrl+Q).
-    let start_fullscreen = state.config.start_fullscreen && !is_quick_view(lister);
     crate::set_window_long_ptr(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-    access::run(hwnd, None, || {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-
+    let opened = access::run(hwnd, None, || {
         let state = get_state(hwnd)?;
         if start_fullscreen {
             fullscreen::toggle(state);
+            if let Some(media) = &state.media {
+                // libmpv sizes its child window when loadfile starts the video output.
+                // The surface must already have its fullscreen bounds at that point.
+                if !media.start_initial_video() {
+                    return None;
+                }
+            }
             // Paint the popup before returning: TC shows its (white) Lister window right after
             // `ListLoad`, and an unpainted popup would let it show through until the first WM_PAINT.
             redraw(hwnd);
         }
+        if state.fullscreen.is_none() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         update_title(state);
         Some(hwnd)
-    })
+    });
+    if opened.is_none() {
+        let _ = DestroyWindow(hwnd);
+    }
+    opened
 }
 
 pub unsafe fn close_viewer(hwnd: HWND) {

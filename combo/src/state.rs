@@ -45,6 +45,7 @@ pub struct Loupe {
 }
 
 pub struct ViewerState {
+    defer_initial_video: bool,
     pub hwnd: HWND,
     /// The Lister window that hosts the viewer.
     pub lister: HWND,
@@ -120,9 +121,16 @@ enum Prepared {
 
 impl ViewerState {
     /// Loads `path` into the viewer window `hwnd`; `None` if it cannot be displayed.
-    pub fn new(hwnd: HWND, lister: HWND, path: &Path, config: ViewerConfig) -> Option<Self> {
+    pub fn new(
+        hwnd: HWND,
+        lister: HWND,
+        path: &Path,
+        config: ViewerConfig,
+        start_fullscreen: bool,
+    ) -> Option<Self> {
         i18n::set(config.language.resolve());
         let mut state = Self {
+            defer_initial_video: start_fullscreen,
             hwnd,
             lister,
             file_path: PathBuf::new(),
@@ -161,7 +169,9 @@ impl ViewerState {
             osd_font: None,
             _cache_hold: image_cache::ViewerHold::new(),
         };
-        state.set_file(path).then_some(state)
+        let opened = state.set_file(path);
+        state.defer_initial_video = false;
+        opened.then_some(state)
     }
 
     /// Switches to `path`, resetting the view. Returns whether it could be displayed. An M3U
@@ -805,6 +815,7 @@ impl ViewerState {
             resume_threshold: f64::from(self.config.resume_threshold_sec),
             replay_gain: self.config.replay_gain,
             seek_preview: self.config.seek_preview,
+            defer_initial_video: self.defer_initial_video,
         }
     }
 

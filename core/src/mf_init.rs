@@ -3,13 +3,12 @@
 //! COM is initialized per call and balanced on drop, so plugin calls never leave a host thread
 //! in an apartment it did not choose. `MFStartup` is process-wide and happens once.
 
+use crate::mf_api;
 use std::path::Path;
 use std::sync::Mutex;
 
 use windows::core::{GUID, HSTRING};
-use windows::Win32::Media::MediaFoundation::{
-    IMFByteStream, MFCreateMFByteStreamOnStream, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
-};
+use windows::Win32::Media::MediaFoundation::{IMFByteStream, MFSTARTUP_NOSOCKET, MF_VERSION};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED, STGM_READ, STGM_SHARE_DENY_NONE,
@@ -24,7 +23,7 @@ pub fn open_shared_stream(path: &Path) -> windows::core::Result<IMFByteStream> {
     unsafe {
         let stream =
             SHCreateStreamOnFileEx(&name, (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None)?;
-        MFCreateMFByteStreamOnStream(&stream)
+        mf_api::byte_stream(&stream)
     }
 }
 
@@ -130,7 +129,7 @@ static MF_STARTED: Mutex<bool> = Mutex::new(false);
 pub fn ensure_mf_started() -> bool {
     let mut started = MF_STARTED.lock().unwrap_or_else(|e| e.into_inner());
     if !*started {
-        *started = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
+        *started = mf_api::startup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
     }
     *started
 }
