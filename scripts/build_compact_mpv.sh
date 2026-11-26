@@ -10,24 +10,31 @@ src="$base/libmpv/src"
 # FFmpeg and Meson store absolute paths in generated build files.
 # Use fresh build directories after moving the source tree out of target.
 build_root="$base/libmpv/build"
-work="$build_root/d3d11"
+profile="${1:-d3d11}"
+work="$build_root/$profile"
+output="$base/dist"
 ff_lto=()
 meson_lto=()
 d3d11=enabled
+opengl=enabled
 shader_libs="-lglslang -lSPIRV-Tools-opt -lSPIRV-Tools "
-case "${1:-d3d11}" in
+case "$profile" in
   d3d11) ;;
-  opengl-lto)
-    work="$build_root/opengl-lto"
+  opengl-lto|d3d11-lto)
     ff_lto=(--ar=gcc-ar --ranlib=gcc-ranlib --nm=gcc-nm --enable-lto --disable-stripping)
     meson_lto=(-Db_lto=true)
-    d3d11=disabled
-    shader_libs=""
+    if [[ "$profile" == d3d11-lto ]]; then
+      opengl=disabled
+      output="$output/$profile"
+    else
+      d3d11=disabled
+      shader_libs=""
+    fi
     ;;
-  *) printf 'Usage: %s [d3d11|opengl-lto]\n' "$0" >&2; exit 2 ;;
+  *) printf 'Usage: %s [d3d11|opengl-lto|d3d11-lto]\n' "$0" >&2; exit 2 ;;
 esac
 prefix="$work/prefix"
-mkdir -p "$src" "$work/ffbuild" "$base/dist"
+mkdir -p "$src" "$work/ffbuild" "$output"
 fetch() {
   local dir="$src/$1" url="$2" revision="$3"
   if [[ ! -d "$dir/.git" ]]; then
@@ -81,11 +88,11 @@ if [[ "$d3d11" == enabled ]]; then
 fi
 meson setup --reconfigure "$work/plbuild" "$src/libplacebo" --prefix="$(cygpath -m "$prefix")" --libdir=lib \
   --buildtype=minsize "${meson_lto[@]}" --default-library=static --prefer-static -Dauto_features=disabled \
-  -Ddemos=false -Dd3d11="$d3d11" -Dopengl=enabled -Dshaderc="$d3d11" \
+  -Ddemos=false -Dd3d11="$d3d11" -Dopengl="$opengl" -Dshaderc="$d3d11" \
   -Dc_args="-I$(cygpath -m /mingw64/include/spirv_cross)"
 meson compile -C "$work/plbuild"
 meson install -C "$work/plbuild"
-meson setup --reconfigure --clearcache "$work/mpbuild" "$src/mpv" --buildtype=minsize "${meson_lto[@]}" --prefer-static --wrap-mode=nofallback -Dauto_features=disabled -Dcplayer=false -Dlua=disabled -Dwin32-threads=enabled -Dwasapi=enabled -Dd3d11="$d3d11" -Dshaderc="$d3d11" -Dspirv-cross="$d3d11" -Dd3d-hwaccel="$d3d11" -Dgl-win32=enabled -Dgl=enabled -Diconv=enabled -Dvector=enabled -Dc_args="-ffunction-sections -fdata-sections -I$(cygpath -m /mingw64/include/spirv_cross)" -Dc_link_args="-Wl,--gc-sections -static -static-libgcc ${shader_libs}-lhwy -lbrotlidec -lbrotlicommon -ljxl_cms -lntdll -luserenv -lstdc++"
+meson setup --reconfigure --clearcache "$work/mpbuild" "$src/mpv" --buildtype=minsize "${meson_lto[@]}" --prefer-static --wrap-mode=nofallback -Dauto_features=disabled -Dcplayer=false -Dlua=disabled -Dwin32-threads=enabled -Dwasapi=enabled -Dd3d11="$d3d11" -Dshaderc="$d3d11" -Dspirv-cross="$d3d11" -Dd3d-hwaccel="$d3d11" -Dgl-win32="$opengl" -Dgl="$opengl" -Diconv=enabled -Dvector=enabled -Dc_args="-ffunction-sections -fdata-sections -I$(cygpath -m /mingw64/include/spirv_cross)" -Dc_link_args="-Wl,--gc-sections -static -static-libgcc ${shader_libs}-lhwy -lbrotlidec -lbrotlicommon -ljxl_cms -lntdll -luserenv -lstdc++"
 meson compile -C "$work/mpbuild"
-strip -o "$base/dist/libmpv-2.dll" "$work/mpbuild/libmpv-2.dll"
-printf '%s\n' "$(cygpath -w "$base/dist/libmpv-2.dll")"
+strip -o "$output/libmpv-2.dll" "$work/mpbuild/libmpv-2.dll"
+printf '%s\n' "$(cygpath -w "$output/libmpv-2.dll")"

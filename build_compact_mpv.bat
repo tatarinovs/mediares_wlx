@@ -5,9 +5,14 @@ if not exist "%MSYS2_ROOT%\usr\bin\bash.exe" (
     echo Set MSYS2_ROOT to the MSYS2 installation directory.
     exit /b 1
 )
-set "PROFILE=opengl-lto"
-if /i "%~1"=="d3d11" set "PROFILE=d3d11"
-if not "%~1"=="" if /i not "%~1"=="d3d11" if /i not "%~1"=="opengl-lto" goto usage
+set "PROFILE=d3d11"
+set "OUTPUT=dist"
+if /i "%~1"=="opengl-lto" set "PROFILE=opengl-lto"
+if /i "%~1"=="d3d11-lto" (
+    set "PROFILE=d3d11-lto"
+    set "OUTPUT=dist\d3d11-lto"
+)
+if not "%~1"=="" if /i not "%~1"=="%PROFILE%" goto usage
 if not "%~2"=="" goto usage
 set "MSYSTEM=MINGW64"
 set "CHERE_INVOKING=1"
@@ -15,12 +20,12 @@ pushd "%~dp0" || exit /b 1
 "%MSYS2_ROOT%\usr\bin\bash.exe" -lc "bash scripts/build_compact_mpv.sh %PROFILE%"
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" goto done
-if not exist "dist\libmpv-2.dll" (
-    echo Built DLL not found: dist\libmpv-2.dll
+if not exist "%OUTPUT%\libmpv-2.dll" (
+    echo Built DLL not found: %OUTPUT%\libmpv-2.dll
     set "RESULT=1"
     goto done
 )
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -LiteralPath 'dist\libmpv-2.dll','libmpv\src\mpv\LICENSE.GPL','libmpv\src\mpv\Copyright' -DestinationPath 'dist\libmpv-2.zip' -Force"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -LiteralPath '%OUTPUT%\libmpv-2.dll','libmpv\src\mpv\LICENSE.GPL','libmpv\src\mpv\Copyright' -DestinationPath '%OUTPUT%\libmpv-2.zip' -Force"
 set "RESULT=%ERRORLEVEL%"
 
 :done
@@ -28,5 +33,5 @@ popd
 exit /b %RESULT%
 
 :usage
-echo Usage: %~nx0 [opengl-lto^|d3d11]
+echo Usage: %~nx0 [opengl-lto^|d3d11^|d3d11-lto]
 exit /b 2
