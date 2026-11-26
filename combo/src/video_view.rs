@@ -1,8 +1,7 @@
 //! Video content: a child surface the media engine renders into, filling the area above
 //! the transport bar (the bar itself belongs to [`crate::media_view`]).
 //!
-//! The surface is transparent to mouse input (`HTTRANSPARENT`), so the viewer window receives
-//! every click and decides between the video area and the bar.
+//! Windows routes input over the disabled surface and its children to the viewer.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -28,8 +27,8 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, KillTimer, MoveWindow,
-    SetTimer, ShowWindow, HTTRANSPARENT, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_NCHITTEST, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    SetTimer, ShowWindow, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
 };
 
 use crate::gdi;
@@ -58,7 +57,12 @@ impl Surface {
     /// A hidden surface serves the engine when it only plays audio.
     pub unsafe fn new(viewer: HWND, visible: bool) -> Option<Self> {
         register_surface_class();
-        let style = WS_CHILD | WS_CLIPSIBLINGS | if visible { WS_VISIBLE } else { WINDOW_STYLE(0) };
+        // mpv creates its render window on another thread. Disabling input on the
+        // parent surface also covers that child from its first frame.
+        let style = WS_CHILD
+            | WS_CLIPSIBLINGS
+            | WS_DISABLED
+            | if visible { WS_VISIBLE } else { WINDOW_STYLE(0) };
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             SURFACE_CLASS,
@@ -94,10 +98,7 @@ unsafe extern "system" fn surface_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe fn register_surface_class() {
@@ -819,10 +820,14 @@ impl VideoView {
 
     /// Stretches the surface over `area` (viewer client coordinates). The engine letterboxes the
     /// frame inside it, so the OSD sits in the corner of the area, on the black bars if any.
-    pub unsafe fn layout(&self, area: RECT) {
+    pub unsafe fn layout(&self, area: RECT, floating_bar: bool) {
+        // A monitor-sized WGL drawable can trigger exclusive presentation on Windows
+        // and cover the floating bar and popup menus. Keep the fullscreen viewer at
+        // monitor size and leave one row below the embedded mpv drawable.
+        let bottom_inset = i32::from(floating_bar && matches!(self.player, Player::Mpv(_)));
         let (w, h) = (
             (area.right - area.left).max(1),
-            (area.bottom - area.top).max(1),
+            (area.bottom - area.top - bottom_inset).max(1),
         );
         let _ = MoveWindow(self.surface.0, area.left, area.top, w, h, true);
         self.player.resize(w, h);

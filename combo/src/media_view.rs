@@ -312,7 +312,7 @@ impl MediaView {
     /// After a resize.
     pub unsafe fn layout(&self) {
         if let Content::Video(v) = &self.content {
-            v.layout(self.content_area());
+            v.layout(self.content_area(), self.bar_host.is_some());
         }
     }
 

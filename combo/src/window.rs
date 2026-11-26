@@ -401,6 +401,11 @@ pub unsafe fn overlay_message(
                 state.media.as_mut()?.bar_host_mouse_move(pt.x, pt.y)
             }
             (WM_MOUSELEAVE, PanelKind::Video) => state.media.as_ref()?.hide_preview(),
+            (WM_RBUTTONUP, PanelKind::Video) => {
+                let mut screen = pt;
+                let _ = ClientToScreen(window, &mut screen);
+                show_context_menu(viewer, screen);
+            }
             (WM_LBUTTONDOWN, PanelKind::Video) => {
                 let media = state.media.as_mut()?;
                 match media.bar_mouse_down(pt.x, pt.y) {
