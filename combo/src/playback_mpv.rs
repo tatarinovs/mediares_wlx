@@ -829,6 +829,8 @@ impl MpvPlayer {
             ("osd-bar", "no"),
             ("vo", "gpu-next"),
             ("hwdec", "auto-safe"),
+            // Keep reading video packets ahead through brief stalls on a busy disk.
+            ("demuxer-readahead-secs", "8"),
             ("gpu-shader-cache", "yes"),
             ("screenshot-sw", "no"),
         ];
