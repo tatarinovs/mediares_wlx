@@ -467,7 +467,7 @@ unsafe fn show_page(dlg: HWND, data: &mut Preview, page: u32) {
         source.kind,
         crate::image_cache::DecodeOptions {
             page,
-            fit: 1600,
+            fit: Some((1600, 1600)),
             ..source.options
         },
         dlg,

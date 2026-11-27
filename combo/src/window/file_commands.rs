@@ -150,7 +150,7 @@ pub(crate) unsafe fn print(hwnd: HWND, printer: Option<&str>, margins: Option<RE
         options: crate::image_cache::DecodeOptions {
             auto_rotate: state.config.auto_rotate_exif,
             background: state.config.photo_background,
-            fit: 0,
+            fit: None,
             page: state.page,
         },
         quarter_turns: state.quarter_turns,

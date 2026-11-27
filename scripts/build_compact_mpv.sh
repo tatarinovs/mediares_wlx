@@ -25,8 +25,14 @@ lto_nm=gcc-nm
 strip_tool=strip
 iconv_lto=-flto=auto
 cpp_runtime=-lstdc++
+cold_opt=-Os
+cxx_lto=""
+hb_lto=-Db_lto=false
+icf_flag=""
+cmake_lto_args=()
 ff_tools=()
 ff_lto=()
+ff_makefiles=()
 meson_lto=()
 shader_libs="-lglslang -lSPIRV-Tools-opt -lSPIRV-Tools "
 case "$profile" in
@@ -45,7 +51,12 @@ case "$profile" in
       strip_tool=llvm-strip
       iconv_lto=-flto
       cpp_runtime=-lc++
+      cold_opt=-Oz
+      cxx_lto=-flto
+      hb_lto=-Db_lto=true
+      icf_flag="-Wl,--icf=all"
       ff_tools=(--cxx=clang++ --windres=llvm-windres)
+      ff_makefiles=(-f Makefile -f "$base/scripts/ffmpeg-hevc-optimize.mk")
     else
       output="$output/$profile"
       work="$build_root/d3d11-lto"
@@ -64,6 +75,7 @@ fi
 export PATH="$toolchain/bin:/usr/bin:/c/Program Files/Git/cmd:$PATH"
 if [[ "$msystem" == CLANG64 ]]; then
   export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm RC=llvm-windres
+  cmake_lto_args=(-DCMAKE_AR="$(cygpath -m "$toolchain/bin/llvm-ar.exe")" -DCMAKE_RANLIB="$(cygpath -m "$toolchain/bin/llvm-ranlib.exe")")
 fi
 if [[ "$profile" != d3d11 ]]; then
   ff_lto=(--ar="$archiver" --ranlib="$ranlib" --nm="$lto_nm" --enable-lto --disable-stripping)
@@ -121,6 +133,9 @@ if $compact; then
   # gpu-next uses libplacebo for shaders. Keep SPIRV-Cross available to mpv,
   # but omit its legacy shaderc render passes and the unused output drivers.
   git -C "$mpv_src" apply "$base/scripts/mpv-d3d11-gpu-next.patch"
+  if [[ "$profile" == d3d11-lto ]]; then
+    git -C "$mpv_src" apply "$base/scripts/mpv-heic-parallel.patch"
+  fi
 
   # Static libhwy.pc without -DHWY_SHARED_DEFINE (MSYS2 libhwy.pc forces dllimport on static libjxl)
   sed -e "s|^prefix=.*|prefix=$(cygpath -m $toolchain)|" \
@@ -143,8 +158,9 @@ if $compact; then
     -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF \
     -DJPEGXL_ENABLE_VIEWERS=OFF \
     -DJPEGXL_ENABLE_AVX512=OFF -DJPEGXL_ENABLE_AVX512_SPR=OFF -DJPEGXL_ENABLE_AVX512_ZEN4=OFF \
-    -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -UHWY_SHARED_DEFINE" \
-    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections -fno-exceptions -UHWY_SHARED_DEFINE" \
+    "${cmake_lto_args[@]}" \
+    -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $cxx_lto -UHWY_SHARED_DEFINE" \
+    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections -fno-rtti -fno-exceptions $cxx_lto -UHWY_SHARED_DEFINE" \
     -DHWY_LIBRARY="$(cygpath -m $toolchain/lib/libhwy.a)"
   cmake --build "$work/jxlbuild"
   cmake --install "$work/jxlbuild"
@@ -183,8 +199,8 @@ cd "$work/ffbuild"
   --enable-d3d11va \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,av1_d3d11va \
   --extra-cflags="-DJXL_STATIC_DEFINE -DJXL_THREADS_STATIC_DEFINE -UHWY_SHARED_DEFINE -ffunction-sections -fdata-sections"
-make -j"${NUMBER_OF_PROCESSORS:-8}"
-make install
+make "${ff_makefiles[@]}" -j"${NUMBER_OF_PROCESSORS:-8}"
+make "${ff_makefiles[@]}" install
 
 export PKG_CONFIG_PATH="$prefix_win/lib/pkgconfig"
 if $compact; then
@@ -204,7 +220,7 @@ for p in glob.glob(os.path.join(pc_dir, 'lib*.pc')):
 PYEOF
   # 1. win-iconv (~15 KB instead of ~1 MB GNU libiconv tables)
   mkdir -p "$work/winiconv"
-  "$compiler" -Os -DNDEBUG -ffunction-sections -fdata-sections "$iconv_lto" \
+  "$compiler" "$cold_opt" -DNDEBUG -ffunction-sections -fdata-sections "$iconv_lto" \
     -c "$src/win-iconv/win_iconv.c" -o "$work/winiconv/win_iconv.o"
   rm -f "$prefix/lib/libiconv.a"
   "$archiver" rcs "$prefix/lib/libiconv.a" "$work/winiconv/win_iconv.o"
@@ -249,22 +265,22 @@ PYEOF
     --buildtype=minsize -Ddebug=false "${meson_lto[@]}" --default-library=static --prefer-static \
     -Dpng=disabled -Dbzip2=disabled -Dbrotli=disabled -Dharfbuzz=disabled \
     -Dzlib=system -Dtests=disabled -Derror_strings=false \
-    -Dc_args="-ffunction-sections -fdata-sections"
+    -Dc_args="$cold_opt -ffunction-sections -fdata-sections"
   meson compile -C "$work/freetype-build"
   meson install -C "$work/freetype-build"
   sed -i 's|-L\${libdir} -lfreetype|\${libdir}/libfreetype.a|g' "$pc/freetype2.pc"
 
-  # 3. Lean HarfBuzz (OpenType shaping only; no GLib/ICU/Graphite2/AAT/color/subset/raster/PNG; non-LTO due to -Wa,-mbig-obj)
+  # 3. Lean HarfBuzz (OpenType shaping only; no GLib/ICU/Graphite2/AAT/color/subset/raster/PNG; non-LTO on GCC due to -Wa,-mbig-obj)
   rm -rf "$work/hbbuild"
   meson_setup "$work/hbbuild" "$src/harfbuzz" \
     --prefix="$prefix_win" --libdir=lib \
-    --buildtype=minsize -Ddebug=false -Db_lto=false --default-library=static --prefer-static \
+    --buildtype=minsize -Ddebug=false "$hb_lto" --default-library=static --prefer-static \
     -Dgraphite2=disabled -Dglib=disabled -Dgobject=disabled -Dicu=disabled \
     -Dcairo=disabled -Dchafa=disabled -Dcoretext=disabled -Ddirectwrite=disabled \
     -Dgdi=disabled -Dfreetype=disabled -Draster=disabled -Dvector=disabled \
     -Dgpu=disabled -Dsubset=disabled -Dpng=disabled -Dzlib=disabled \
     -Dtests=disabled -Ddocs=disabled -Dbenchmark=disabled -Dutilities=disabled \
-    -Dcpp_args="-ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -DHB_NO_AAT -DHB_NO_COLOR -DHB_NO_SUBSET_LAYOUT"
+    -Dcpp_args="$cold_opt -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -DHB_NO_AAT -DHB_NO_COLOR -DHB_NO_SUBSET_LAYOUT"
   meson compile -C "$work/hbbuild"
   meson install -C "$work/hbbuild"
   sed -i 's|-L\${libdir} -lharfbuzz|\${libdir}/libharfbuzz.a|g' "$pc/harfbuzz.pc"
@@ -275,25 +291,28 @@ PYEOF
     --buildtype=minsize -Ddebug=false "${meson_lto[@]}" --default-library=static --prefer-static \
     -Dfontconfig=disabled -Ddirectwrite=enabled -Drequire-system-font-provider=true \
     -Dasm=enabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled -Dfuzz=disabled -Dcheckasm=disabled \
-    -Dc_args="-ffunction-sections -fdata-sections -DWINICONV_CONST= -I$prefix_win/include" \
+    -Dc_args="$cold_opt -ffunction-sections -fdata-sections -DWINICONV_CONST= -I$prefix_win/include" \
     -Dc_link_args="-L$prefix_win/lib"
   meson compile -C "$work/assbuild"
   meson install -C "$work/assbuild"
   sed -i 's|-L\${libdir} -lass|\${libdir}/libass.a|g' "$pc/libass.pc"
   sed -i 's|[^ ]*libiconv\.a|\${libdir}/libiconv.a|g' "$pc/libass.pc"
 
-  # 5. Minimal glslang (no SPIRV-Tools optimizer, no HLSL frontend; non-LTO to avoid GCC 16 LTO ICE in yyparse)
+  # 5. Minimal glslang (no SPIRV-Tools optimizer, no HLSL frontend; LTO on CLANG64, non-LTO on GCC 16 to avoid ICE in yyparse)
   rm -rf "$work/glslangbuild"
   cmake -S "$src/glslang" -B "$work/glslangbuild" -G Ninja \
     -DCMAKE_INSTALL_PREFIX="$prefix_win" \
     -DCMAKE_BUILD_TYPE=MinSizeRel \
+    -DCMAKE_C_FLAGS_MINSIZEREL="$cold_opt -DNDEBUG" \
+    -DCMAKE_CXX_FLAGS_MINSIZEREL="$cold_opt -DNDEBUG" \
     -DBUILD_SHARED_LIBS=OFF \
     -DENABLE_OPT=OFF -DALLOW_EXTERNAL_SPIRV_TOOLS=OFF \
     -DENABLE_HLSL=OFF \
     -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_SPVREMAPPER=OFF \
     -DENABLE_CTEST=OFF -DBUILD_TESTING=OFF -DGLSLANG_TESTS=OFF \
-    -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" \
-    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections"
+    "${cmake_lto_args[@]}" \
+    -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $cxx_lto" \
+    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections -fno-rtti -fno-exceptions $cxx_lto"
   cmake --build "$work/glslangbuild"
   cmake --install "$work/glslangbuild"
   if "$lto_nm" -u "$prefix/lib/libglslang.a" 2>/dev/null | grep -Eqi '^[[:space:]]+U[[:space:]].*spvtools'; then
@@ -301,18 +320,31 @@ PYEOF
     exit 1
   fi
 
-  # 6. Minimal spirv-cross (HLSL+GLSL+C API only; no MSL, CPP, Reflect, or Util)
+  # 6. Minimal spirv-cross (HLSL+C API only in compiler dispatch; keep GLSL base structs for CompilerHLSL options; no MSL/CPP/Reflect/Util)
+  spvc_src="$work/spirv-cross-src"
+  prepare_worktree "$src/spirv-cross" "$spvc_src"
+  python3 - "$spvc_src/spirv_cross_c.cpp" <<'PYEOF'
+import sys
+path = sys.argv[1]
+txt = open(path, 'r', encoding='utf-8').read()
+old = '#if SPIRV_CROSS_C_API_GLSL\n\t\tcase SPVC_BACKEND_GLSL:'
+new = '#if 0\n\t\tcase SPVC_BACKEND_GLSL:'
+assert old in txt, 'SPVC_BACKEND_GLSL dispatch not found'
+open(path, 'w', encoding='utf-8', newline='\n').write(txt.replace(old, new, 1))
+PYEOF
   rm -rf "$work/spvcbuild"
-  cmake -S "$src/spirv-cross" -B "$work/spvcbuild" -G Ninja \
+  cmake -S "$spvc_src" -B "$work/spvcbuild" -G Ninja \
     -DCMAKE_INSTALL_PREFIX="$prefix_win" \
     -DCMAKE_BUILD_TYPE=MinSizeRel \
+    -DCMAKE_CXX_FLAGS_MINSIZEREL="$cold_opt -DNDEBUG" \
     -DSPIRV_CROSS_STATIC=ON -DSPIRV_CROSS_SHARED=OFF \
     -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF \
     -DSPIRV_CROSS_ENABLE_C_API=ON -DSPIRV_CROSS_ENABLE_HLSL=ON -DSPIRV_CROSS_ENABLE_GLSL=ON \
     -DSPIRV_CROSS_ENABLE_MSL=OFF -DSPIRV_CROSS_ENABLE_CPP=OFF \
     -DSPIRV_CROSS_ENABLE_REFLECT=OFF -DSPIRV_CROSS_ENABLE_UTIL=OFF \
     -DSPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS=OFF \
-    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections"
+    "${cmake_lto_args[@]}" \
+    -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections -fno-rtti $cxx_lto"
   cmake --build "$work/spvcbuild"
   cmake --install "$work/spvcbuild"
   cat > "$pc/spirv-cross-c-shared.pc" <<EOF
@@ -334,8 +366,8 @@ EOF
     --buildtype=minsize -Ddebug=false "${meson_lto[@]}" --default-library=static --prefer-static -Dauto_features=disabled \
     -Ddemos=false -Dd3d11=enabled -Dopengl=disabled -Dshaderc=disabled -Dglslang=enabled \
     -Dvulkan-sdk="$prefix_win" \
-    -Dc_args="-ffunction-sections -fdata-sections -I$prefix_win/include -I$prefix_win/include/spirv_cross" \
-    -Dcpp_args="-ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -DHAS_STD_TO_CHARS_FP=0 -I$prefix_win/include" \
+    -Dc_args="$cold_opt -ffunction-sections -fdata-sections -I$prefix_win/include -I$prefix_win/include/spirv_cross" \
+    -Dcpp_args="$cold_opt -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -DHAS_STD_TO_CHARS_FP=0 -I$prefix_win/include" \
     -Dc_link_args="-L$prefix_win/lib" \
     -Dcpp_link_args="-L$prefix_win/lib"
   meson compile -C "$work/plbuild"
@@ -365,8 +397,8 @@ if sys.argv[3] == 'CLANG64':
 open(pc_path, 'w', encoding='utf-8').write(text)
 PYEOF
 
-  # 8. Stub __verbose_terminate_handler to avoid pulling cp-demangle.o from libstdc++.a
-  gcc_link_args=""
+  # 8. Stub verbose terminate / demangler to avoid pulling libstdc++ cp-demangle.o or libc++abi cxa_demangle.cpp.obj
+  cpp_stub_args=""
   if [[ "$msystem" == MINGW64 ]]; then
     cat > "$work/vterminate.cpp" <<'EOF'
 #include <stdlib.h>
@@ -374,17 +406,28 @@ namespace __gnu_cxx { void __verbose_terminate_handler() { abort(); } }
 EOF
     g++ -Os -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections \
       -c "$work/vterminate.cpp" -o "$work/vterminate.o"
-    gcc_link_args="$(cygpath -m "$work/vterminate.o") -static-libgcc"
+    cpp_stub_args="$(cygpath -m "$work/vterminate.o") -static-libgcc"
+  else
+    cat > "$work/demangle_stub.cpp" <<'EOF'
+#include <stddef.h>
+extern "C" char *__cxa_demangle(const char *, char *, size_t *, int *status) {
+    if (status) *status = -2;
+    return nullptr;
+}
+EOF
+    clang++ -Oz -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections \
+      -c "$work/demangle_stub.cpp" -o "$work/demangle_stub.o"
+    cpp_stub_args="$(cygpath -m "$work/demangle_stub.o")"
   fi
 
-  # 9. mpv (vo=gpu-next + null, wasapi + null, version resource without icon)
+  # 9. mpv (vo=gpu-next + null, wasapi + null, version resource without icon; spirv-cross used only by libplacebo)
   meson_setup "$mpv_build" "$mpv_src" \
     --buildtype=minsize -Ddebug=false -Dbuild-date=true "${meson_lto[@]}" --prefer-static --wrap-mode=nofallback \
     -Dauto_features=disabled -Dcplayer=false -Dlua=disabled -Dwin32-threads=enabled -Dwasapi=enabled \
-    -Dd3d11=enabled -Dshaderc=disabled -Dspirv-cross=enabled -Dd3d-hwaccel=enabled \
+    -Dd3d11=enabled -Dshaderc=disabled -Dspirv-cross=disabled -Dd3d-hwaccel=enabled \
     -Dgl-win32=disabled -Dgl=disabled -Diconv=enabled -Dvector=enabled \
-    -Dc_args="-ffunction-sections -fdata-sections -I$prefix_win/include" \
-    -Dc_link_args="-L$prefix_win/lib -Wl,--gc-sections -Wl,-Map=$(cygpath -m "$mpv_build/link.map") $gcc_link_args -static $prefix_win/lib/libiconv.a -lhwy -lbrotlidec -lbrotlicommon $prefix_win/lib/libjxl_cms.a -lntdll -luserenv $cpp_runtime"
+    -Dc_args="$cold_opt -ffunction-sections -fdata-sections -I$prefix_win/include" \
+    -Dc_link_args="-L$prefix_win/lib -Wl,--gc-sections $icf_flag -Wl,-Map=$(cygpath -m "$mpv_build/link.map") $cpp_stub_args -static $prefix_win/lib/libiconv.a -lhwy -lbrotlidec -lbrotlicommon $prefix_win/lib/libjxl_cms.a -lntdll -luserenv $cpp_runtime"
 else
   # Link the FFmpeg libraries built above and the MSYS2 static codec/rendering libraries.
   if [[ "$d3d11" == enabled ]]; then

@@ -34,7 +34,7 @@ impl Source {
             self.kind,
             DecodeOptions {
                 page,
-                fit: 0,
+                fit: None,
                 ..self.options
             },
             cancelled,

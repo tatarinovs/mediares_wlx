@@ -58,9 +58,8 @@ pub struct DecodeOptions {
     pub auto_rotate: bool,
     /// COLORREF that transparency is flattened onto.
     pub background: u32,
-    /// Longest side of the picture to decode (a square box, so turning the photo keeps it
-    /// sharp); 0 = the whole picture.
-    pub fit: u32,
+    /// Width and height to fit for display, or the whole picture if absent.
+    pub fit: Option<(u32, u32)>,
     /// Page of a multi-page file, from 0.
     pub page: u32,
 }
@@ -68,7 +67,7 @@ pub struct DecodeOptions {
 impl DecodeOptions {
     /// The same, for the whole picture.
     pub fn whole(self) -> Self {
-        DecodeOptions { fit: 0, ..self }
+        DecodeOptions { fit: None, ..self }
     }
 }
 
@@ -368,7 +367,7 @@ impl Job {
 
     /// A whole picture whose window moved on: decoding it further is wasted.
     fn is_abandoned(&self) -> bool {
-        self.key.options.fit == 0 && !self.is_wanted()
+        self.key.options.fit.is_none() && !self.is_wanted()
     }
 }
 
@@ -494,7 +493,7 @@ fn worker_loop() {
         };
 
         // Whole pictures are kept by their window only.
-        let cacheable = job.key.options.fit != 0;
+        let cacheable = job.key.options.fit.is_some();
         let cached = cacheable.then(|| cache().get(&job.key)).flatten();
         let result = cached.or_else(|| {
             let abandoned = || job.is_abandoned();
@@ -543,13 +542,12 @@ pub(crate) fn decode(
     options: DecodeOptions,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<DecodedImage> {
-    let fit = (options.fit != 0).then_some((options.fit, options.fit));
     let (img, full, exif) = decode_oriented_cancellable(
         path,
         kind,
         options.auto_rotate,
         options.page,
-        fit,
+        options.fit,
         cancelled,
     )?;
     Some(DecodedImage {
@@ -798,7 +796,7 @@ mod tests {
             options: DecodeOptions {
                 auto_rotate: true,
                 background: BACKGROUND,
-                fit: 0,
+                fit: None,
                 page: 0,
             },
         };
@@ -820,7 +818,7 @@ mod tests {
         let options = DecodeOptions {
             auto_rotate: true,
             background: BACKGROUND,
-            fit: 0,
+            fit: None,
             page: 0,
         };
         let file = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
@@ -856,7 +854,7 @@ mod tests {
             options: DecodeOptions {
                 auto_rotate: false,
                 background: 0,
-                fit: 0,
+                fit: None,
                 page: 0,
             },
         };
@@ -883,7 +881,7 @@ mod tests {
         let options = DecodeOptions {
             auto_rotate: true,
             background: BACKGROUND,
-            fit: 1920,
+            fit: Some((1920, 1080)),
             page: 0,
         };
         let file = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(name);

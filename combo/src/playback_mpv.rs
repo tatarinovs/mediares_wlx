@@ -287,12 +287,43 @@ pub const PICTURE_EXTS: &[&str] = &["heic", "heif", "hif", "avif", "jxl"];
 /// The frame at `fraction` (0..1) of the duration (the key frame before it), for thumbnails.
 pub fn video_frame(path: &Path, fraction: f64, fit: (u32, u32)) -> Option<RgbaImage> {
     let start = format!("{:.3}%", fraction.clamp(0.0, 1.0) * 100.0);
-    grab_frame(path, &start, VIDEO_FRAME_TIMEOUT, Some(fit))
+    grab_frame(path, &start, VIDEO_FRAME_TIMEOUT, Some(fit), &[]).map(|frame| frame.image)
 }
 
 /// A photo WIC can't decode, upright (mpv applies the HEIF `irot` / `imir` transforms like WIC).
-pub fn picture(path: &Path) -> Option<DynamicImage> {
-    grab_frame(path, "0", PICTURE_TIMEOUT, None).map(DynamicImage::ImageRgba8)
+pub fn picture(path: &Path, fit: Option<(u32, u32)>) -> Option<(DynamicImage, (u32, u32))> {
+    let heic = mediares_core::probe::has_extension(path, &["heic", "heif", "hif"]);
+    let options: &[(&str, &str)] = if heic {
+        // A tiled HEIC opens a decoder for each small, independent still image.
+        &[("vd-lavc-threads", "1")]
+    } else {
+        &[]
+    };
+    if let Some(fit) = fit {
+        let frame = grab_frame(path, "0", PICTURE_TIMEOUT, Some(fit), options)?;
+        if let Some(full) = frame.source_size {
+            let expected = mediares_core::image_decode::fitted_size(full, fit);
+            let (w, h) = frame.image.dimensions();
+            // If the filter is unavailable, the caller can shrink the full image.
+            if (w, h) == full
+                || (w <= fit.0
+                    && h <= fit.1
+                    && w.abs_diff(expected.0) <= 1
+                    && h.abs_diff(expected.1) <= 1)
+            {
+                return Some((DynamicImage::ImageRgba8(frame.image), full));
+            }
+        }
+        // A container rotation after scaling can change the effective bounds.
+    }
+    let frame = grab_frame(path, "0", PICTURE_TIMEOUT, None, options)?;
+    let full = frame.image.dimensions();
+    Some((DynamicImage::ImageRgba8(frame.image), full))
+}
+
+struct GrabbedFrame {
+    image: RgbaImage,
+    source_size: Option<(u32, u32)>,
 }
 
 /// The first frame from `start`, decoded without a window or sound.
@@ -301,9 +332,10 @@ fn grab_frame(
     start: &str,
     timeout: Duration,
     fit: Option<(u32, u32)>,
-) -> Option<RgbaImage> {
+    extra_options: &[(&str, &str)],
+) -> Option<GrabbedFrame> {
     let api = api()?;
-    let (w, h, mut pixels) = unsafe {
+    let ((w, h, mut pixels), source_size) = unsafe {
         let filter = fit.map(|(w, h)| {
             format!(
                 "lavfi=[scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease]",
@@ -323,11 +355,15 @@ fn grab_frame(
             ("idle", "yes"),
             ("keep-open", "yes"),
         ];
+        options.extend_from_slice(extra_options);
         if let Some(filter) = &filter {
             options.push(("vf", filter));
         }
         let handle = create_handle(api, &options)?;
-        let frame = first_frame(api, handle, path, timeout);
+        let frame = first_frame(api, handle, path, timeout).map(|frame| {
+            let source = fit.and_then(|_| Props { api, handle }.source_image_size());
+            (frame, source)
+        });
         (api.terminate_destroy)(handle);
         frame?
     };
@@ -336,7 +372,10 @@ fn grab_frame(
         .0
         .iter_mut()
         .for_each(|px| px.swap(0, 2));
-    RgbaImage::from_raw(w, h, pixels)
+    Some(GrabbedFrame {
+        image: RgbaImage::from_raw(w, h, pixels)?,
+        source_size,
+    })
 }
 
 unsafe fn first_frame(
@@ -517,6 +556,19 @@ impl Probe {
 }
 
 impl Props {
+    /// Display dimensions before scaling, in the orientation of the output frame.
+    fn source_image_size(&self) -> Option<(u32, u32)> {
+        let w = self.u32("video-params/dw")?;
+        let h = self.u32("video-params/dh")?;
+        let before = self.u32("video-params/rotate").unwrap_or(0);
+        let after = self.u32("video-out-params/rotate").unwrap_or(0);
+        match before.abs_diff(after) % 180 {
+            0 => Some((w, h)),
+            90 => Some((h, w)),
+            _ => None,
+        }
+    }
+
     fn f64(&self, name: &str) -> Option<f64> {
         unsafe { get_f64(self.api, self.handle, name) }
     }
@@ -1389,6 +1441,43 @@ impl Transport for MpvPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires libmpv and MEDIARES_TEST_HEIC_DIR"]
+    fn heic_fit_keeps_the_full_size_for_zoom() {
+        let dir = std::env::var_os("MEDIARES_TEST_HEIC_DIR").expect("fixture directory");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).expect("read fixtures") {
+            let path = entry.unwrap().path();
+            if !mediares_core::probe::has_extension(&path, &["heic"]) {
+                continue;
+            }
+            let fit = (1920, 1200);
+            let start = Instant::now();
+            let (fitted, full) = picture(&path, Some(fit)).expect("mpv fitted HEIC");
+            let fitted_time = start.elapsed();
+            let start = Instant::now();
+            let (whole, whole_size) = picture(&path, None).expect("mpv whole HEIC");
+            let whole_time = start.elapsed();
+            assert_eq!(full, whole_size, "{}", path.display());
+            assert_eq!((whole.width(), whole.height()), full);
+            let expected = mediares_core::image_decode::fitted_size(full, fit);
+            assert!(fitted.width().abs_diff(expected.0) <= 1);
+            assert!(fitted.height().abs_diff(expected.1) <= 1);
+            assert!(fitted.width() <= fit.0 && fitted.height() <= fit.1);
+            eprintln!(
+                "{}: {:?} in {:.3}s -> {}x{} in {:.3}s",
+                path.display(),
+                full,
+                whole_time.as_secs_f64(),
+                fitted.width(),
+                fitted.height(),
+                fitted_time.as_secs_f64()
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no HEIC fixtures");
+    }
 
     #[test]
     #[ignore = "requires libmpv and MEDIARES_TEST_VIDEO"]

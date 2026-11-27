@@ -12,7 +12,7 @@ index 4e5e9e3..97a9e5d 100644
  
  static bool get_desc(struct m_obj_desc *dst, int index)
 diff --git a/meson.build b/meson.build
-index b15f310..a3edf73 100644
+index b15f310..51314f6 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -1067,8 +1067,8 @@ if features['spirv-cross']
@@ -21,8 +21,8 @@ index b15f310..a3edf73 100644
  d3d11 = get_option('d3d11').require(
 -    features['win32-desktop'] and features['shaderc'] and features['spirv-cross'],
 -    error_message: 'Either is not a win32 desktop or shaderc nor spirv-cross were found!',
-+    features['win32-desktop'] and features['spirv-cross'],
-+    error_message: 'Either is not a win32 desktop or spirv-cross was not found!',
++    features['win32-desktop'],
++    error_message: 'win32 desktop is not enabled!',
  )
  features += {'d3d11': d3d11.allowed()}
  if features['d3d11']
@@ -94,24 +94,102 @@ index fb539e5..3252de5 100644
  
      ra_ctx->ra = ra_d3d11_create(init_params->device, ctx->log, ra_ctx->spirv);
 diff --git a/video/out/d3d11/ra_d3d11.c b/video/out/d3d11/ra_d3d11.c
-index b0906cd..48580fb 100644
+index b0906cd..6723c2f 100644
 --- a/video/out/d3d11/ra_d3d11.c
 +++ b/video/out/d3d11/ra_d3d11.c
-@@ -1,3 +1,4 @@
+@@ -1,9 +1,12 @@
 +#include "config.h"
  #include <windows.h>
  #include <versionhelpers.h>
  #include <d3d11_1.h>
-@@ -1792,6 +1793,8 @@ error:
+ #include <dxgi1_2.h>
+ #include <d3dcompiler.h>
++#if HAVE_SPIRV_CROSS
+ #include <spirv_cross_c.h>
++#endif
+ 
+ #include "common/msg.h"
+ #include "osdep/io.h"
+@@ -912,6 +915,7 @@ static const char *get_shader_target(struct ra *ra, enum glsl_shader type)
+     return NULL;
+ }
+ 
++#if HAVE_SHADERC && HAVE_SPIRV_CROSS
+ static const char *shader_type_name(enum glsl_shader type)
+ {
+     switch (type) {
+@@ -921,6 +925,7 @@ static const char *shader_type_name(enum glsl_shader type)
+     default:                   return "unknown";
+     }
+ }
++#endif
+ 
+ static bool setup_clear_rpass(struct ra *ra)
+ {
+@@ -1309,6 +1314,7 @@ static int desc_namespace(struct ra *ra, enum ra_vartype type)
+     return type;
+ }
+ 
++#if HAVE_SHADERC && HAVE_SPIRV_CROSS
+ static bool compile_glsl(struct ra *ra, enum glsl_shader type,
+                          const char *glsl, ID3DBlob **out)
+ {
+@@ -1419,6 +1425,7 @@ done:
+     talloc_free(ta_ctx);
+     return success;
+ }
++#endif
+ 
+ static void renderpass_destroy(struct ra *ra, struct ra_renderpass *pass)
+ {
+@@ -1434,6 +1441,7 @@ static void renderpass_destroy(struct ra *ra, struct ra_renderpass *pass)
+     talloc_free(pass);
+ }
+ 
++#if HAVE_SHADERC && HAVE_SPIRV_CROSS
+ static D3D11_BLEND map_ra_blend(enum ra_blend blend)
+ {
+     switch (blend) {
+@@ -1444,6 +1452,7 @@ static D3D11_BLEND map_ra_blend(enum ra_blend blend)
+     case RA_BLEND_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
+     };
+ }
++#endif
+ 
+ static size_t vbuf_upload(struct ra *ra, void *data, size_t size)
+ {
+@@ -1511,6 +1520,7 @@ static size_t vbuf_upload(struct ra *ra, void *data, size_t size)
+     return offset;
+ }
+ 
++#if HAVE_SHADERC && HAVE_SPIRV_CROSS
+ static const char cache_magic[4] MP_NONSTRING = "RD11";
+ static const uint32_t cache_version = 4;
+ 
+@@ -1789,9 +1799,12 @@ error:
+     return NULL;
+ }
+ 
++#endif
++
  static struct ra_renderpass *renderpass_create(struct ra *ra,
      const struct ra_renderpass_params *params)
  {
-+    if (!HAVE_SHADERC)
-+        return NULL;
++#if HAVE_SHADERC && HAVE_SPIRV_CROSS
      struct ra_renderpass *pass = talloc_zero(NULL, struct ra_renderpass);
      pass->params = *ra_renderpass_params_copy(pass, params);
      pass->params.cached_program = (bstr){0};
-@@ -2274,9 +2277,9 @@ struct ra *ra_d3d11_create(ID3D11Device *dev, struct mp_log *log,
+@@ -1802,6 +1815,9 @@ static struct ra_renderpass *renderpass_create(struct ra *ra,
+     } else {
+         return renderpass_create_raster(ra, pass, params);
+     }
++#else
++    return NULL;
++#endif
+ }
+ 
+ static void renderpass_run_raster(struct ra *ra,
+@@ -2274,9 +2290,9 @@ struct ra *ra_d3d11_create(ID3D11Device *dev, struct mp_log *log,
  
      // Even Direct3D 10level9 supports 3D textures
      ra->caps = RA_CAP_TEX_3D | RA_CAP_DIRECT_UPLOAD | RA_CAP_BUF_RO |

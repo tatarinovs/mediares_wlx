@@ -1,0 +1,555 @@
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -24,6 +24,7 @@
+
+ #include <libavutil/buffer.h>
+ #include <libavutil/common.h>
++#include <libavutil/cpu.h>
+ #include <libavutil/rational.h>
+
+ #include "options/options.h"
+@@ -40,6 +41,7 @@
+ #include "common/global.h"
+ #include "common/recorder.h"
+ #include "misc/dispatch.h"
++#include "misc/thread_pool.h"
+
+ #include "audio/aframe.h"
+ #include "video/out/vo.h"
+@@ -149,6 +151,14 @@
+     },
+ };
+
++struct tile_worker {
++    struct mp_thread_pool *pool;
++    mp_mutex lock;
++    mp_cond idle;
++    mp_mutex run_lock;
++    bool started, pending, dirty, closing;
++};
++
+ struct priv {
+     struct mp_log *log;
+     struct sh_stream *header;
+@@ -225,6 +235,7 @@
+     bool dec_thread_lock; // debugging (esp. for no-thread case)
+     mp_thread dec_thread;
+     bool dec_thread_valid;
++    struct tile_worker *tile_worker;
+     mp_mutex cache_lock;
+
+     // --- Protected by cache_lock.
+@@ -290,7 +301,9 @@
+ // If no decoder thread is running, this is a no-op, except for some debug stuff.
+ static void thread_lock(struct priv *p)
+ {
+-    if (p->dec_dispatch)
++    if (p->tile_worker)
++        mp_mutex_lock(&p->tile_worker->run_lock);
++    else if (p->dec_dispatch)
+         mp_dispatch_lock(p->dec_dispatch);
+
+     mp_assert(!p->dec_thread_lock);
+@@ -303,7 +316,9 @@
+     mp_assert(p->dec_thread_lock);
+     p->dec_thread_lock = false;
+
+-    if (p->dec_dispatch)
++    if (p->tile_worker)
++        mp_mutex_unlock(&p->tile_worker->run_lock);
++    else if (p->dec_dispatch)
+         mp_dispatch_unlock(p->dec_dispatch);
+ }
+
+@@ -1014,7 +1029,7 @@
+         p->decoder->control(p->decoder->f, VDCTRL_SET_FRAMEDROP, &framedrop_type);
+     }
+
+-    if (!p->dec_dispatch && p->public.recorder_sink)
++    if (!p->dec_dispatch && !p->tile_worker && p->public.recorder_sink)
+         mp_recorder_feed_packet(p->public.recorder_sink, packet);
+
+     double pkt_pts = packet ? packet->pts : MP_NOPTS_VALUE;
+@@ -1186,7 +1201,7 @@
+     struct mp_async_queue_config cfg = {
+         .max_bytes = p->queue_opts->max_bytes,
+         .sample_unit = AQUEUE_UNIT_SAMPLES,
+-        .max_samples = p->queue_opts->max_samples,
++        .max_samples = p->tile_worker ? 1 : p->queue_opts->max_samples,
+         .max_duration = p->queue_opts->max_duration,
+     };
+     mp_async_queue_set_config(p->queue, cfg);
+@@ -1224,6 +1239,47 @@
+     MP_THREAD_RETURN();
+ }
+
++static void tile_run(void *opaque)
++{
++    struct priv *p = opaque;
++    struct tile_worker *tile = p->tile_worker;
++    mp_mutex_lock(&tile->lock);
++    bool run = !tile->closing;
++    tile->dirty = false;
++    mp_mutex_unlock(&tile->lock);
++
++    if (run) {
++        mp_mutex_lock(&tile->run_lock);
++        mp_filter_graph_run(p->dec_root_filter);
++        update_cached_values(p);
++        mp_mutex_unlock(&tile->run_lock);
++    }
++
++    mp_mutex_lock(&tile->lock);
++    if (!tile->closing && tile->dirty) {
++        mp_thread_pool_queue(tile->pool, tile_run, p);
++    } else {
++        tile->pending = false;
++        mp_cond_signal(&tile->idle);
++    }
++    mp_mutex_unlock(&tile->lock);
++}
++
++static void tile_wakeup(void *opaque)
++{
++    struct priv *p = opaque;
++    struct tile_worker *tile = p->tile_worker;
++    mp_mutex_lock(&tile->lock);
++    if (tile->started && !tile->closing) {
++        tile->dirty = true;
++        if (!tile->pending) {
++            tile->pending = true;
++            mp_thread_pool_queue(tile->pool, tile_run, p);
++        }
++    }
++    mp_mutex_unlock(&tile->lock);
++}
++
+ static void public_f_reset(struct mp_filter *f)
+ {
+     struct priv *p = f->priv;
+@@ -1233,9 +1289,12 @@
+         mp_async_queue_reset(p->queue);
+         thread_lock(p);
+         mp_filter_reset(p->dec_root_filter);
+-        mp_dispatch_interrupt(p->dec_dispatch);
++        if (p->dec_dispatch)
++            mp_dispatch_interrupt(p->dec_dispatch);
+         thread_unlock(p);
+         mp_async_queue_resume(p->queue);
++        if (p->tile_worker)
++            tile_wakeup(p);
+     }
+ }
+
+@@ -1254,10 +1313,24 @@
+         p->dec_thread_valid = false;
+     }
+
++    struct tile_worker *tile = p->tile_worker;
++    if (tile) {
++        mp_mutex_lock(&tile->lock);
++        tile->closing = true;
++        while (tile->pending)
++            mp_cond_wait(&tile->idle, &tile->lock);
++        mp_mutex_unlock(&tile->lock);
++    }
++
+     mp_filter_free_children(f);
+
+     talloc_free(p->dec_root_filter);
+     talloc_free(p->queue);
++    if (tile) {
++        mp_mutex_destroy(&tile->run_lock);
++        mp_cond_destroy(&tile->idle);
++        mp_mutex_destroy(&tile->lock);
++    }
+     mp_mutex_destroy(&p->cache_lock);
+ }
+
+@@ -1288,6 +1361,9 @@
+
+     mp_filter_graph_interrupt(p->dec_root_filter);
+ }
++
++static struct mp_decoder_wrapper *create_decoder_wrapper(struct mp_filter *parent,
++    struct sh_stream *src, struct mp_thread_pool *tile_pool);
+
+ // Build the multi-decoder + libavfilter merge subgraph for a stream group
+ // track.
+@@ -1329,6 +1405,18 @@
+         return false;
+     }
+
++    struct mp_thread_pool *tile_pool = NULL;
++    if (p->header->image && p->header->type == STREAM_VIDEO && g->num_members >= 8 &&
++        p->codec->codec && strcmp(p->codec->codec, "hevc") == 0 &&
++        mp_vd_lavc_single_thread(public_f->global))
++    {
++        int threads = MPCLAMP(av_cpu_count(), 1, 8);
++        if (threads > 1)
++            tile_pool = mp_thread_pool_create(p, threads, threads, threads);
++        if (tile_pool)
++            mp_lavfi_request_inputs_together(lavfi);
++    }
++
+     for (int i = 0; i < g->num_members; i++) {
+         struct sh_stream *m = g->members[i];
+         if (!m) {
+@@ -1340,7 +1428,7 @@
+             return false;
+         }
+
+-        struct mp_decoder_wrapper *child = mp_decoder_wrapper_create(public_f, m);
++        struct mp_decoder_wrapper *child = create_decoder_wrapper(public_f, m, tile_pool);
+         if (!child)
+             return false;
+         MP_TARRAY_APPEND(p, p->children, p->num_children, child);
+@@ -1364,8 +1452,8 @@
+     return true;
+ }
+
+-struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
+-                                                     struct sh_stream *src)
++static struct mp_decoder_wrapper *create_decoder_wrapper(struct mp_filter *parent,
++    struct sh_stream *src, struct mp_thread_pool *tile_pool)
+ {
+     struct mp_filter *public_f = mp_filter_create(parent, &decode_wrapper_filter);
+     if (!public_f)
+@@ -1413,12 +1501,25 @@
+         goto error;
+     }
+
+-    if (p->queue_opts && p->queue_opts->use_queue) {
++    if (tile_pool) {
++        struct tile_worker *tile = talloc_zero(p, struct tile_worker);
++        p->tile_worker = tile;
++        tile->pool = tile_pool;
++        mp_mutex_init(&tile->lock);
++        mp_cond_init(&tile->idle);
++        mp_mutex_init(&tile->run_lock);
++    }
++
++    if (p->tile_worker || (p->queue_opts && p->queue_opts->use_queue)) {
+         p->queue = mp_async_queue_create();
+-        p->dec_dispatch = mp_dispatch_create(p);
+         p->dec_root_filter = mp_filter_create_root(public_f->global);
+-        mp_filter_graph_set_wakeup_cb(p->dec_root_filter, wakeup_dec_thread, p);
+-        mp_dispatch_set_onlock_fn(p->dec_dispatch, onlock_dec_thread, p);
++        if (p->tile_worker) {
++            mp_filter_graph_set_wakeup_cb(p->dec_root_filter, tile_wakeup, p);
++        } else {
++            p->dec_dispatch = mp_dispatch_create(p);
++            mp_filter_graph_set_wakeup_cb(p->dec_root_filter, wakeup_dec_thread, p);
++            mp_dispatch_set_onlock_fn(p->dec_dispatch, onlock_dec_thread, p);
++        }
+
+         struct mp_stream_info *sinfo = mp_filter_find_stream_info(parent);
+         if (sinfo) {
+@@ -1426,6 +1527,7 @@
+             p->stream_info = (struct mp_stream_info){
+                 .dr_vo = sinfo->dr_vo,
+                 .hwdec_devs = sinfo->hwdec_devs,
++                .force_swdec = p->tile_worker && sinfo->force_swdec,
+             };
+         }
+
+@@ -1456,8 +1558,8 @@
+         mp_pin_connect(f_out->pins[0], p->decf->pins[0]);
+         out_pin = f_in->pins[0];
+
+-        p->dec_thread_valid = true;
+-        if (mp_thread_create(&p->dec_thread, dec_thread, p)) {
++        p->dec_thread_valid = !p->tile_worker;
++        if (p->dec_thread_valid && mp_thread_create(&p->dec_thread, dec_thread, p)) {
+             p->dec_thread_valid = false;
+             goto error;
+         }
+@@ -1468,11 +1570,23 @@
+     mp_pin_connect(public_f->ppins[0], out_pin);
+
+     public_f_reset(public_f);
++    if (p->tile_worker) {
++        mp_mutex_lock(&p->tile_worker->lock);
++        p->tile_worker->started = true;
++        mp_mutex_unlock(&p->tile_worker->lock);
++        tile_wakeup(p);
++    }
+
+     return &p->public;
+ error:
+     talloc_free(public_f);
+     return NULL;
++}
++
++struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
++                                                     struct sh_stream *src)
++{
++    return create_decoder_wrapper(parent, src, NULL);
+ }
+
+ void lavc_process(struct mp_filter *f, struct lavc_state *state,
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -116,6 +116,10 @@
+
+ // Convenience wrapper for lavc based decoders. Treat lavc_state as private;
+ // init to all-0 on init and resets.
++struct mpv_global;
++// Whether HEVC decoder instances can run in parallel without nested threading.
++bool mp_vd_lavc_single_thread(struct mpv_global *global);
++
+ struct lavc_state {
+     bool eof_returned;
+     bool packets_sent;
+--- a/filters/f_lavfi.c
++++ b/filters/f_lavfi.c
+@@ -72,6 +72,7 @@
+     bool initialized;
+
+     bool warned_nospeed;
++    bool request_inputs_together;
+
+     // Graph is draining to either handle format changes (if input format
+     // changes for one pad, recreate the graph after draining all buffered
+@@ -388,6 +389,12 @@
+     }
+ }
+
++void mp_lavfi_request_inputs_together(struct mp_lavfi *lavfi)
++{
++    struct lavfi *c = lavfi->f->priv;
++    c->request_inputs_together = true;
++}
++
+ // Attempt to initialize all pads. Return true if all are initialized, or
+ // false if more data is needed (or on error).
+ static bool init_pads(struct lavfi *c)
+@@ -431,9 +438,17 @@
+         mp_frame_unref(&pad->in_fmt);
+
+         read_pad_input(c, pad);
+-        // no input data, format unknown, can't init, wait longer.
+-        if (!pad->pending.type)
++        // Start the other video inputs while this one is producing its frame.
++        if (!pad->pending.type) {
++            if (c->request_inputs_together) {
++                for (int m = n + 1; m < c->num_in_pads; m++) {
++                    struct lavfi_pad *next = c->in_pads[m];
++                    if (!next->buffer && !next->pending.type)
++                        mp_pin_out_request_data(next->pin);
++                }
++            }
+             return false;
++        }
+
+         if (mp_frame_is_data(pad->pending)) {
+             mp_assert(pad->pending.type == pad->type);
+--- a/filters/f_lavfi.h
++++ b/filters/f_lavfi.h
+@@ -21,6 +21,9 @@
+                                        char *hwdec_interop,
+                                        char **graph_opts, const char *graph);
+
++// Request the first frames together when the inputs are decoded in parallel.
++void mp_lavfi_request_inputs_together(struct mp_lavfi *lavfi);
++
+ // Unlike mp_lavfi_create_graph(), this creates a single filter, using explicit
+ // options, and without involving the libavfilter graph parser. Instead of
+ // a graph, it takes a filter name, and a key-value list of filter options
+--- a/player/screenshot.c
++++ b/player/screenshot.c
+@@ -20,6 +20,7 @@
+ #include <time.h>
+
+ #include <libavcodec/avcodec.h>
++#include <libavutil/cpu.h>
+
+ #include "osdep/io.h"
+
+@@ -429,8 +430,9 @@
+     return image;
+ }
+
+-struct mp_image *convert_image(struct mp_image *image, int destfmt,
+-                               struct mpv_global *global, struct mp_log *log)
++static struct mp_image *convert_image_with_threads(struct mp_image *image, int destfmt,
++                                                   struct mpv_global *global, struct mp_log *log,
++                                                   int threads)
+ {
+     int d_w, d_h;
+     mp_image_params_get_dsize(&image->params, &d_w, &d_h);
+@@ -460,7 +462,8 @@
+     sws->log = log;
+     if (global)
+         mp_sws_enable_cmdline_opts(sws, global);
+-    bool ok = mp_sws_scale(sws, dst, image) >= 0;
++    bool ok = (threads > 1 ? mp_sws_scale_slices(sws, dst, image, threads)
++                          : mp_sws_scale(sws, dst, image)) >= 0;
+     talloc_free(sws);
+
+     if (!ok) {
+@@ -472,6 +475,12 @@
+     return dst;
+ }
+
++struct mp_image *convert_image(struct mp_image *image, int destfmt,
++                               struct mpv_global *global, struct mp_log *log)
++{
++    return convert_image_with_threads(image, destfmt, global, log, 1);
++}
++
+ // mode is the same as in screenshot_get()
+ static struct mp_image *screenshot_get_rgb(struct MPContext *mpctx, int mode,
+                                            bool high_depth, enum mp_imgfmt format)
+@@ -479,8 +488,17 @@
+     struct mp_image *mpi = screenshot_get(mpctx, mode, high_depth);
+     if (!mpi)
+         return NULL;
+-    struct mp_image *res = convert_image(mpi, format, mpctx->global,
+-                                         mpctx->log);
++    int threads = 1;
++    if (mode == 0 && mpctx->vo_chain && mpctx->vo_chain->track &&
++        mpctx->vo_chain->track->image && mpi->imgfmt == IMGFMT_420P &&
++        mpi->params.p_w == mpi->params.p_h &&
++        (format == IMGFMT_BGR0 || format == IMGFMT_BGRA) &&
++        (int64_t)mpi->w * mpi->h >= 8000000)
++    {
++        threads = MPCLAMP(av_cpu_count(), 1, 4);
++    }
++    struct mp_image *res = convert_image_with_threads(mpi, format, mpctx->global,
++                                                      mpctx->log, threads);
+     talloc_free(mpi);
+     return res;
+ }
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -179,6 +179,16 @@
+     },
+ };
+
++bool mp_vd_lavc_single_thread(struct mpv_global *global)
++{
++    struct m_config_cache *cache = m_config_cache_alloc(NULL, global, &vd_lavc_conf);
++    const struct vd_lavc_params *opts = cache->opts;
++    // Only parallelize across tiles when each codec instance has one thread.
++    bool single = opts->threads == 1 && (!opts->avopts || !opts->avopts[0]);
++    talloc_free(cache);
++    return single;
++}
++
+ struct hwdec_info {
+     char name[64];
+     char method_name[24]; // non-unique name describing the hwdec method
+--- a/video/sws_utils.c
++++ b/video/sws_utils.c
+@@ -229,7 +229,7 @@
+
+ // Reinitialize (if needed) - return error code.
+ // Optional, but possibly useful to avoid having to handle mp_sws_scale errors.
+-int mp_sws_reinit(struct mp_sws_context *ctx)
++static int reinit_with_threads(struct mp_sws_context *ctx, int threads)
+ {
+     struct mp_image_params src = ctx->src;
+     struct mp_image_params dst = ctx->dst;
+@@ -295,6 +295,7 @@
+     int d_range = dst.repr.levels == PL_COLOR_LEVELS_FULL;
+
+     av_opt_set_int(ctx->sws, "sws_flags", ctx->flags, 0);
++    av_opt_set_int(ctx->sws, "threads", threads, 0);
+
+     av_opt_set_int(ctx->sws, "srcw", src.w, 0);
+     av_opt_set_int(ctx->sws, "srch", src.h, 0);
+@@ -334,9 +335,20 @@
+ success:
+ #endif
+
++    if (!ctx->zimg_ok && threads > 1)
++        ctx->supports_csp =
++            sws_setColorspaceDetails(ctx->sws, sws_getCoefficients(s_csp), s_range,
++                                     sws_getCoefficients(d_csp), d_range,
++                                     0, 1 << 16, 1 << 16) >= 0;
++
+     ctx->force_reload = false;
+     *ctx->cached = *ctx;
+     return 1;
++}
++
++int mp_sws_reinit(struct mp_sws_context *ctx)
++{
++    return reinit_with_threads(ctx, 1);
+ }
+
+ static struct mp_image *check_alignment(struct mp_log *log,
+@@ -378,13 +390,13 @@
+ // Scale from src to dst - if src/dst have different parameters from previous
+ // calls, the context is reinitialized. Return error code. (It can fail if
+ // reinitialization was necessary, and swscale returned an error.)
+-int mp_sws_scale(struct mp_sws_context *ctx, struct mp_image *dst,
+-                 struct mp_image *src)
++static int scale_with_threads(struct mp_sws_context *ctx, struct mp_image *dst,
++                              struct mp_image *src, int threads)
+ {
+     ctx->src = src->params;
+     ctx->dst = dst->params;
+
+-    int r = mp_sws_reinit(ctx);
++    int r = reinit_with_threads(ctx, threads);
+     if (r < 0) {
+         MP_ERR(ctx, "libswscale initialization failed.\n");
+         return r;
+@@ -415,13 +427,41 @@
+     if (a_src != src)
+         mp_image_copy(a_src, src);
+
+-    sws_scale(ctx->sws, (const uint8_t *const *) a_src->planes, a_src->stride,
+-              0, a_src->h, a_dst->planes, a_dst->stride);
++    if (threads > 1) {
++        AVFrame *src_frame = mp_image_to_av_frame(a_src);
++        AVFrame *dst_frame = mp_image_to_av_frame(a_dst);
++        r = src_frame && dst_frame && dst_frame->buf[0]
++            ? sws_scale_frame(ctx->sws, dst_frame, src_frame) : AVERROR(ENOMEM);
++        av_frame_free(&src_frame);
++        av_frame_free(&dst_frame);
++    } else {
++        r = sws_scale(ctx->sws, (const uint8_t *const *)a_src->planes, a_src->stride,
++                      0, a_src->h, a_dst->planes, a_dst->stride);
++    }
++    if (r < 0)
++        return r;
+
+     if (a_dst != dst)
+         mp_image_copy(dst, a_dst);
+
+     return 0;
++}
++
++int mp_sws_scale(struct mp_sws_context *ctx, struct mp_image *dst,
++                 struct mp_image *src)
++{
++    return scale_with_threads(ctx, dst, src, 1);
++}
++
++// Used with a short-lived screenshot context.
++int mp_sws_scale_slices(struct mp_sws_context *ctx, struct mp_image *dst,
++                        struct mp_image *src, int threads)
++{
++    ctx->force_reload = true;
++    if (scale_with_threads(ctx, dst, src, threads) >= 0)
++        return 0;
++    ctx->force_reload = true;
++    return mp_sws_scale(ctx, dst, src);
+ }
+
+ int mp_image_sw_blur_scale(struct mp_image *dst, struct mp_image *src,
+--- a/video/sws_utils.h
++++ b/video/sws_utils.h
+@@ -69,5 +69,9 @@
+ int mp_sws_scale(struct mp_sws_context *ctx, struct mp_image *dst,
+                  struct mp_image *src);
+
++// Use a dedicated context for single-shot conversion with multiple workers.
++int mp_sws_scale_slices(struct mp_sws_context *ctx, struct mp_image *dst,
++                        struct mp_image *src, int threads);
++
+ bool mp_sws_supports_formats(struct mp_sws_context *ctx,
+                              int imgfmt_out, int imgfmt_in);

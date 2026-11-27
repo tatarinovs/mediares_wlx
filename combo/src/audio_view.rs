@@ -756,7 +756,7 @@ pub fn folder_cover(track: &Path) -> Option<Arc<DecodedImage>> {
             auto_rotate: false,
             background: BACKGROUND,
             // Scans of several thousand pixels are reduced while decoding, like embedded art.
-            fit: image_cache::PICTURE_SIDE,
+            fit: Some((image_cache::PICTURE_SIDE, image_cache::PICTURE_SIDE)),
             page: 0,
         },
     )

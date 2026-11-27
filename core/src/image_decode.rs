@@ -146,9 +146,11 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-/// Decodes a picture WIC couldn't (no Store extension for its format), turned upright by the
-/// container's own rotation as WIC does.
-pub type FallbackDecoder = fn(&Path) -> Option<DynamicImage>;
+type ImageSize = (u32, u32);
+
+/// Decodes a picture WIC couldn't, with the container's transforms applied. Returns the image
+/// fitted into the requested bounds, if any, and its size at full resolution.
+pub type FallbackDecoder = fn(&Path, Option<ImageSize>) -> Option<(DynamicImage, ImageSize)>;
 
 struct Fallback {
     extensions: &'static [&'static str],
@@ -169,23 +171,40 @@ fn fallback_for(path: &Path) -> Option<&'static Fallback> {
         .filter(|f| crate::probe::has_extension(path, f.extensions))
 }
 
-fn decode_fallback(path: &Path) -> Option<DynamicImage> {
-    (fallback_for(path)?.decode)(path)
-        .filter(|img| (img.width() as u64) * (img.height() as u64) <= MAX_PIXELS)
-}
-
 /// A standard image by whichever decoder owns its format; files the `image` crate cannot read
 /// (unusual BMP variants, ...) get a second chance through WIC.
-fn decode_standard(path: &Path) -> Option<DynamicImage> {
-    if crate::svg::handles(path) {
-        return crate::svg::decode(path);
-    }
-    if crate::wic_decode::handles(path) {
-        return crate::wic_decode::decode(path).or_else(|| decode_fallback(path));
-    }
-    open(path)
-        .and_then(decode)
-        .or_else(|| crate::wic_decode::decode(path))
+fn decode_standard(path: &Path, fit: Option<ImageSize>) -> Option<(DynamicImage, ImageSize)> {
+    let (img, full) = if crate::wic_decode::handles(path) {
+        match crate::wic_decode::decode(path) {
+            Some(img) => with_size(img),
+            None => {
+                let (img, (w, h)) = (fallback_for(path)?.decode)(path, fit)?;
+                if !valid_dimensions(w, h) {
+                    return None;
+                }
+                (img, (w, h))
+            }
+        }
+    } else {
+        let img = if crate::svg::handles(path) {
+            crate::svg::decode(path)
+        } else {
+            open(path)
+                .and_then(decode)
+                .or_else(|| crate::wic_decode::decode(path))
+        }?;
+        with_size(img)
+    };
+    let img = match fit {
+        Some(fit) => shrunk(img, fit),
+        None => img,
+    };
+    Some((img, full))
+}
+
+fn with_size(img: DynamicImage) -> (DynamicImage, ImageSize) {
+    let size = (img.width(), img.height());
+    (img, size)
 }
 
 /// Decodes an in-memory image (format detected from content) under the shared limits.
@@ -200,7 +219,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DynamicImage> {
 /// PSD via the merged composite (or its thumbnail).
 pub fn decode_file(path: &Path, kind: MediaType) -> Option<DynamicImage> {
     match kind {
-        MediaType::StandardImage => decode_standard(path),
+        MediaType::StandardImage => decode_standard(path, None).map(|(img, _)| img),
         #[cfg(feature = "raw-preview")]
         MediaType::RawImage => decode_bytes(&crate::raw_preview::extract_raw_preview(path)?),
         #[cfg(feature = "psd-preview")]
@@ -250,7 +269,7 @@ pub fn decode_for_gray_analysis(
                     return Some(res);
                 }
             }
-            let img = decode_standard(path)?;
+            let (img, _) = decode_standard(path, None)?;
             let full = (img.width(), img.height());
             Some((shrunk(img, fit).into_luma8(), full))
         }
@@ -301,6 +320,14 @@ fn decode_turned_fitted(
     if frame > 0 {
         return None;
     }
+    let unturned_fit = if (5..=8).contains(&orientation) {
+        (fit.1, fit.0)
+    } else {
+        fit
+    };
+    if kind == MediaType::StandardImage {
+        return decode_standard(path, Some(unturned_fit)).map(|(img, full)| (img, full, false));
+    }
     #[cfg(feature = "raw-preview")]
     if kind == MediaType::RawImage {
         let preview = crate::raw_preview::extract_raw_preview_for(path, Some(fit.0.max(fit.1)))?;
@@ -310,11 +337,11 @@ fn decode_turned_fitted(
         }
         let img = decode_bytes(&preview)?;
         let full = (img.width(), img.height());
-        return Some((shrunk(img, fit), full, false));
+        return Some((shrunk(img, unturned_fit), full, false));
     }
     let img = decode_file(path, kind)?;
     let full = (img.width(), img.height());
-    Some((shrunk(img, fit), full, false))
+    Some((shrunk(img, unturned_fit), full, false))
 }
 
 /// `img` fitted into `fit` (never enlarged).

@@ -6,9 +6,11 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use mediares_core::image_decode::{header_looks_decodable, may_have_pages};
 use mediares_core::probe::{probe_file, MediaGroup, MediaType};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -823,7 +825,7 @@ impl ViewerState {
         DecodeOptions {
             auto_rotate: self.config.auto_rotate_exif,
             background: self.config.photo_background,
-            fit: screen_side(self.hwnd),
+            fit: screen_size(self.hwnd),
             page: self.page,
         }
     }
@@ -1113,20 +1115,33 @@ fn turned(img: Arc<DecodedImage>, quarter_turns: u8) -> Arc<DecodedImage> {
     }
 }
 
-/// The longer side of the monitor showing `hwnd`: photos are decoded to fit a square of it, so
-/// they stay sharp in fullscreen and when turned. 0 (the whole picture) if it is unknown.
-fn screen_side(hwnd: HWND) -> u32 {
+/// The resolution of the monitor showing `hwnd`, in physical pixels.
+fn screen_size(hwnd: HWND) -> Option<(u32, u32)> {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return 0;
+        if EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .as_bool()
+            && mode.dmPelsWidth > 0
+            && mode.dmPelsHeight > 0
+        {
+            return Some((mode.dmPelsWidth, mode.dmPelsHeight));
         }
-        let rc = info.rcMonitor;
-        (rc.right - rc.left).max(rc.bottom - rc.top).max(0) as u32
+        let rc = info.monitorInfo.rcMonitor;
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
     }
 }
 
