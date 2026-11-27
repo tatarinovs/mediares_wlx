@@ -19,6 +19,7 @@ if /i "%~1"=="d3d11-lto-gcc" (
 )
 if not "%~1"=="" if /i not "%~1"=="%PROFILE%" goto usage
 if not "%~2"=="" goto usage
+if "%MPV_ENABLE_VVC%"=="1" set "OUTPUT=%OUTPUT%\vvc"
 set "CHERE_INVOKING=1"
 pushd "%~dp0" || exit /b 1
 "%MSYS2_ROOT%\usr\bin\bash.exe" -lc "bash scripts/build_compact_mpv.sh %PROFILE%"

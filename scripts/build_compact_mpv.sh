@@ -68,6 +68,11 @@ case "$profile" in
     ;;
   *) printf 'Usage: %s [d3d11|opengl-lto|d3d11-lto|d3d11-lto-gcc]\n' "$0" >&2; exit 2 ;;
 esac
+vvc_options=()
+if [[ "${MPV_ENABLE_VVC:-0}" == 1 ]]; then
+  output="$output/vvc"
+  vvc_options=(--enable-decoder=vvc --enable-demuxer=vvc --enable-parser=vvc)
+fi
 if [[ "${MSYSTEM:-}" != "$msystem" ]]; then
   printf 'Run build_compact_mpv.bat %s or use an MSYS2 %s shell.\n' "$profile" "$msystem" >&2
   exit 2
@@ -175,6 +180,7 @@ if $compact; then
 fi
 
 cd "$work/ffbuild"
+# The mpegps demuxer uses mpegvideo probing to identify video streams in VOB/MPG.
 "$src/ffmpeg/configure" \
   --prefix="$prefix" \
   --cc="$compiler" "${ff_tools[@]}" "${ff_lto[@]}" \
@@ -193,8 +199,19 @@ cd "$work/ffbuild"
   --enable-libjxl \
   --enable-protocol=file,pipe \
   --enable-demuxer=mov,matroska,avi,asf,mpegps,mpegts,flv,ogg,wav,mp3,flac,aac,ac3,eac3,dts,ape,wv,aiff,image2,image2pipe,image_jpegxl_pipe,jpegxl_anim,h264,hevc,av1,obu,m4v \
-  --enable-decoder=h264,hevc,av1,libdav1d,libjxl,vp8,vp9,mpeg1video,mpeg2video,mpeg4,mjpeg,png,webp,rawvideo,prores,vc1,wmv3,theora,aac,mp3,ac3,eac3,dca,flac,alac,opus,vorbis,ape,wavpack,wmav2,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,ass,ssa,subrip,movtext \
+  --enable-decoder=h264,hevc,av1,libdav1d,libjxl,vp8,vp9,mpeg1video,mpeg2video,mpeg4,mjpeg,png,webp,rawvideo,prores,vc1,wmv2,wmv3,theora,aac,mp3,ac3,eac3,dca,flac,alac,opus,vorbis,ape,wavpack,wmav2,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,ass,ssa,subrip,movtext \
+  --enable-demuxer=rm,dv \
+  --enable-demuxer=mpegvideo \
+  --enable-decoder=rv10,rv20,rv30,rv40,ra_144,ra_288,cook,atrac3,sipr \
+  --enable-decoder=wmv1,wmav1,wmapro,wmalossless,wmavoice,msmpeg4v1,msmpeg4v2,msmpeg4v3,cinepak,indeo3,indeo4,indeo5,h263i,h263p,flv,vp6,vp6a,vp6f,svq1,svq3,dvvideo,ffv1,huffyuv,utvideo \
+  --enable-decoder=mp1,mp2,truehd,mlp,amrnb,amrwb,speex,pcm_alaw,pcm_mulaw,pcm_u8,adpcm_ima_wav,adpcm_ms \
+  --enable-demuxer=sup,vobsub,mxf,dnxhd,caf,w64,au,tta,tak,mpc,mpc8,dsf,iff,amr,truehd,mlp \
+  --enable-decoder=pcm_dvd,pcm_bluray,pgssub,dvdsub,dvbsub \
+  --enable-decoder=dnxhd,cfhd,jpeg2000,s302m,qtrle,mjpegb,fraps,cscd,tscc,tscc2 \
+  --enable-decoder=tta,tak,mpc7,mpc8,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,dst,pcm_s32be,pcm_f64le,pcm_f64be \
+  --enable-parser=dnxhd,jpeg2000,dvbsub,dvdsub,tak,amr \
   --enable-parser=h264,hevc,av1,vp9,mpegaudio,mpegvideo,mpeg4video,aac,ac3,dca,flac,opus,mjpeg \
+  "${vvc_options[@]}" \
   --enable-filter=scale,format,buffer,buffersink,abuffer,abuffersink,aresample,aformat,volume,atempo,transpose,hflip,vflip,crop,pad,yadif,xstack \
   --enable-d3d11va \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,av1_d3d11va \
