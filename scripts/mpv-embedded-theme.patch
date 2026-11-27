@@ -1,0 +1,13 @@
+diff --git a/video/out/w32_common.c b/video/out/w32_common.c
+--- a/video/out/w32_common.c
++++ b/video/out/w32_common.c
+@@ -1175,5 +1175,9 @@ static void update_corners_pref(const struct vo_w32_state *w32)
+ // but it just doesn't work as documented.
+ static void update_dark_mode(const struct vo_w32_state *w32)
+ {
++    // The host controls the theme when mpv renders into an embedded window.
++    if (w32->parent)
++        return;
++
+     if (w32->api.pSetPreferredAppMode)
+         w32->api.pSetPreferredAppMode(1); // allow dark mode

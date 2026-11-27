@@ -16,7 +16,6 @@ mod image_cache;
 mod image_view;
 mod media_events;
 mod media_view;
-mod menu_theme;
 mod osd_template;
 mod osd_template_dialog;
 mod overlay;

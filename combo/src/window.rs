@@ -6,29 +6,30 @@
 use std::path::Path;
 use std::sync::Once;
 
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, ScreenToClient,
-    UpdateWindow,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, HBRUSH,
+    PAINTSTRUCT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_USERDATA,
-    GetClassNameW, GetClientRect, GetCursorPos, IDC_ARROW, IDC_HAND, IDC_SIZEALL, KillTimer,
-    LoadCursorW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, SW_PARENTCLOSING,
-    SW_SHOW, SetCursor, SetTimer, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_APPCOMMAND,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClassNameW, GetClientRect, GetCursorPos, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
+    SetCursor, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, GWLP_USERDATA,
+    GWL_STYLE, HMENU, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE, SW_PARENTCLOSING, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS,
+    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
 };
-use windows::core::{HSTRING, PCWSTR, w};
 
 use mediares_core::tc_api::{
-    LC_COPY, LC_NEWPARAMS, LCP_CENTER, LCP_DARKMODE, LCP_FITLARGERONLY, LCP_FITTOWINDOW,
+    LCP_CENTER, LCP_FITLARGERONLY, LCP_FITTOWINDOW, LC_COPY, LC_NEWPARAMS,
 };
 
 use crate::config::ViewerConfig;
@@ -38,11 +39,10 @@ use crate::image_cache::WM_IMAGE_READY;
 use crate::image_view::{self, point_from_lparam, view_size};
 use crate::media_events::WM_MEDIA_EVENT;
 use crate::media_view::{Content, EventEffect};
-use crate::menu_theme::{self, ThemedMenu};
-use crate::overlay::{self, OVERLAY_TIMER_ID, PanelKind, PhotoButton};
+use crate::overlay::{self, PanelKind, PhotoButton, OVERLAY_TIMER_ID};
 use crate::seek_preview::WM_SEEK_PREVIEW;
 use crate::state::{
-    Arrived, Drag, ViewerState, IMAGE_LOADING_TIMER_ID, WM_DIR_SCANNED, WM_PLAYLIST_READY, ZoomMode,
+    Arrived, Drag, ViewerState, ZoomMode, IMAGE_LOADING_TIMER_ID, WM_DIR_SCANNED, WM_PLAYLIST_READY,
 };
 use crate::transport_bar::Click;
 use crate::{
@@ -929,9 +929,51 @@ unsafe fn select_video_audio_track(state: &mut ViewerState, id: i64) {
     }
 }
 
+struct PopupMenu(HMENU);
+
+impl PopupMenu {
+    unsafe fn new() -> Option<Self> {
+        CreatePopupMenu().ok().map(Self)
+    }
+
+    unsafe fn item(&self, id: u32, label: &str, checked: bool) {
+        let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(
+            self.0,
+            flags,
+            id as usize,
+            &HSTRING::from(label.replace('&', "&&")),
+        );
+    }
+
+    unsafe fn submenu(&self, label: &str, sub: Self) {
+        let label = HSTRING::from(label.replace('&', "&&"));
+        let handle = sub.0;
+        if AppendMenuW(self.0, MF_POPUP, handle.0 as usize, &label).is_ok() {
+            // DestroyMenu on the parent also destroys attached submenus.
+            std::mem::forget(sub);
+        }
+    }
+
+    unsafe fn separator(&self) {
+        let _ = AppendMenuW(self.0, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
+    unsafe fn track(self, owner: HWND, at: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
+        TrackPopupMenu(self.0, flags, at.x, at.y, Some(0), owner, None).0 as u32
+    }
+}
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
 unsafe fn show_audio_track_menu(hwnd: HWND) {
     let Some(state) = get_state(hwnd) else { return };
-    let dark = state.show_flags & LCP_DARKMODE != 0;
     let Some(media) = state.media.as_mut() else {
         return;
     };
@@ -943,7 +985,7 @@ unsafe fn show_audio_track_menu(hwnd: HWND) {
     if let Some(fs) = state.overlay.as_mut() {
         fs.reveal_cursor(hwnd);
     }
-    let Some(mut menu) = ThemedMenu::new(hwnd, dark) else {
+    let Some(menu) = PopupMenu::new() else {
         return;
     };
     for (i, track) in tracks.iter().enumerate() {
@@ -971,8 +1013,7 @@ unsafe fn show_audio_track_menu(hwnd: HWND) {
             (pt, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD)
         }
     };
-    let id = menu.track(hwnd, at.x, at.y, flags);
-    drop(menu);
+    let id = menu.track(hwnd, at, flags);
 
     if let Some(track) = id
         .checked_sub(AUDIO_TRACK_CMD_BASE)
@@ -1015,7 +1056,7 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
     let gps = state.photo_gps().is_some();
     let pages = state.pages > 1;
 
-    let Some(mut menu) = ThemedMenu::new(hwnd, state.show_flags & LCP_DARKMODE != 0) else {
+    let Some(menu) = PopupMenu::new() else {
         return;
     };
     // Fullscreen hides the idle cursor: the menu needs it.
@@ -1039,31 +1080,35 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         match item {
             Some((cmd, label)) => {
                 if *cmd == Command::NextAudioTrack && !subtitle_tracks.is_empty() {
-                    let mut sub_items = vec![Some((
-                        subtitle_cmd_base,
-                        tr("Turn off subtitles").to_owned(),
-                        subtitle_tracks.iter().all(|track| !track.selected),
-                    ))];
-                    sub_items.extend(subtitle_tracks.iter().enumerate().map(|(i, track)| {
-                        Some((subtitle_cmd_base + 1 + i as u32, track.label.clone(), track.selected))
-                    }));
-                    menu.submenu(tr("Subtitles"), &sub_items);
+                    if let Some(sub) = PopupMenu::new() {
+                        sub.item(
+                            subtitle_cmd_base,
+                            tr("Turn off subtitles"),
+                            subtitle_tracks.iter().all(|track| !track.selected),
+                        );
+                        for (i, track) in subtitle_tracks.iter().enumerate() {
+                            sub.item(
+                                subtitle_cmd_base + 1 + i as u32,
+                                &track.label,
+                                track.selected,
+                            );
+                        }
+                        menu.submenu(tr("Subtitles"), sub);
+                    }
                 }
                 if *cmd == Command::NextAudioTrack && audio_tracks.len() > 1 {
-                    let mut sub_items: Vec<Option<(u32, String, bool)>> = audio_tracks
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| {
-                            Some((AUDIO_TRACK_CMD_BASE + i as u32, t.menu_label(), t.selected))
-                        })
-                        .collect();
-                    sub_items.push(None);
-                    sub_items.push(Some((
-                        Command::NextAudioTrack as u32,
-                        tr(label).to_string(),
-                        false,
-                    )));
-                    menu.submenu(tr("Audio track"), &sub_items);
+                    if let Some(sub) = PopupMenu::new() {
+                        for (i, track) in audio_tracks.iter().enumerate() {
+                            sub.item(
+                                AUDIO_TRACK_CMD_BASE + i as u32,
+                                &track.menu_label(),
+                                track.selected,
+                            );
+                        }
+                        sub.separator();
+                        sub.item(Command::NextAudioTrack as u32, tr(label), false);
+                        menu.submenu(tr("Audio track"), sub);
+                    }
                     continue;
                 }
                 let checked = match cmd {
@@ -1083,11 +1128,9 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
     }
     let id = menu.track(
         hwnd,
-        screen.x,
-        screen.y,
+        screen,
         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
     );
-    drop(menu);
 
     let subtitle_index = id
         .checked_sub(subtitle_cmd_base)
@@ -1126,8 +1169,6 @@ unsafe extern "system" fn wnd_proc(
         // Only viewer handlers need exclusive access. Let Windows process its own
         // messages even during TrackPopupMenu, a modal dialog, or a fullscreen transition.
         match msg {
-            WM_MEASUREITEM if menu_theme::measure_item(lparam) => return LRESULT(1),
-            WM_DRAWITEM if menu_theme::draw_item(lparam) => return LRESULT(1),
             WM_ERASEBKGND => return LRESULT(1),
             // WM_CLOSE can destroy the state and must wait for an active handler to finish.
             WM_CLOSE | WM_DESTROY | WM_NCDESTROY | WM_PAINT | WM_WINDOWPOSCHANGING

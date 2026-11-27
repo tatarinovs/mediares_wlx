@@ -126,6 +126,7 @@ git -C "$src/libplacebo" submodule update --init --depth 1 -- 3rdparty/fast_floa
 mpv_src="$work/mpv-src"
 mpv_build="$work/mpv-build"
 prepare_worktree "$src/mpv" "$mpv_src"
+git -C "$mpv_src" apply "$base/scripts/mpv-embedded-theme.patch"
 if $compact; then
   fetch spirv-cross https://github.com/KhronosGroup/SPIRV-Cross.git 1a6169566c73d3da552748fc372fe2bbb856e46e
   fetch glslang https://github.com/KhronosGroup/glslang.git f0bd0257c308b9a26562c1a30c4748a0219cc951

@@ -209,7 +209,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mediares_combo"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mediares_core",
  "windows",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "mediares_core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ciborium",
  "flate2",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "mediares_wdx"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mediares_core",
 ]
