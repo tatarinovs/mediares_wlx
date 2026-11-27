@@ -116,15 +116,15 @@ mediares_core::export_content_plugin!(init = init_formats);
 // Total Commander WLX (Lister Plugin) API
 // ==========================================
 
-/// With libmpv installed (before any file is probed): the formats only it plays are recognized,
-/// and it decodes the photos WIC has no Store extension for.
+/// With libmpv installed, recognize its additional formats and register it for photo decoding.
 pub(crate) fn init_formats() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if playback_mpv::dll_found() {
             mediares_core::probe::enable_mpv_formats();
-            mediares_core::image_decode::set_fallback_decoder(
+            mediares_core::image_decode::set_external_decoder(
                 playback_mpv::PICTURE_EXTS,
+                playback_mpv::HEIF_EXTS,
                 playback_mpv::picture,
             );
             mediares_core::cache::set_meta_fallback(mediares_core::cache::MetaFallback {

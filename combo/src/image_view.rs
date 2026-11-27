@@ -340,6 +340,11 @@ impl FrameLoupe {
 
     /// Draws the magnified frame over `area` (its view); `smooth` as the photo setting.
     pub unsafe fn draw(&self, dc: HDC, area: RECT, smooth: bool) {
+        let enlarge = if smooth && self.scale <= MAX_SMOOTH_ZOOM {
+            Filter::Smooth
+        } else {
+            Filter::Pixels
+        };
         draw_picture(
             dc,
             &self.frame,
@@ -348,7 +353,7 @@ impl FrameLoupe {
             self.offset,
             gdi::size(area),
             (area.left, area.top),
-            smooth && self.scale <= MAX_SMOOTH_ZOOM,
+            enlarge,
         );
     }
 }
@@ -555,7 +560,14 @@ pub unsafe fn draw_fitted(dc: HDC, img: &DecodedImage, rect: RECT, smooth: bool)
         img,
         (0, w, dx, dw),
         (0, h, dy, dh),
-        filter(s, smooth),
+        filter(
+            s,
+            if smooth {
+                Filter::SmoothFit
+            } else {
+                Filter::Pixels
+            },
+        ),
         rect,
     );
 }
@@ -587,12 +599,21 @@ unsafe fn draw_image(
     let s = scale(state, &img, view);
     let origin = origin(state, &img, view);
     let src = copy_for_scale(state, img.clone(), s);
-    draw_picture(dc, &src, img.full, s, origin, view, at, smooths(state, s));
+    let enlarge =
+        if state.config.smooth_zoom && state.zoom == ZoomMode::Fit && state.compare.is_none() {
+            Filter::SmoothFit
+        } else {
+            zoom_filter(state, s)
+        };
+    draw_picture(dc, &src, img.full, s, origin, view, at, enlarge);
 }
 
-/// Whether a picture drawn at `scale` is smoothed.
-fn smooths(state: &ViewerState, scale: f32) -> bool {
-    state.config.smooth_zoom && (state.zoom == ZoomMode::Fit || scale <= MAX_SMOOTH_ZOOM)
+fn zoom_filter(state: &ViewerState, scale: f32) -> Filter {
+    if state.config.smooth_zoom && (state.zoom == ZoomMode::Fit || scale <= MAX_SMOOTH_ZOOM) {
+        Filter::Smooth
+    } else {
+        Filter::Pixels
+    }
 }
 
 /// The view of size `view` with its corner at `at`, in window coordinates.
@@ -648,7 +669,7 @@ unsafe fn draw_reference(
         origin,
         view,
         (0, 0),
-        smooths(state, s),
+        zoom_filter(state, s),
     );
 }
 
@@ -663,7 +684,7 @@ unsafe fn draw_picture(
     (ox, oy): (f32, f32),
     view: (f32, f32),
     at: (i32, i32),
-    smooth: bool,
+    enlarge: Filter,
 ) {
     // Screen pixels per pixel of the copy drawn.
     let (sx, sy) = (
@@ -676,7 +697,7 @@ unsafe fn draw_picture(
     ) {
         let x = (x0, xl, dx + at.0, dw);
         let y = (y0, yl, dy + at.1, dh);
-        stretch(dc, src, x, y, filter(sx, smooth), view_rect(view, at));
+        stretch(dc, src, x, y, filter(sx, enlarge), view_rect(view, at));
     }
 }
 
@@ -688,13 +709,15 @@ enum Filter {
     Pixels,
     /// Bicubic enlarging (Direct2D).
     Smooth,
+    /// Bicubic enlarging of a fitted picture (WIC).
+    SmoothFit,
 }
 
-fn filter(scale: f32, smooth: bool) -> Filter {
+fn filter(scale: f32, enlarge: Filter) -> Filter {
     if scale < 1.0 {
         Filter::Shrink
-    } else if smooth && scale > 1.0 {
-        Filter::Smooth
+    } else if scale > 1.0 {
+        enlarge
     } else {
         Filter::Pixels
     }
@@ -710,7 +733,30 @@ unsafe fn stretch(
     filter: Filter,
     bounds: RECT,
 ) {
-    if filter == Filter::Smooth && smooth::draw(dc, img, (sx, sw, dx, dw), (sy, sh, dy, dh), bounds)
+    if filter == Filter::SmoothFit
+        && sx == 0
+        && sy == 0
+        && sw as u32 == img.width
+        && sh as u32 == img.height
+        && dx >= bounds.left
+        && dy >= bounds.top
+        && dx + dw <= bounds.right
+        && dy + dh <= bounds.bottom
+        && smooth::draw_fitted(
+            dc,
+            img,
+            RECT {
+                left: dx,
+                top: dy,
+                right: dx + dw,
+                bottom: dy + dh,
+            },
+        )
+    {
+        return;
+    }
+    if matches!(filter, Filter::Smooth | Filter::SmoothFit)
+        && smooth::draw(dc, img, (sx, sw, dx, dw), (sy, sh, dy, dh), bounds)
     {
         return;
     }
@@ -960,7 +1006,7 @@ mod tests {
 
     /// Paints a picture whose left half is black and right half white at `scale` the way the
     /// window does, and returns the blue channel of the middle row.
-    fn paint_row(scale: f32, origin_x: f32, width: i32) -> Vec<u8> {
+    fn paint_row(scale: f32, origin_x: f32, width: i32, enlarge: Filter) -> Vec<u8> {
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
         };
@@ -986,7 +1032,8 @@ mod tests {
             let window = gdi::rect(width, height);
             let x = visible_span(origin_x, scale, 4, width as f32).unwrap();
             let y = visible_span(0.0, scale, 4, height as f32).unwrap();
-            stretch(dc, &img, x, y, filter(scale, true), window);
+            stretch(dc, &img, x, y, filter(scale, enlarge), window);
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
             let row = std::slice::from_raw_parts(
                 (bits as *const u8).add((height / 2 * width * 4) as usize),
                 width as usize * 4,
@@ -1001,22 +1048,24 @@ mod tests {
 
     #[test]
     fn enlarged_photos_are_smoothed() {
-        for scale in [2.0, 3.0] {
-            let w = (4.0 * scale) as i32;
-            let row = paint_row(scale, 0.0, w);
-            // Square pixels would jump from 0 to 255 at the edge; bicubic leaves a ramp.
-            let ramp = row.iter().filter(|&&b| b > 20 && b < 235).count();
-            assert!(ramp >= 2, "{scale}x: {row:?}");
-            assert!(
-                row[0] < 20 && row[w as usize - 1] > 235,
-                "{scale}x: {row:?}"
-            );
+        for enlarge in [Filter::Smooth, Filter::SmoothFit] {
+            for scale in [2.0, 3.0] {
+                let w = (4.0 * scale) as i32;
+                let row = paint_row(scale, 0.0, w, enlarge);
+                // Square pixels would jump from 0 to 255 at the edge; bicubic leaves a ramp.
+                let ramp = row.iter().filter(|&&b| b > 20 && b < 235).count();
+                assert!(ramp >= 2, "{enlarge:?} {scale}x: {row:?}");
+                assert!(
+                    row[0] < 20 && row[w as usize - 1] > 235,
+                    "{enlarge:?} {scale}x: {row:?}"
+                );
+            }
         }
         // Zoomed in and panned, only part of the picture is in the window.
-        let row = paint_row(3.0, -3.0, 6);
+        let row = paint_row(3.0, -3.0, 6, Filter::Smooth);
         assert!(row.iter().any(|&b| b > 20 && b < 235), "{row:?}");
         // 100% is drawn as is.
-        assert_eq!(paint_row(1.0, 0.0, 4), [0, 0, 255, 255]);
+        assert_eq!(paint_row(1.0, 0.0, 4, Filter::SmoothFit), [0, 0, 255, 255]);
     }
 
     #[test]

@@ -280,9 +280,9 @@ const VIDEO_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 /// A photo: a 24 MP HEIC takes about 0.6 s.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Photo formats mpv's FFmpeg reads, for when WIC lacks the Store extension (HEIF / AV1 / JPEG
-/// XL image extensions).
+/// Photo formats supported by the optional libmpv decoder.
 pub const PICTURE_EXTS: &[&str] = &["heic", "heif", "hif", "avif", "jxl"];
+pub const HEIF_EXTS: &[&str] = &["heic", "heif", "hif"];
 
 /// The frame at `fraction` (0..1) of the duration (the key frame before it), for thumbnails.
 pub fn video_frame(path: &Path, fraction: f64, fit: (u32, u32)) -> Option<RgbaImage> {
@@ -290,9 +290,9 @@ pub fn video_frame(path: &Path, fraction: f64, fit: (u32, u32)) -> Option<RgbaIm
     grab_frame(path, &start, VIDEO_FRAME_TIMEOUT, Some(fit), &[]).map(|frame| frame.image)
 }
 
-/// A photo WIC can't decode, upright (mpv applies the HEIF `irot` / `imir` transforms like WIC).
+/// A photo with the container transforms applied by mpv (HEIF `irot` / `imir`).
 pub fn picture(path: &Path, fit: Option<(u32, u32)>) -> Option<(DynamicImage, (u32, u32))> {
-    let heic = mediares_core::probe::has_extension(path, &["heic", "heif", "hif"]);
+    let heic = mediares_core::probe::has_extension(path, HEIF_EXTS);
     let options: &[(&str, &str)] = if heic {
         // A tiled HEIC opens a decoder for each small, independent still image.
         &[("vd-lavc-threads", "1")]

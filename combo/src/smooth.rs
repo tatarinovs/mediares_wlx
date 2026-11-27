@@ -1,8 +1,8 @@
-//! Bicubic enlarging through Direct2D, drawn straight into the GDI paint buffer: GDI itself only
-//! replicates pixels when stretching up.
+//! Bicubic enlarging into the GDI paint buffer: WIC for fitted images and Direct2D for zooming.
 
 use std::cell::RefCell;
 
+use mediares_core::mf_init::ComScope;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -16,7 +16,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{
+    SetStretchBltMode, StretchDIBits, COLORONCOLOR, DIB_RGB_COLORS, HDC, SRCCOPY,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGR, IWICImagingFactory,
+    WICBitmapInterpolationModeHighQualityCubic,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::image_cache::DecodedImage;
 
@@ -28,10 +35,102 @@ const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
 /// 96 DPI: one Direct2D unit is one pixel of the buffer.
 const DPI: f32 = 96.0;
 const MAX_CACHED_SIDE: u32 = 4096;
+const MAX_FITTED_BYTES: u32 = 32 * 1024 * 1024;
 
 thread_local! {
     /// Painting happens on the window's thread; the target is reused between paints.
     static TARGET: RefCell<Target> = const { RefCell::new(Target(None)) };
+    static FITTED: RefCell<Option<FittedBitmap>> = const { RefCell::new(None) };
+}
+
+struct FittedBitmap {
+    image_id: u64,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+impl FittedBitmap {
+    fn new(img: &DecodedImage, size: (u32, u32)) -> Option<Self> {
+        let pitch = size.0.checked_mul(4)?;
+        let bytes = pitch.checked_mul(size.1)?;
+        if bytes == 0 || bytes > MAX_FITTED_BYTES {
+            return None;
+        }
+        let _com = ComScope::new();
+        let scaler = unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let source = factory
+                .CreateBitmapFromMemory(
+                    img.width,
+                    img.height,
+                    &GUID_WICPixelFormat32bppBGR,
+                    img.width.checked_mul(4)?,
+                    &img.bgra,
+                )
+                .ok()?;
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            // This filter is available from Windows 10. The caller can fall back to Direct2D.
+            scaler
+                .Initialize(
+                    &source,
+                    size.0,
+                    size.1,
+                    WICBitmapInterpolationModeHighQualityCubic,
+                )
+                .ok()?;
+            scaler
+        };
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(bytes as usize).ok()?;
+        pixels.resize(bytes as usize, 0);
+        unsafe {
+            scaler
+                .CopyPixels(std::ptr::null(), pitch, &mut pixels)
+                .ok()?
+        };
+        Some(Self {
+            image_id: img.id,
+            size,
+            pixels,
+        })
+    }
+}
+
+/// Blits a whole fitted image. The GDI paint buffer already clips to the dirty rectangle.
+pub unsafe fn draw_fitted(dc: HDC, img: &DecodedImage, dest: RECT) -> bool {
+    let (width, height) = (dest.right - dest.left, dest.bottom - dest.top);
+    let size = (width as u32, height as u32);
+    FITTED.with_borrow_mut(|cache| {
+        if !cache
+            .as_ref()
+            .is_some_and(|b| b.image_id == img.id && b.size == size)
+        {
+            // Drop the old buffer before resizing so only one fitted bitmap occupies memory.
+            *cache = None;
+            *cache = FittedBitmap::new(img, size);
+        }
+        let Some(bitmap) = cache.as_ref() else {
+            return false;
+        };
+        let info = crate::gdi::bitmap_info(size.0, -height);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(
+            dc,
+            dest.left,
+            dest.top,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            Some(bitmap.pixels.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        ) > 0
+    })
 }
 
 struct CachedBitmap {
@@ -61,9 +160,10 @@ impl Drop for Target {
     }
 }
 
-/// Frees this thread's render target; called when a viewer window closes.
+/// Frees this thread's smoothing buffers; called when a viewer window closes.
 pub fn release() {
     let _ = TARGET.try_with(|target| target.borrow_mut().0 = None);
+    let _ = FITTED.try_with(|cache| cache.borrow_mut().take());
 }
 
 fn create_target() -> Option<CachedTarget> {

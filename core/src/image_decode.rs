@@ -1,7 +1,7 @@
 //! Photo decoding shared by WDX hashing and the WLX viewer: the `image` crate for standard
 //! formats, WIC for TIFF/HEIC/AVIF/JXL/JXR/DDS (and whatever `image` fails on), Direct2D for SVG, plus
-//! embedded previews for RAW/PSD, and an optional fallback decoder (libmpv in the viewer) for what
-//! WIC lacks the codec for. All paths go through the same memory limits.
+//! embedded previews for RAW/PSD, and an optional external decoder (libmpv in the viewer).
+//! All paths go through the same memory limits.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
@@ -148,42 +148,73 @@ fn linear_to_srgb(v: f32) -> f32 {
 
 type ImageSize = (u32, u32);
 
-/// Decodes a picture WIC couldn't, with the container's transforms applied. Returns the image
+/// Decodes a picture with the container's transforms applied. Returns the image
 /// fitted into the requested bounds, if any, and its size at full resolution.
-pub type FallbackDecoder = fn(&Path, Option<ImageSize>) -> Option<(DynamicImage, ImageSize)>;
+pub type PictureDecoder = fn(&Path, Option<ImageSize>) -> Option<(DynamicImage, ImageSize)>;
 
-struct Fallback {
+struct ExternalDecoder {
     extensions: &'static [&'static str],
-    decode: FallbackDecoder,
+    preferred: &'static [&'static str],
+    decode: PictureDecoder,
 }
 
-static FALLBACK: OnceLock<Fallback> = OnceLock::new();
-
-/// Registers the decoder of last resort for files with `extensions` (the viewer plugs libmpv in
-/// here when it is installed). Only the first registration counts.
-pub fn set_fallback_decoder(extensions: &'static [&'static str], decode: FallbackDecoder) {
-    let _ = FALLBACK.set(Fallback { extensions, decode });
+impl ExternalDecoder {
+    fn decode(&self, path: &Path, fit: Option<ImageSize>) -> Option<(DynamicImage, ImageSize)> {
+        let (img, full) = (self.decode)(path, fit)?;
+        if !valid_dimensions(full.0, full.1) || !valid_dimensions(img.width(), img.height()) {
+            return None;
+        }
+        let img = match fit {
+            Some(fit) => shrunk(img, fit),
+            None => img,
+        };
+        Some((img, full))
+    }
 }
 
-fn fallback_for(path: &Path) -> Option<&'static Fallback> {
-    FALLBACK
+static EXTERNAL: OnceLock<ExternalDecoder> = OnceLock::new();
+
+/// Registers libmpv when installed. Try it before WIC for `preferred` and after WIC for the
+/// other supported extensions. Only the first registration counts.
+pub fn set_external_decoder(
+    extensions: &'static [&'static str],
+    preferred: &'static [&'static str],
+    decode: PictureDecoder,
+) {
+    let _ = EXTERNAL.set(ExternalDecoder { extensions, preferred, decode });
+}
+
+fn external_for(path: &Path) -> Option<&'static ExternalDecoder> {
+    EXTERNAL
         .get()
         .filter(|f| crate::probe::has_extension(path, f.extensions))
+}
+
+fn preferred_for(path: &Path) -> Option<&'static ExternalDecoder> {
+    external_for(path).filter(|f| crate::probe::has_extension(path, f.preferred))
+}
+
+fn within_wic_limits(path: &Path) -> bool {
+    // When the Windows codec is available, check its frame dimensions before starting libmpv.
+    crate::wic_decode::dimensions(path).is_none_or(|(w, h)| valid_dimensions(w, h))
 }
 
 /// A standard image by whichever decoder owns its format; files the `image` crate cannot read
 /// (unusual BMP variants, ...) get a second chance through WIC.
 fn decode_standard(path: &Path, fit: Option<ImageSize>) -> Option<(DynamicImage, ImageSize)> {
     let (img, full) = if crate::wic_decode::handles(path) {
-        match crate::wic_decode::decode(path) {
-            Some(img) => with_size(img),
-            None => {
-                let (img, (w, h)) = (fallback_for(path)?.decode)(path, fit)?;
-                if !valid_dimensions(w, h) {
-                    return None;
-                }
-                (img, (w, h))
+        if let Some(external) = preferred_for(path) {
+            if !within_wic_limits(path) {
+                return None;
             }
+            if let Some(decoded) = external.decode(path, fit) {
+                return Some(decoded);
+            }
+            with_size(crate::wic_decode::decode(path)?)
+        } else if let Some(img) = crate::wic_decode::decode(path) {
+            with_size(img)
+        } else {
+            return external_for(path)?.decode(path, fit);
         }
     } else {
         let img = if crate::svg::handles(path) {
@@ -311,7 +342,28 @@ fn decode_turned_fitted(
     orientation: u16,
 ) -> Option<(DynamicImage, (u32, u32), bool)> {
     use crate::wic_decode::{decode_turned, Input};
+    let unturned_fit = if (5..=8).contains(&orientation) {
+        (fit.1, fit.0)
+    } else {
+        fit
+    };
     if by_wic(path, kind) {
+        if frame == 0 {
+            if let Some(external) = preferred_for(path) {
+                if !within_wic_limits(path) {
+                    return None;
+                }
+                if let Some((img, full)) = external.decode(path, Some(unturned_fit)) {
+                    return Some((img, full, false));
+                }
+                return decode_turned(Input::File(path), frame, Some(fit), orientation)
+                    .map(|(img, full)| (img, full, true))
+                    .or_else(|| {
+                        let (img, full) = with_size(crate::wic_decode::decode(path)?);
+                        Some((shrunk(img, unturned_fit), full, false))
+                    });
+            }
+        }
         if let Some((img, full)) = decode_turned(Input::File(path), frame, Some(fit), orientation) {
             return Some((img, full, true));
         }
@@ -320,11 +372,6 @@ fn decode_turned_fitted(
     if frame > 0 {
         return None;
     }
-    let unturned_fit = if (5..=8).contains(&orientation) {
-        (fit.1, fit.0)
-    } else {
-        fit
-    };
     if kind == MediaType::StandardImage {
         return decode_standard(path, Some(unturned_fit)).map(|(img, full)| (img, full, false));
     }
@@ -371,6 +418,18 @@ fn decode_whole(
         None => None,
     };
     if by_wic(path, kind) {
+        if frame == 0 {
+            if let Some(external) = preferred_for(path) {
+                if cancelled() || !within_wic_limits(path) {
+                    return None;
+                }
+                let decoded = external.decode(path, None).map(|(img, _)| img);
+                if decoded.is_some() || cancelled() {
+                    return decoded;
+                }
+                return decode_whole_cancellable(Input::File(path), frame, cancelled);
+            }
+        }
         if let Some(result) = tried(decode_whole_cancellable(
             Input::File(path),
             frame,
