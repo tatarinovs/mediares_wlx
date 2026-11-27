@@ -743,6 +743,19 @@ impl VideoView {
         &self.audio_tracks
     }
 
+    pub fn subtitle_tracks(&self) -> Vec<playback_mpv::SubtitleTrack> {
+        match &self.player {
+            Player::Mpv(player) => player.subtitle_tracks(),
+            Player::Mf(_) => Vec::new(),
+        }
+    }
+
+    pub fn select_subtitle_track(&self, id: Option<i64>) {
+        if let Player::Mpv(player) = &self.player {
+            player.select_subtitle_track(id);
+        }
+    }
+
     pub unsafe fn refresh_audio_tracks(&mut self) -> &[AudioTrack] {
         self.audio_tracks = self.player.audio_tracks();
         &self.audio_tracks

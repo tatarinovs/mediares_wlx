@@ -37,7 +37,7 @@ use crate::i18n::tr;
 use crate::image_cache::WM_IMAGE_READY;
 use crate::image_view::{self, point_from_lparam, view_size};
 use crate::media_events::WM_MEDIA_EVENT;
-use crate::media_view::EventEffect;
+use crate::media_view::{Content, EventEffect};
 use crate::menu_theme::{self, ThemedMenu};
 use crate::overlay::{self, OVERLAY_TIMER_ID, PanelKind, PhotoButton};
 use crate::seek_preview::WM_SEEK_PREVIEW;
@@ -65,7 +65,7 @@ mod commands;
 use commands::Command;
 
 const VK_ESCAPE: u16 = 0x1B;
-/// Menu IDs >= this select an audio track by its index in the snapshot passed to the menu.
+/// Track selection commands start here. Subtitle commands follow the audio track IDs.
 const AUDIO_TRACK_CMD_BASE: u32 = 1000;
 
 unsafe fn register_class() {
@@ -1001,6 +1001,12 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
     } else {
         Vec::new()
     };
+    let subtitle_tracks = match state.media.as_ref().map(|m| &m.content) {
+        Some(Content::Video(v)) => v.subtitle_tracks(),
+        _ => Vec::new(),
+    };
+    let subtitle_path = (!subtitle_tracks.is_empty()).then(|| state.file_path.clone());
+    let subtitle_cmd_base = AUDIO_TRACK_CMD_BASE + audio_tracks.len() as u32;
     let osd = if video {
         state.config.osd.video()
     } else {
@@ -1032,6 +1038,17 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         previous_was_separator = item.is_none();
         match item {
             Some((cmd, label)) => {
+                if *cmd == Command::NextAudioTrack && !subtitle_tracks.is_empty() {
+                    let mut sub_items = vec![Some((
+                        subtitle_cmd_base,
+                        tr("Turn off subtitles").to_owned(),
+                        subtitle_tracks.iter().all(|track| !track.selected),
+                    ))];
+                    sub_items.extend(subtitle_tracks.iter().enumerate().map(|(i, track)| {
+                        Some((subtitle_cmd_base + 1 + i as u32, track.label.clone(), track.selected))
+                    }));
+                    menu.submenu(tr("Subtitles"), &sub_items);
+                }
                 if *cmd == Command::NextAudioTrack && audio_tracks.len() > 1 {
                     let mut sub_items: Vec<Option<(u32, String, bool)>> = audio_tracks
                         .iter()
@@ -1071,6 +1088,19 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
     );
     drop(menu);
+
+    let subtitle_index = id
+        .checked_sub(subtitle_cmd_base)
+        .filter(|&index| index as usize <= subtitle_tracks.len());
+    if let (Some(path), Some(index)) = (subtitle_path, subtitle_index) {
+        let track = index.checked_sub(1).map(|i| subtitle_tracks[i as usize].id);
+        if let Some(state) = get_live_state(hwnd).filter(|state| state.file_path == path) {
+            if let Some(Content::Video(v)) = state.media.as_ref().map(|m| &m.content) {
+                v.select_subtitle_track(track);
+            }
+        }
+        return;
+    }
 
     if let Some(track) = id
         .checked_sub(AUDIO_TRACK_CMD_BASE)

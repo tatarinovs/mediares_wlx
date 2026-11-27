@@ -83,6 +83,7 @@ Features:
 
 - Playlist from the current folder or an M3U/M3U8 file, repeat and shuffle.
 - Seeking, frame stepping, video playback speed and audio track selection.
+- Subtitle track selection in the video context menu when using libmpv.
 - Video timeline previews, chapters and A–B repeat.
 - Save a frame or create a contact sheet.
 - Resume video from the last position.

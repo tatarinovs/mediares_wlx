@@ -204,6 +204,7 @@ cd "$work/ffbuild"
   --enable-demuxer=mpegvideo \
   --enable-decoder=rv10,rv20,rv30,rv40,ra_144,ra_288,cook,atrac3,sipr \
   --enable-decoder=wmv1,wmav1,wmapro,wmalossless,wmavoice,msmpeg4v1,msmpeg4v2,msmpeg4v3,cinepak,indeo3,indeo4,indeo5,h263i,h263p,flv,vp6,vp6a,vp6f,svq1,svq3,dvvideo,ffv1,huffyuv,utvideo \
+  --enable-decoder=smc,msvideo1,flashsv,nellymoser \
   --enable-decoder=mp1,mp2,truehd,mlp,amrnb,amrwb,speex,pcm_alaw,pcm_mulaw,pcm_u8,adpcm_ima_wav,adpcm_ms \
   --enable-demuxer=sup,vobsub,mxf,dnxhd,caf,w64,au,tta,tak,mpc,mpc8,dsf,iff,amr,truehd,mlp \
   --enable-decoder=pcm_dvd,pcm_bluray,pgssub,dvdsub,dvbsub \

@@ -294,6 +294,9 @@ Plugin configuration changed. Try again.=Конфигурация плагино
 
 ; video_view.rs
 Audio track=Аудиодорожка
+Subtitles=Субтитры
+Subtitle track=Дорожка субтитров
+Turn off subtitles=Выключить
 decoding error=ошибка декодирования
 format or codec not supported=формат или кодек не поддерживается
 file is encrypted=файл зашифрован

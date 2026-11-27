@@ -802,6 +802,12 @@ pub struct MpvPlayer {
     step_sent: std::cell::Cell<Option<Instant>>,
 }
 
+pub struct SubtitleTrack {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
 /// Both kinds of players.
 const PLAYER_OPTIONS: &[(&str, &str)] = &[
     ("idle", "yes"),
@@ -1054,32 +1060,37 @@ impl MpvPlayer {
             .collect()
     }
 
+    fn tracks_of_type<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = (String, i64)> + 'a {
+        let count = self.get_i64("track-list/count").unwrap_or(0).max(0);
+        (0..count).filter_map(move |i| {
+            let prefix = format!("track-list/{i}/");
+            if self.get_string(&format!("{prefix}type")).as_deref() != Some(kind) {
+                return None;
+            }
+            let id = self.get_i64(&format!("{prefix}id"))?;
+            Some((prefix, id))
+        })
+    }
+
     /// Audio tracks of the loaded file, in stream order.
     pub fn audio_tracks(&self) -> Vec<AudioTrack> {
-        let count = self.get_i64("track-list/count").unwrap_or(0).max(0);
         let current_aid = self.get_i64("aid");
         let mut tracks = Vec::new();
-        for i in 0..count {
-            if self.get_string(&format!("track-list/{i}/type")).as_deref() != Some("audio") {
-                continue;
-            }
-            let Some(id) = self.get_i64(&format!("track-list/{i}/id")) else {
-                continue;
-            };
-            let title = self.get_string(&format!("track-list/{i}/title"));
+        for (prefix, id) in self.tracks_of_type("audio") {
+            let title = self.get_string(&format!("{prefix}title"));
             let language = self
-                .get_string(&format!("track-list/{i}/lang"))
+                .get_string(&format!("{prefix}lang"))
                 .filter(|l| !l.eq_ignore_ascii_case("und"));
             let codec = self
-                .get_string(&format!("track-list/{i}/codec"))
+                .get_string(&format!("{prefix}codec"))
                 .map(|c| codec_name(&c));
             let channels = self
-                .get_i64(&format!("track-list/{i}/demux-channel-count"))
+                .get_i64(&format!("{prefix}demux-channel-count"))
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
             let selected = match current_aid {
                 Some(aid) => aid == id,
-                None => self.get_flag(&format!("track-list/{i}/selected")),
+                None => self.get_flag(&format!("{prefix}selected")),
             };
             tracks.push(AudioTrack {
                 number: tracks.len() + 1,
@@ -1092,6 +1103,37 @@ impl MpvPlayer {
             });
         }
         tracks
+    }
+
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        let current_sid = self.get_i64("sid");
+        self.tracks_of_type("sub")
+            .enumerate()
+            .map(|(index, (prefix, id))| {
+                let title = self
+                    .get_string(&format!("{prefix}title"))
+                    .filter(|title| !title.trim().is_empty());
+                let language = self
+                    .get_string(&format!("{prefix}lang"))
+                    .filter(|lang| !lang.trim().is_empty() && !lang.eq_ignore_ascii_case("und"));
+                let number = index + 1;
+                let label = match (title, language) {
+                    (Some(title), Some(lang)) => format!("{number}. {title} ({lang})"),
+                    (Some(name), None) | (None, Some(name)) => format!("{number}. {name}"),
+                    (None, None) => format!("{} {number}", crate::i18n::tr("Subtitle track")),
+                };
+                SubtitleTrack {
+                    id,
+                    label,
+                    selected: current_sid == Some(id),
+                }
+            })
+            .collect()
+    }
+
+    pub fn select_subtitle_track(&self, id: Option<i64>) {
+        let value = id.map(|id| id.to_string());
+        self.set("sid", value.as_deref().unwrap_or("no"));
     }
 
     /// Selects the audio track with `id`; returns it and the total track count.
