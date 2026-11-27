@@ -50,10 +50,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MFMediaType_Audio, MFARGB, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
     MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE, MF_SD_LANGUAGE,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SD_LANGUAGE, MF_SD_STREAM_NAME,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
+use crate::i18n::tr;
 use crate::transport_bar::{clamp_to_duration, Transport};
 
 use crate::media_events::{Event, Events};
@@ -700,27 +702,166 @@ impl VideoPlayer {
         self.engine.GetError().ok().map(|e| e.GetErrorCode())
     }
 
-    /// Switches to the next audio track of the file: its number (from 1), the count and its
-    /// language. `None` when there is only one.
-    pub unsafe fn cycle_audio_track(&self) -> Option<(usize, usize, Option<String>)> {
+    /// Audio tracks of the loaded file, in stream order.
+    pub unsafe fn audio_tracks(&self) -> Vec<AudioTrack> {
+        let Some(ex) = self.engine_ex.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(streams) = ex.GetNumberOfStreams() else {
+            return Vec::new();
+        };
+        let mut tracks = Vec::new();
+        for i in 0..streams {
+            if stream_major_type(ex, i) != Some(MFMediaType_Audio) {
+                continue;
+            }
+            let selected = ex.GetStreamSelection(i).is_ok_and(|on| on.as_bool());
+            tracks.push(AudioTrack {
+                number: tracks.len() + 1,
+                id: i64::from(i),
+                title: stream_name(ex, i),
+                language: stream_language(ex, i),
+                codec: stream_audio_codec(ex, i),
+                channels: stream_audio_channels(ex, i),
+                selected,
+            });
+        }
+        tracks
+    }
+
+    /// Selects the audio track with stream id `id`; returns it and the total track count.
+    pub unsafe fn select_audio_track(&self, id: i64) -> Option<(AudioTrack, usize)> {
+        let tracks = self.audio_tracks();
+        let pos = tracks.iter().position(|t| t.id == id)?;
+        self.select_audio_track_at(&tracks, pos)
+    }
+
+    unsafe fn select_audio_track_at(
+        &self,
+        tracks: &[AudioTrack],
+        pos: usize,
+    ) -> Option<(AudioTrack, usize)> {
         let ex = self.engine_ex.as_ref()?;
-        let streams = ex.GetNumberOfStreams().ok()?;
-        let audio: Vec<u32> = (0..streams)
-            .filter(|&i| stream_major_type(ex, i) == Some(MFMediaType_Audio))
-            .collect();
-        if audio.len() < 2 {
+        let mut chosen = tracks[pos].clone();
+        let changed = tracks
+            .iter()
+            .try_for_each(|t| ex.SetStreamSelection(t.id as u32, t.id == chosen.id))
+            .and_then(|()| ex.ApplyStreamSelections());
+        if changed.is_err()
+            || !ex.GetStreamSelection(chosen.id as u32).is_ok_and(|on| on.as_bool())
+        {
+            for track in tracks {
+                let _ = ex.SetStreamSelection(track.id as u32, track.selected);
+            }
+            let _ = ex.ApplyStreamSelections();
             return None;
         }
-        let current = audio
-            .iter()
-            .position(|&i| ex.GetStreamSelection(i).is_ok_and(|on| on.as_bool()))
-            .unwrap_or(0);
-        let next = (current + 1) % audio.len();
-        for (k, &i) in audio.iter().enumerate() {
-            let _ = ex.SetStreamSelection(i, k == next);
+        chosen.selected = true;
+        Some((chosen, tracks.len()))
+    }
+
+    /// Switches to the next audio track of the file: returns the chosen track and the total
+    /// count. `None` when there are fewer than two tracks.
+    pub unsafe fn cycle_audio_track(&self) -> Option<(AudioTrack, usize)> {
+        let tracks = self.audio_tracks();
+        if tracks.len() < 2 {
+            return None;
         }
-        ex.ApplyStreamSelections().ok()?;
-        Some((next + 1, audio.len(), stream_language(ex, audio[next])))
+        let next = tracks
+            .iter()
+            .position(|t| t.selected)
+            .map_or(0, |current| (current + 1) % tracks.len());
+        self.select_audio_track_at(&tracks, next)
+    }
+}
+
+/// One audio track of a video file, returned by both Media Foundation and libmpv backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    /// 1-based position among the file's audio tracks.
+    pub number: usize,
+    /// Backend track identifier: mpv `track-list/i/id` or MF stream index.
+    pub id: i64,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<u32>,
+    pub selected: bool,
+}
+
+impl AudioTrack {
+    /// Label for menus: `1. Title (rus, AC-3, 5.1)` / `1. rus (AAC, стерео)` / `Аудиодорожка 1`.
+    pub fn menu_label(&self) -> String {
+        let head = match (&self.title, &self.language) {
+            (Some(t), _) => format!("{}. {t}", self.number),
+            (None, Some(l)) => format!("{}. {l}", self.number),
+            (None, None) => format!("{} {}", tr("Audio track"), self.number),
+        };
+        let mut details = Vec::new();
+        if self.title.is_some() {
+            if let Some(lang) = &self.language {
+                details.push(lang.clone());
+            }
+        }
+        if let Some(codec) = &self.codec {
+            details.push(codec.clone());
+        }
+        if let Some(ch) = self.channels {
+            details.push(crate::osd_template::channels(ch));
+        }
+        if details.is_empty() {
+            head
+        } else {
+            format!("{head} ({})", details.join(", "))
+        }
+    }
+
+    /// Short status message for the transport bar when switching tracks.
+    pub fn status_label(&self, total: usize) -> String {
+        let base = format!("{} {}/{total}", tr("Audio track"), self.number);
+        match (&self.title, &self.language) {
+            (Some(t), Some(l)) => format!("{base} — {t} ({l})"),
+            (Some(t), None) => format!("{base} — {t}"),
+            (None, Some(l)) => format!("{base} ({l})"),
+            (None, None) => base,
+        }
+    }
+
+    /// Short uppercase language code (`"RUS"`, `"EN"`) if present and valid.
+    pub fn short_lang(&self) -> Option<String> {
+        let lang = self.language.as_deref()?;
+        let primary = lang.split(['-', '_']).next()?.trim();
+        if primary.is_empty()
+            || !primary.chars().all(|c| c.is_ascii_alphabetic())
+            || primary.eq_ignore_ascii_case("und")
+        {
+            return None;
+        }
+        Some(primary.chars().take(3).collect::<String>().to_ascii_uppercase())
+    }
+
+    /// Compact badge text for the transport-bar track button; `None` when fewer than 2 tracks.
+    pub fn badge_label(tracks: &[AudioTrack]) -> Option<String> {
+        if tracks.len() < 2 {
+            return None;
+        }
+        let active = tracks
+            .iter()
+            .find(|t| t.selected)
+            .or_else(|| tracks.first())?;
+        if let Some(code) = active.short_lang() {
+            let same = tracks
+                .iter()
+                .filter(|t| t.short_lang().as_deref() == Some(code.as_str()))
+                .count();
+            if same == 1 {
+                Some(code)
+            } else {
+                Some(format!("{} {code}", active.number))
+            }
+        } else {
+            Some(format!("{}/{}", active.number, tracks.len()))
+        }
     }
 }
 
@@ -728,10 +869,32 @@ unsafe fn stream_major_type(ex: &IMFMediaEngineEx, stream: u32) -> Option<window
     PropVariant(ex.GetStreamAttribute(stream, &MF_MT_MAJOR_TYPE).ok()?).guid()
 }
 
+/// The stream's display name, if the container names it.
+unsafe fn stream_name(ex: &IMFMediaEngineEx, stream: u32) -> Option<String> {
+    let text = PropVariant(ex.GetStreamAttribute(stream, &MF_SD_STREAM_NAME).ok()?).string()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// The stream's language tag ("eng", "rus"...), if the container names it.
 unsafe fn stream_language(ex: &IMFMediaEngineEx, stream: u32) -> Option<String> {
     let text = PropVariant(ex.GetStreamAttribute(stream, &MF_SD_LANGUAGE).ok()?).string()?;
-    Some(text).filter(|t| !t.trim().is_empty())
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("und")).then(|| trimmed.to_string())
+}
+
+unsafe fn stream_audio_codec(ex: &IMFMediaEngineEx, stream: u32) -> Option<String> {
+    let guid = PropVariant(ex.GetStreamAttribute(stream, &MF_MT_SUBTYPE).ok()?).guid()?;
+    mediares_core::video_frame::audio_codec_name(&guid)
+}
+
+unsafe fn stream_audio_channels(ex: &IMFMediaEngineEx, stream: u32) -> Option<u32> {
+    PropVariant(
+        ex.GetStreamAttribute(stream, &MF_MT_AUDIO_NUM_CHANNELS)
+            .ok()?,
+    )
+    .u32()
+    .filter(|&n| n > 0)
 }
 
 // Playback control: plain engine calls on the viewer's thread.
@@ -826,5 +989,70 @@ fn finite(v: f64) -> f64 {
         v.max(0.0)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(
+        number: usize,
+        title: Option<&str>,
+        language: Option<&str>,
+        codec: Option<&str>,
+        channels: Option<u32>,
+        selected: bool,
+    ) -> AudioTrack {
+        AudioTrack {
+            number,
+            id: number as i64,
+            title: title.map(str::to_string),
+            language: language.map(str::to_string),
+            codec: codec.map(str::to_string),
+            channels,
+            selected,
+        }
+    }
+
+    #[test]
+    fn audio_track_labels_and_badges() {
+        let t1 = track(1, Some("Дубляж"), Some("rus"), Some("AC-3"), Some(6), true);
+        assert_eq!(t1.menu_label(), "1. Дубляж (rus, AC-3, 5.1)");
+        assert_eq!(t1.status_label(2), "Аудиодорожка 1/2 — Дубляж (rus)");
+        assert_eq!(t1.short_lang().as_deref(), Some("RUS"));
+
+        let t2 = track(2, None, Some("en-US"), Some("AAC"), Some(2), false);
+        assert_eq!(t2.menu_label(), "2. en-US (AAC, стерео)");
+        assert_eq!(t2.status_label(2), "Аудиодорожка 2/2 (en-US)");
+        assert_eq!(t2.short_lang().as_deref(), Some("EN"));
+
+        let t3 = track(3, None, None, None, None, false);
+        assert_eq!(t3.menu_label(), "Аудиодорожка 3");
+        assert_eq!(t3.status_label(3), "Аудиодорожка 3/3");
+        assert_eq!(t3.short_lang(), None);
+
+        // Fewer than 2 tracks -> no badge.
+        assert_eq!(AudioTrack::badge_label(std::slice::from_ref(&t1)), None);
+        // Unique language -> short code only.
+        assert_eq!(
+            AudioTrack::badge_label(&[t1.clone(), t2.clone()]).as_deref(),
+            Some("RUS")
+        );
+        // Duplicate languages -> include track number.
+        let t1_dup = track(2, Some("Оригинал"), Some("rus"), None, None, false);
+        assert_eq!(
+            AudioTrack::badge_label(&[t1.clone(), t1_dup]).as_deref(),
+            Some("1 RUS")
+        );
+        // Missing/undetermined language -> N/M.
+        let mut t3_sel = t3.clone();
+        t3_sel.selected = true;
+        let t4 = track(2, None, Some("und"), None, None, false);
+        assert_eq!(t4.short_lang(), None);
+        assert_eq!(
+            AudioTrack::badge_label(&[t3_sel, t4]).as_deref(),
+            Some("3/2")
+        );
     }
 }

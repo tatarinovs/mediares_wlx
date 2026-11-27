@@ -7,14 +7,18 @@ if not exist "%MSYS2_ROOT%\usr\bin\bash.exe" (
 )
 set "PROFILE=d3d11"
 set "OUTPUT=dist"
+set "MSYSTEM=MINGW64"
 if /i "%~1"=="opengl-lto" set "PROFILE=opengl-lto"
 if /i "%~1"=="d3d11-lto" (
     set "PROFILE=d3d11-lto"
-    set "OUTPUT=dist\d3d11-lto"
+    set "MSYSTEM=CLANG64"
+)
+if /i "%~1"=="d3d11-lto-gcc" (
+    set "PROFILE=d3d11-lto-gcc"
+    set "OUTPUT=dist\d3d11-lto-gcc"
 )
 if not "%~1"=="" if /i not "%~1"=="%PROFILE%" goto usage
 if not "%~2"=="" goto usage
-set "MSYSTEM=MINGW64"
 set "CHERE_INVOKING=1"
 pushd "%~dp0" || exit /b 1
 "%MSYS2_ROOT%\usr\bin\bash.exe" -lc "bash scripts/build_compact_mpv.sh %PROFILE%"
@@ -33,5 +37,5 @@ popd
 exit /b %RESULT%
 
 :usage
-echo Usage: %~nx0 [opengl-lto^|d3d11^|d3d11-lto]
+echo Usage: %~nx0 [opengl-lto^|d3d11^|d3d11-lto^|d3d11-lto-gcc]
 exit /b 2

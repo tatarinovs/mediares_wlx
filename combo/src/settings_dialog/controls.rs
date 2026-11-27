@@ -570,8 +570,8 @@ pub(super) unsafe fn build_controls(
     );
 
     let wdx = below(editors, 3);
-    group(tr("Content plugin (WDX)"), wdx, 3);
-    let hint = tr("mediares fields for TC columns, duplicate search and multi-rename");
+    group(tr("Total Commander"), wdx, 3);
+    let hint = tr("WDX — fields for TC columns and search. Detect string — formats opened by F3.");
     control(
         w!("STATIC"),
         hint,
@@ -589,8 +589,16 @@ pub(super) unsafe fn build_controls(
     } else {
         tr("Register WDX")
     };
-    let register = button(GROUPED, row(wdx, 2) - 1, 200, wdx_label, IDC_REGISTER_WDX);
+    let register = button(GROUPED, row(wdx, 2) - 1, 205, wdx_label, IDC_REGISTER_WDX);
     let _ = EnableWindow(register, !registered);
+    let update_detect = button(
+        GROUPED + 215,
+        row(wdx, 2) - 1,
+        205,
+        tr("Update detect string"),
+        IDC_UPDATE_DETECT,
+    );
+    let _ = EnableWindow(update_detect, ctx.detect_update_available);
 
     page.set(PAGE_COUNT);
     let ok = control(

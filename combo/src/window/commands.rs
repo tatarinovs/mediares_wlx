@@ -68,6 +68,7 @@ commands! {
     ToggleCompare,
     AbLoop,
     NextAudioTrack,
+    ChooseAudioTrack,
     SaveContactSheet,
     ShowLyrics,
     PanLeft,
@@ -148,7 +149,7 @@ impl Command {
         use Command::*;
         match self {
             SaveFrame | Slower | Faster | NormalSpeed | FrameBack | FrameForward
-            | NextAudioTrack | SaveContactSheet => video,
+            | NextAudioTrack | ChooseAudioTrack | SaveContactSheet => video,
             TogglePlay | ToggleMute | ToggleAutoAdvance | RepeatOff | RepeatAll | RepeatOne
             | ToggleShuffle | AbLoop => media,
             ShowLyrics => media && !video,

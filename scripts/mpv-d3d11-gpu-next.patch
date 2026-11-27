@@ -1,0 +1,159 @@
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+index 4e5e9e3..97a9e5d 100644
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -108,8 +108,6 @@ static const struct ao_driver * const audio_out_drivers[] = {
+ #if HAVE_COREAUDIO
+     &audio_out_coreaudio_exclusive,
+ #endif
+-    &audio_out_pcm,
+-    &audio_out_lavc,
+ };
+ 
+ static bool get_desc(struct m_obj_desc *dst, int index)
+diff --git a/meson.build b/meson.build
+index b15f310..a3edf73 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1067,8 +1067,8 @@ if features['spirv-cross']
+ endif
+ 
+ d3d11 = get_option('d3d11').require(
+-    features['win32-desktop'] and features['shaderc'] and features['spirv-cross'],
+-    error_message: 'Either is not a win32 desktop or shaderc nor spirv-cross were found!',
++    features['win32-desktop'] and features['spirv-cross'],
++    error_message: 'Either is not a win32 desktop or spirv-cross was not found!',
+ )
+ features += {'d3d11': d3d11.allowed()}
+ if features['d3d11']
+diff --git a/osdep/mpv.rc b/osdep/mpv.rc
+index e0a20a2..da4c587 100644
+--- a/osdep/mpv.rc
++++ b/osdep/mpv.rc
+@@ -24,7 +24,7 @@ VS_VERSION_INFO VERSIONINFO
+     FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+     FILEFLAGS 0
+     FILEOS VOS__WINDOWS32
+-    FILETYPE VFT_APP
++    FILETYPE VFT_DLL
+     FILESUBTYPE 0
+     {
+         BLOCK "StringFileInfo" {
+@@ -34,7 +34,7 @@ VS_VERSION_INFO VERSIONINFO
+                 VALUE "FileDescription", "mpv"
+                 VALUE "FileVersion", VERSION
+                 VALUE "LegalCopyright", MPVCOPYRIGHT_W
+-                VALUE "OriginalFilename", "mpv.exe"
++                VALUE "OriginalFilename", "libmpv-2.dll"
+                 VALUE "ProductName", "mpv"
+                 VALUE "ProductVersion", VERSION
+             }
+@@ -43,8 +43,3 @@ VS_VERSION_INFO VERSIONINFO
+             VALUE "Translation", 0, 1200
+         }
+     }
+-
+-IDI_ICON1 ICON DISCARDABLE  "etc/mpv-icon.ico"
+-
+-// for some reason RT_MANIFEST does not work
+-1 24 "mpv.exe.manifest"
+diff --git a/video/out/d3d11/context.c b/video/out/d3d11/context.c
+index a31994b..c62816b 100644
+--- a/video/out/d3d11/context.c
++++ b/video/out/d3d11/context.c
+@@ -1,3 +1,4 @@
++#include "config.h"
+ /*
+  * This file is part of mpv.
+  *
+@@ -569,7 +570,7 @@ static bool d3d11_init(struct ra_ctx *ctx)
+     if (!mp_d3d11_create_present_device(ctx->log, &dopts, &p->device))
+         goto error;
+ 
+-    if (!spirv_compiler_init(ctx))
++    if (HAVE_SHADERC && !spirv_compiler_init(ctx))
+         goto error;
+     ctx->ra = ra_d3d11_create(p->device, ctx->log, ctx->spirv);
+     if (!ctx->ra)
+diff --git a/video/out/d3d11/libmpv_d3d11.c b/video/out/d3d11/libmpv_d3d11.c
+index fb539e5..3252de5 100644
+--- a/video/out/d3d11/libmpv_d3d11.c
++++ b/video/out/d3d11/libmpv_d3d11.c
+@@ -1,3 +1,4 @@
++#include "config.h"
+ /*
+  * This file is part of mpv.
+  *
+@@ -37,7 +38,7 @@ static int init(struct libmpv_gpu_context *ctx, mpv_render_param *params)
+     ra_ctx->log = ctx->log;
+     ra_ctx->global = ctx->global;
+ 
+-    if (!spirv_compiler_init(ra_ctx))
++    if (HAVE_SHADERC && !spirv_compiler_init(ra_ctx))
+         return MPV_ERROR_UNSUPPORTED;
+ 
+     ra_ctx->ra = ra_d3d11_create(init_params->device, ctx->log, ra_ctx->spirv);
+diff --git a/video/out/d3d11/ra_d3d11.c b/video/out/d3d11/ra_d3d11.c
+index b0906cd..48580fb 100644
+--- a/video/out/d3d11/ra_d3d11.c
++++ b/video/out/d3d11/ra_d3d11.c
+@@ -1,3 +1,4 @@
++#include "config.h"
+ #include <windows.h>
+ #include <versionhelpers.h>
+ #include <d3d11_1.h>
+@@ -1792,6 +1793,8 @@ error:
+ static struct ra_renderpass *renderpass_create(struct ra *ra,
+     const struct ra_renderpass_params *params)
+ {
++    if (!HAVE_SHADERC)
++        return NULL;
+     struct ra_renderpass *pass = talloc_zero(NULL, struct ra_renderpass);
+     pass->params = *ra_renderpass_params_copy(pass, params);
+     pass->params.cached_program = (bstr){0};
+@@ -2274,9 +2277,9 @@ struct ra *ra_d3d11_create(ID3D11Device *dev, struct mp_log *log,
+ 
+     // Even Direct3D 10level9 supports 3D textures
+     ra->caps = RA_CAP_TEX_3D | RA_CAP_DIRECT_UPLOAD | RA_CAP_BUF_RO |
+-               RA_CAP_BLIT | spirv->ra_caps;
++               RA_CAP_BLIT | (spirv ? spirv->ra_caps : 0);
+ 
+-    ra->glsl_version = spirv->glsl_version;
++    ra->glsl_version = spirv ? spirv->glsl_version : 0;
+     ra->glsl_vulkan = true;
+ 
+     struct ra_d3d11 *p = ra->priv = talloc_zero(ra, struct ra_d3d11);
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c90a55c..c5bb9a8 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -71,7 +71,6 @@ static const struct vo_driver *const video_out_drivers[] =
+ {
+     // high-quality and well-supported VOs first:
+     &video_out_gpu_next,
+-    &video_out_gpu,
+ 
+ #if HAVE_VDPAU
+     &video_out_vdpau,
+@@ -100,12 +99,9 @@ static const struct vo_driver *const video_out_drivers[] =
+ #if HAVE_X11
+     &video_out_x11,
+ #endif
+-    &video_out_libmpv,
+     &video_out_null,
+ 
+     // should not be auto-selected
+-    &video_out_image,
+-    &video_out_tct,
+ #if HAVE_CACA
+     &video_out_caca,
+ #endif
+@@ -115,8 +111,6 @@ static const struct vo_driver *const video_out_drivers[] =
+ #if HAVE_SIXEL
+     &video_out_sixel,
+ #endif
+-    &video_out_kitty,
+-    &video_out_lavc,
+ };
+ 
+ struct vo_internal {

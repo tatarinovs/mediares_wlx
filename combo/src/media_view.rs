@@ -10,20 +10,21 @@ use std::time::Instant;
 use mediares_core::probe::MediaType;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
+    BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, UpdateWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetSystemMetrics, KillTimer, SetTimer, SM_CXDRAG, SM_CYDRAG,
+    GetClientRect, GetSystemMetrics, KillTimer, SM_CXDRAG, SM_CYDRAG, SetTimer,
 };
 
 use crate::audio_view::{AudioView, PROGRESS_TIMER_ID};
 use crate::gdi::{self, Font};
 use crate::i18n::{self, tr};
 use crate::image_cache::DecodedImage;
+use crate::playback_video::AudioTrack;
 use crate::seek_preview::SeekPreview;
 use crate::transport_bar::{self, BarControl, Click, Hit, Layout, Marks, Message, Transport};
-use crate::video_view::{VideoView, RENDER_TIMER_ID};
+use crate::video_view::{RENDER_TIMER_ID, VideoView};
 
 /// Clears a status message from the bar.
 pub const STATUS_TIMER_ID: usize = 0x4D54;
@@ -287,11 +288,31 @@ impl MediaView {
         }
     }
 
+    fn audio_track_badge(&self) -> Option<String> {
+        match &self.content {
+            Content::Video(v) => AudioTrack::badge_label(v.audio_tracks()),
+            Content::Audio(_) => None,
+        }
+    }
+
     /// The bar in the coordinates of the window that shows it.
     unsafe fn bar_layout(&self) -> Layout {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.bar_host.unwrap_or(self.viewer), &mut rc);
-        transport_bar::layout(rc.right, rc.bottom, self.dpi_scale(), self.skip)
+        transport_bar::layout(
+            rc.right,
+            rc.bottom,
+            self.dpi_scale(),
+            self.skip,
+            self.audio_track_badge().is_some(),
+        )
+    }
+
+    /// Host HWND and rect of the audio-track selector button, if visible.
+    pub unsafe fn audio_track_button_rect(&self) -> Option<(HWND, RECT)> {
+        let layout = self.bar_layout();
+        (layout.audio_track.right > layout.audio_track.left)
+            .then_some((self.bar_host.unwrap_or(self.viewer), layout.audio_track))
     }
 
     /// The viewer area for the picture: above the bar, or all of it when the bar is an overlay.
@@ -369,7 +390,8 @@ impl MediaView {
             ));
         }
         let font = self.font.as_ref().map(|(_, f)| f.0).unwrap_or_default();
-        let layout = transport_bar::layout(width, height, scale, self.skip);
+        let badge = self.audio_track_badge();
+        let layout = transport_bar::layout(width, height, scale, self.skip, badge.is_some());
         let name = self.display_title();
         let message = match (&error, &status) {
             (Some(e), _) => Message::Error(e),
@@ -384,7 +406,16 @@ impl MediaView {
             loop_a: self.ab_loop.0,
             loop_b: self.ab_loop.1,
         };
-        transport_bar::paint(dc, &layout, &bar, &marks, font, message, scale);
+        transport_bar::paint(
+            dc,
+            &layout,
+            &bar,
+            &marks,
+            font,
+            message,
+            badge.as_deref(),
+            scale,
+        );
     }
 
     /// `WM_PAINT` of the overlay window hosting the bar.
@@ -836,15 +867,47 @@ impl MediaView {
         }
     }
 
-    /// B: the next audio track of a video, announced on the bar.
-    pub unsafe fn cycle_audio_track(&mut self) {
-        let Content::Video(v) = &self.content else {
-            return;
+    /// Audio tracks of the shown video, refreshed from the player.
+    pub unsafe fn audio_tracks_refreshed(&mut self) -> Vec<AudioTrack> {
+        match &mut self.content {
+            Content::Video(v) => v.refresh_audio_tracks().to_vec(),
+            Content::Audio(_) => Vec::new(),
+        }
+    }
+
+    /// Selects a specific audio track of a video, announced on the bar; true if switched.
+    pub unsafe fn select_audio_track(&mut self, id: i64) -> bool {
+        let Content::Video(v) = &mut self.content else {
+            return false;
         };
-        let text = v
-            .cycle_audio_track()
-            .unwrap_or_else(|| tr("This file has one audio track").to_string());
-        self.show_status(text);
+        if let Some(text) = v.select_audio_track(id) {
+            self.show_status(text);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// B: the next audio track of a video, announced on the bar; true if switched.
+    pub unsafe fn cycle_audio_track(&mut self) -> bool {
+        let Content::Video(v) = &mut self.content else {
+            return false;
+        };
+        match v.cycle_audio_track() {
+            Some(text) => {
+                self.show_status(text);
+                true
+            }
+            None => {
+                let message = match v.refresh_audio_tracks().len() {
+                    0 => tr("This file has no audio tracks"),
+                    1 => tr("This file has one audio track"),
+                    _ => tr("Could not switch audio track"),
+                };
+                self.show_status(message.to_string());
+                false
+            }
+        }
     }
 
     /// `WM_TIMER`; `None` if the timer isn't ours.

@@ -96,7 +96,7 @@ HEIC/HEIF, AVIF и JPEG XL открываются при наличии соот
 
 Для просмотра видео по F3 на Windows без Media Foundation или для расширенной поддержки форматов положите **`libmpv-2.dll`** рядом с плагином или EXE-файлом Total Commander и перезапустите Total Commander. Разрядность DLL должна совпадать с разрядностью Total Commander. Библиотека в комплект не входит.
 
-Скачать её можно из [релизов shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — архив **`mpv-dev-x86_64-<дата>.7z`** — или с [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). Вариант `x86_64-v3` требует Intel Haswell / AMD Excavator или новее.
+Компактную версию x64 для Mediares можно скачать со [страницы релизов](https://github.com/tatarinovs/mediares_wlx/releases/latest). Другие сборки доступны в [релизах shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — архив **`mpv-dev-x86_64-<дата>.7z`** — или на [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). Вариант `x86_64-v3` требует Intel Haswell / AMD Excavator или новее.
 
 ## Основные клавиши
 
@@ -258,6 +258,16 @@ python scripts/test_prefetch.py --dll dist/mediares_wdx_only.wdx64
 python scripts/test_content_cache.py --dll dist/mediares_wdx_only.wdx64 --viewer-dll dist/mediares.wlx64 --stress
 cargo build -p mediares_combo --example lister_harness --locked
 python scripts/test_save_as.py
+```
+
+### Сборка libmpv
+
+Для сборки компактной x64 DLL для Mediares запустите `build_compact_mpv.bat d3d11-lto`. Профиль использует MSYS2 CLANG64 и D3D11 через `gpu-next`. Архив появится в `dist`. Вариант на GCC собирается командой `build_compact_mpv.bat d3d11-lto-gcc` и сохраняется в `dist/d3d11-lto-gcc`. Для сборки с поддержкой OpenGL запустите `build_compact_mpv.bat` без аргументов.
+
+Для CLANG64 установите зависимости в терминале MSYS2 следующей командой. Также нужны `make`, `diffutils` и Git (подойдёт Git for Windows).
+
+```bash
+pacman -S --needed mingw-w64-clang-x86_64-{clang,lld,llvm-tools,cmake,meson,ninja,nasm,pkgconf,highway,brotli,dav1d,libjxl,libunibreak,fribidi,zlib}
 ```
 
 ## Лицензия

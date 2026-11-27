@@ -82,6 +82,8 @@ Speed=Скорость
 Loop=Повтор
 Loop off=Повтор фрагмента выключен
 This file has one audio track=В файле одна аудиодорожка
+This file has no audio tracks=В файле нет аудиодорожек
+Could not switch audio track=Не удалось переключить аудиодорожку
 Stepping back is not available for this file (inexact seeking)=Шаг назад недоступен для этого файла (неточная перемотка)
 Resuming from=Продолжение с
 
@@ -222,7 +224,7 @@ Interface=Интерфейс
 Navigation=Перелистывание
 Browse only files of the same type (photo, video, audio)=Листать только файлы того же типа (фото, видео, аудио)
 External editors ("Open in editor")=Внешние редакторы («Открыть в редакторе»)
-Content plugin (WDX)=Контентный плагин (WDX)
+Total Commander=Total Commander
 Auto-rotate by EXIF orientation=Автоповорот по ориентации EXIF
 Don't enlarge small images=Не растягивать маленькие изображения
 Smooth enlarged images=Сглаживание при увеличении
@@ -263,11 +265,14 @@ Video:=Видео:
 Audio:=Аудио:
 Browse...=Обзор...
 the program assigned in Windows=программа, назначенная в Windows
-mediares fields for TC columns, duplicate search and multi-rename=Поля mediares для колонок, поиска дубликатов и группового переименования в TC
+WDX — fields for TC columns and search. Detect string — formats opened by F3.=WDX — поля для колонок и поиска TC. Детект-строка — форматы, открываемые по F3.
 Register WDX=Зарегистрировать WDX
 WDX registered=WDX зарегистрирован
 wincmd.ini not found. Add the plugin manually: Configuration → Options → Plugins → Content plugins → Add, select mediares.wlx64.=Не найден wincmd.ini. Подключите плагин вручную: Конфигурация → Настройка → Плагины → Контентные плагины → Добавить, выбрать mediares.wlx64.
 WDX registered, restart Total Commander.=WDX зарегистрирован, перезапустите Total Commander.
+Update detect string=Обновить детект-строку
+Detect string updated, restart Total Commander.=Детект-строка обновлена, перезапустите Total Commander.
+Replace custom detect rules that cannot be updated automatically with the default rules? Choose No to keep them and update the other rules.=Заменить стандартными пользовательские детект-строки, которые нельзя обновить автоматически? Нажмите «Нет», чтобы сохранить их и обновить остальные строки.
 Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0=Программы (*.exe)\0*.exe\0Все файлы (*.*)\0*.*\0
 Choose an editor=Выберите редактор
 Video OSD=OSD для видео
@@ -283,6 +288,8 @@ JPEG — smaller=JPEG — компактнее
 ; tc_register.rs
 Could not write to=Не удалось записать в
 Add it manually to the section=Добавьте вручную в секцию
+Replace it manually in the section=Замените вручную в секции
+Plugin configuration changed. Try again.=Конфигурация плагинов изменилась. Повторите попытку.
 
 ; video_view.rs
 Audio track=Аудиодорожка

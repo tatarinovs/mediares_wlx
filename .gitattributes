@@ -1,1 +1,2 @@
 scripts/build_compact_mpv.sh text eol=lf
+scripts/mpv-d3d11-gpu-next.patch text eol=lf

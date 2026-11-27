@@ -96,7 +96,7 @@ Pressing **F3** or **Ctrl+Q** on a Windows shortcut plays or displays its target
 
 To play video with F3 on Windows without Media Foundation, or for broader format support, place **`libmpv-2.dll`** next to the plugin or the Total Commander executable and restart Total Commander. Use the DLL that matches your Total Commander architecture (32-bit or 64-bit). The library is not included.
 
-Download it from [shinchiro releases](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — archive **`mpv-dev-x86_64-<date>.7z`** — or [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). The `x86_64-v3` variant requires Intel Haswell / AMD Excavator or later.
+Download the compact x64 version for Mediares from the [releases page](https://github.com/tatarinovs/mediares_wlx/releases/latest). Other builds are available from [shinchiro releases](https://github.com/shinchiro/mpv-winbuild-cmake/releases) — archive **`mpv-dev-x86_64-<date>.7z`** — or [SourceForge](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/). The `x86_64-v3` variant requires Intel Haswell / AMD Excavator or later.
 
 ## Keyboard shortcuts
 
@@ -258,6 +258,16 @@ python scripts/test_prefetch.py --dll dist/mediares_wdx_only.wdx64
 python scripts/test_content_cache.py --dll dist/mediares_wdx_only.wdx64 --viewer-dll dist/mediares.wlx64 --stress
 cargo build -p mediares_combo --example lister_harness --locked
 python scripts/test_save_as.py
+```
+
+### Building libmpv
+
+To build the compact x64 DLL for Mediares, run `build_compact_mpv.bat d3d11-lto`. The profile uses MSYS2 CLANG64 and D3D11 through `gpu-next`. The archive appears in `dist`. To build the GCC variant into `dist/d3d11-lto-gcc`, run `build_compact_mpv.bat d3d11-lto-gcc`. For a build with OpenGL support, run `build_compact_mpv.bat` without arguments.
+
+Install the CLANG64 dependencies in an MSYS2 terminal with the command below. The build also needs `make`, `diffutils`, and Git (Git for Windows works).
+
+```bash
+pacman -S --needed mingw-w64-clang-x86_64-{clang,lld,llvm-tools,cmake,meson,ninja,nasm,pkgconf,highway,brotli,dav1d,libjxl,libunibreak,fribidi,zlib}
 ```
 
 ## License

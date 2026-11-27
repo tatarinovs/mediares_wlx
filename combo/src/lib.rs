@@ -40,19 +40,19 @@ mod window;
 
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use mediares_core::ffi::{guard, pstr_to_path, pwstr_to_path, write_ansi};
-use mediares_core::probe::{detect_extensions, MediaType};
+use mediares_core::probe::{MediaType, detect_extensions};
 use mediares_core::tc_api::*;
-use windows::core::BOOL;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::LibraryLoader::{
-    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
 };
+use windows::core::BOOL;
+use windows::core::PCWSTR;
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 
@@ -118,7 +118,7 @@ mediares_core::export_content_plugin!(init = init_formats);
 
 /// With libmpv installed (before any file is probed): the formats only it plays are recognized,
 /// and it decodes the photos WIC has no Store extension for.
-fn init_formats() {
+pub(crate) fn init_formats() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if playback_mpv::dll_found() {
@@ -136,7 +136,7 @@ fn init_formats() {
 }
 
 /// Photos, video, audio and M3U playlists.
-fn wlx_detect_string() -> &'static str {
+pub(crate) fn wlx_detect_string() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     init_formats();
     S.get_or_init(|| {

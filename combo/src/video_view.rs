@@ -37,7 +37,7 @@ use crate::image_view::FrameLoupe;
 use crate::media_view::EventEffect;
 use crate::module;
 use crate::playback_mpv::{self, MpvPlayer};
-use crate::playback_video::{frame_sec, Osd, VideoPlayer};
+use crate::playback_video::{frame_sec, AudioTrack, Osd, VideoPlayer};
 use crate::resume;
 use crate::transport_bar::{self, format_time, Transport, SEEK_END_MARGIN_SEC};
 
@@ -273,7 +273,21 @@ impl Player {
         }
     }
 
-    unsafe fn cycle_audio_track(&self) -> Option<(usize, usize, Option<String>)> {
+    unsafe fn audio_tracks(&self) -> Vec<AudioTrack> {
+        match self {
+            Self::Mf(p) => p.audio_tracks(),
+            Self::Mpv(p) => p.audio_tracks(),
+        }
+    }
+
+    unsafe fn select_audio_track(&self, id: i64) -> Option<(AudioTrack, usize)> {
+        match self {
+            Self::Mf(p) => p.select_audio_track(id),
+            Self::Mpv(p) => p.select_audio_track(id),
+        }
+    }
+
+    unsafe fn cycle_audio_track(&self) -> Option<(AudioTrack, usize)> {
         match self {
             Self::Mf(p) => p.cycle_audio_track(),
             Self::Mpv(p) => p.cycle_audio_track(),
@@ -305,6 +319,8 @@ pub struct VideoView {
     keyframes: OnceCell<Option<KeyframeIndex>>,
     /// Stream properties; the size is updated once the engine knows it.
     pub info: VideoMeta,
+    /// Audio tracks of the current file (updated on metadata load / track switch).
+    audio_tracks: Vec<AudioTrack>,
     /// Chapter starts (seconds) and titles.
     chapters: Vec<(f64, String)>,
     error: Option<String>,
@@ -503,6 +519,7 @@ impl VideoView {
             keyframes: OnceCell::new(),
             chapters: Vec::new(),
             info,
+            audio_tracks: Vec::new(),
             error: None,
             osd: None,
             rate: 1.0,
@@ -573,6 +590,7 @@ impl VideoView {
         self.resume_pending = resume;
         self.resumed_to = None;
         self.info = info;
+        self.audio_tracks.clear();
         self.chapter_probe = ChapterProbe::start(path);
         self.path = path.to_path_buf();
         self.keyframes = OnceCell::new();
@@ -721,11 +739,42 @@ impl VideoView {
             .filter(|t| !t.is_empty())
     }
 
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        &self.audio_tracks
+    }
+
+    pub unsafe fn refresh_audio_tracks(&mut self) -> &[AudioTrack] {
+        self.audio_tracks = self.player.audio_tracks();
+        &self.audio_tracks
+    }
+
+    unsafe fn apply_selected_track(&mut self, track: &AudioTrack) {
+        if self.audio_tracks.is_empty() {
+            self.audio_tracks = self.player.audio_tracks();
+        }
+        for t in &mut self.audio_tracks {
+            t.selected = t.id == track.id;
+        }
+        self.info.audio_codec = track.codec.clone();
+        self.info.audio_channels = track.channels;
+        self.info.audio_lang = track.language.clone();
+    }
+
+    /// Selects audio track `id`; returns status text, or `None` if unavailable or already active.
+    pub unsafe fn select_audio_track(&mut self, id: i64) -> Option<String> {
+        if self.audio_tracks.iter().any(|t| t.id == id && t.selected) {
+            return None;
+        }
+        let (track, count) = self.player.select_audio_track(id)?;
+        self.apply_selected_track(&track);
+        Some(track.status_label(count))
+    }
+
     /// Next audio track; the status text to show, or `None` if there is only one.
-    pub unsafe fn cycle_audio_track(&self) -> Option<String> {
-        let (number, count, language) = self.player.cycle_audio_track()?;
-        let language = language.map(|l| format!(" ({l})")).unwrap_or_default();
-        Some(format!("{} {number}/{count}{language}", tr("Audio track")))
+    pub unsafe fn cycle_audio_track(&mut self) -> Option<String> {
+        let (track, count) = self.player.cycle_audio_track()?;
+        self.apply_selected_track(&track);
+        Some(track.status_label(count))
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -1191,6 +1240,7 @@ impl VideoView {
                 if loaded {
                     self.error = None;
                     self.loaded = true;
+                    self.audio_tracks = self.player.audio_tracks();
                     if self.chapters.is_empty() {
                         self.chapters = self.player.chapters();
                     }
@@ -1201,6 +1251,8 @@ impl VideoView {
                             self.resumed_to = Some(t);
                         }
                     }
+                } else if self.audio_tracks.is_empty() {
+                    self.audio_tracks = self.player.audio_tracks();
                 }
                 EventEffect::Relayout
             }

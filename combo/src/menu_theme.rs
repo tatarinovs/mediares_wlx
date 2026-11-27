@@ -6,21 +6,23 @@
 //! reports (`LCP_DARKMODE`). Items still carry their text, so screen readers can read them.
 //! The owner window forwards `WM_MEASUREITEM` / `WM_DRAWITEM` to [`measure_item`] / [`draw_item`].
 
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE};
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, DT_CENTER, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, ExcludeClipRect, GetDC,
+    GetTextExtentPoint32W, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_SELECTED, ODT_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetMenuStringW, InsertMenuItemW, SetMenuInfo, TrackPopupMenu,
-    HMENU, MENUINFO, MENUITEMINFOW, MENU_ITEM_STATE, MFS_CHECKED, MFT_OWNERDRAW, MFT_SEPARATOR,
-    MF_BYCOMMAND, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIM_BACKGROUND,
-    TRACK_POPUP_MENU_FLAGS,
+    CreatePopupMenu, DestroyMenu, GetMenuStringW, HMENU, InsertMenuItemW, MENU_ITEM_STATE,
+    MENUINFO, MENUITEMINFOW, MF_BYCOMMAND, MFS_CHECKED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MIM_BACKGROUND, SetMenuInfo,
+    TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
 };
+use windows::core::PWSTR;
 
 use crate::gdi::{self, Brush, Font};
 
@@ -52,6 +54,13 @@ const SHORTCUT_GAP: f32 = 32.0;
 /// Space above and below an item's text, together (at 96 DPI): about 22 px items, like the
 /// classic menus TC itself shows.
 const ITEM_PADDING: f32 = 6.0;
+/// Submenu item IDs start here so every submenu entry has its own unique ID for measurement/drawing.
+const SUBMENU_ID_BASE: u32 = 10_000;
+
+struct Entry {
+    text: String,
+    submenu: bool,
+}
 
 /// Shared by all items: every item's `itemData` points here.
 struct Style {
@@ -60,6 +69,8 @@ struct Style {
     background: Brush,
     palette: &'static Palette,
     scale: f32,
+    items: HashMap<u32, Entry>,
+    next_submenu_id: u32,
 }
 
 impl Style {
@@ -93,6 +104,8 @@ impl ThemedMenu {
             background: gdi::solid_brush(palette.background),
             palette,
             scale,
+            items: HashMap::new(),
+            next_submenu_id: SUBMENU_ID_BASE,
         });
         // Paints the margins around the items.
         let info = MENUINFO {
@@ -107,33 +120,120 @@ impl ThemedMenu {
 
     /// `label` may carry a shortcut after `\t`, drawn right-aligned.
     pub unsafe fn item(&mut self, id: u32, label: &str, checked: bool) {
-        let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
-        self.insert(MENUITEMINFOW {
-            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA,
-            wID: id,
-            fState: if checked {
-                MFS_CHECKED
-            } else {
-                MENU_ITEM_STATE(0)
+        self.0.items.insert(
+            id,
+            Entry {
+                text: label.to_string(),
+                submenu: false,
             },
-            dwTypeData: PWSTR(text.as_mut_ptr()),
+        );
+        let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        self.insert_into(
+            self.0.menu,
+            MENUITEMINFOW {
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA,
+                wID: id,
+                fState: if checked {
+                    MFS_CHECKED
+                } else {
+                    MENU_ITEM_STATE(0)
+                },
+                dwTypeData: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Adds a themed submenu whose child items share this menu's style and command ID space.
+    pub unsafe fn submenu(&mut self, label: &str, items: &[Option<(u32, String, bool)>]) {
+        let Ok(sub) = CreatePopupMenu() else {
+            return;
+        };
+        let bg = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            hbrBack: self.0.background.0,
             ..Default::default()
-        });
+        };
+        let _ = SetMenuInfo(sub, &bg);
+        for entry in items {
+            match entry {
+                Some((id, item_label, checked)) => {
+                    self.0.items.insert(
+                        *id,
+                        Entry {
+                            text: item_label.clone(),
+                            submenu: false,
+                        },
+                    );
+                    let mut wide: Vec<u16> = item_label.encode_utf16().chain([0]).collect();
+                    let _ = self.insert_into(
+                        sub,
+                        MENUITEMINFOW {
+                            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA,
+                            wID: *id,
+                            fState: if *checked {
+                                MFS_CHECKED
+                            } else {
+                                MENU_ITEM_STATE(0)
+                            },
+                            dwTypeData: PWSTR(wide.as_mut_ptr()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                None => {
+                    let _ = self.insert_into(
+                        sub,
+                        MENUITEMINFOW {
+                            fMask: MIIM_FTYPE | MIIM_DATA,
+                            fType: MFT_SEPARATOR,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        let sub_id = self.0.next_submenu_id;
+        self.0.next_submenu_id += 1;
+        self.0.items.insert(
+            sub_id,
+            Entry {
+                text: label.to_string(),
+                submenu: true,
+            },
+        );
+        let mut wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        if !self.insert_into(
+            self.0.menu,
+            MENUITEMINFOW {
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_DATA,
+                wID: sub_id,
+                hSubMenu: sub,
+                dwTypeData: PWSTR(wide.as_mut_ptr()),
+                ..Default::default()
+            },
+        ) {
+            let _ = DestroyMenu(sub);
+        }
     }
 
     pub unsafe fn separator(&mut self) {
-        self.insert(MENUITEMINFOW {
-            fMask: MIIM_FTYPE | MIIM_DATA,
-            fType: MFT_SEPARATOR,
-            ..Default::default()
-        });
+        self.insert_into(
+            self.0.menu,
+            MENUITEMINFOW {
+                fMask: MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_SEPARATOR,
+                ..Default::default()
+            },
+        );
     }
 
-    unsafe fn insert(&mut self, mut info: MENUITEMINFOW) {
+    unsafe fn insert_into(&mut self, target: HMENU, mut info: MENUITEMINFOW) -> bool {
         info.cbSize = size_of::<MENUITEMINFOW>() as u32;
         info.fType |= MFT_OWNERDRAW;
         info.dwItemData = &*self.0 as *const Style as usize;
-        let _ = InsertMenuItemW(self.0.menu, u32::MAX, true, &info);
+        InsertMenuItemW(target, u32::MAX, true, &info).is_ok()
     }
 
     /// Shows the menu (modal); returns the chosen id, 0 if none.
@@ -171,7 +271,11 @@ pub unsafe fn measure_item(lparam: LPARAM) -> bool {
         mis.itemHeight = style.px(7.0) as u32;
         return true;
     }
-    let text = style.text(mis.itemID);
+    let text = style
+        .items
+        .get(&mis.itemID)
+        .map(|e| e.text.clone())
+        .unwrap_or_else(|| style.text(mis.itemID));
     let (label, shortcut) = text.split_once('\t').unwrap_or((&text, ""));
     let dc = GetDC(None);
     let old = SelectObject(dc, style.font.0.into());
@@ -242,9 +346,37 @@ pub unsafe fn draw_item(lparam: LPARAM) -> bool {
         right: rc.right - style.px(MARGIN_RIGHT),
         ..rc
     };
-    let text = style.text(dis.itemID);
+    let entry = style.items.get(&dis.itemID);
+    let text = entry
+        .map(|e| e.text.clone())
+        .unwrap_or_else(|| style.text(dis.itemID));
+    let is_submenu = entry.is_some_and(|e| e.submenu);
     let (label, shortcut) = text.split_once('\t').unwrap_or((&text, ""));
     gdi::text(dc, body, label, font, p.text, flags | DT_LEFT);
     gdi::text(dc, body, shortcut, font, p.text, flags | DT_RIGHT);
+    if is_submenu {
+        let margin = style.px(MARGIN_RIGHT);
+        let arrow_x = rc.right - margin / 2;
+        let cy = (rc.top + rc.bottom) / 2;
+        let half_h = style.px(3.5).max(3);
+        let arrow_w = style.px(4.0).max(3);
+        let points = [
+            POINT {
+                x: arrow_x - arrow_w / 2,
+                y: cy - half_h,
+            },
+            POINT {
+                x: arrow_x + arrow_w - arrow_w / 2,
+                y: cy,
+            },
+            POINT {
+                x: arrow_x - arrow_w / 2,
+                y: cy + half_h,
+            },
+        ];
+        gdi::polygon(dc, &points, p.text);
+        // Prevent Windows from drawing its system-colored arrow over ours in dark mode.
+        ExcludeClipRect(dc, rc.right - margin, rc.top, rc.right, rc.bottom);
+    }
     true
 }

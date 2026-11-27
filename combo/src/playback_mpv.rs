@@ -10,14 +10,13 @@
 //! The GPU shader cache is essential: without it every new player compiles the renderer's
 //! shaders again, about 250 ms before the first frame.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{s, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::Media::MediaFoundation::{
@@ -28,8 +27,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
+use windows::core::{HSTRING, s};
 
 use mediares_core::audio_tags::AudioTags;
 use mediares_core::image::{DynamicImage, RgbaImage};
@@ -37,7 +37,7 @@ use mediares_core::mf_audio::AudioStreamMeta;
 use mediares_core::video_frame::VideoMeta;
 
 use crate::media_events::{Event as MediaEvent, Events};
-use crate::playback_video::Osd;
+use crate::playback_video::{AudioTrack, Osd};
 use crate::transport_bar::Transport;
 
 const DLL_NAME: &str = "libmpv-2.dll";
@@ -838,9 +838,10 @@ impl MpvPlayer {
         unsafe { get_string(self.api, self.handle, name) }
     }
 
-    fn set(&self, name: &str, value: &str) {
+    fn set(&self, name: &str, value: &str) -> bool {
         unsafe {
-            (self.api.set_property_string)(self.handle, cstr(name).as_ptr(), cstr(value).as_ptr());
+            (self.api.set_property_string)(self.handle, cstr(name).as_ptr(), cstr(value).as_ptr())
+                >= 0
         }
     }
 
@@ -905,7 +906,7 @@ impl MpvPlayer {
     /// The OSD line as an ASS event, looking like the GDI one: top left, 1 px black shadow.
     fn ass_text(&self, osd: &Osd<'_>) -> String {
         use windows::Win32::Graphics::Gdi::{
-            GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, FW_BOLD, TEXTMETRICW,
+            FW_BOLD, GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
         };
         let mut lf = LOGFONTW::default();
         unsafe {
@@ -999,31 +1000,76 @@ impl MpvPlayer {
             .collect()
     }
 
-    /// Switches to the next audio track: its number (from 1), the count and its language.
-    /// `None` when there is only one.
-    pub fn cycle_audio_track(&self) -> Option<(usize, usize, Option<String>)> {
-        let tracks = self.get_i64("track-list/count").unwrap_or(0).max(0);
-        // Audio tracks as (track id, place in the track list).
-        let audio: Vec<(i64, i64)> = (0..tracks)
-            .filter(|i| {
-                self.get_string(&format!("track-list/{i}/type")).as_deref() == Some("audio")
-            })
-            .filter_map(|i| Some((self.get_i64(&format!("track-list/{i}/id"))?, i)))
-            .collect();
-        if audio.len() < 2 {
+    /// Audio tracks of the loaded file, in stream order.
+    pub fn audio_tracks(&self) -> Vec<AudioTrack> {
+        let count = self.get_i64("track-list/count").unwrap_or(0).max(0);
+        let current_aid = self.get_i64("aid");
+        let mut tracks = Vec::new();
+        for i in 0..count {
+            if self.get_string(&format!("track-list/{i}/type")).as_deref() != Some("audio") {
+                continue;
+            }
+            let Some(id) = self.get_i64(&format!("track-list/{i}/id")) else {
+                continue;
+            };
+            let title = self.get_string(&format!("track-list/{i}/title"));
+            let language = self
+                .get_string(&format!("track-list/{i}/lang"))
+                .filter(|l| !l.eq_ignore_ascii_case("und"));
+            let codec = self
+                .get_string(&format!("track-list/{i}/codec"))
+                .map(|c| codec_name(&c));
+            let channels = self
+                .get_i64(&format!("track-list/{i}/demux-channel-count"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let selected = match current_aid {
+                Some(aid) => aid == id,
+                None => self.get_flag(&format!("track-list/{i}/selected")),
+            };
+            tracks.push(AudioTrack {
+                number: tracks.len() + 1,
+                id,
+                title,
+                language,
+                codec,
+                channels,
+                selected,
+            });
+        }
+        tracks
+    }
+
+    /// Selects the audio track with `id`; returns it and the total track count.
+    pub fn select_audio_track(&self, id: i64) -> Option<(AudioTrack, usize)> {
+        let tracks = self.audio_tracks();
+        let pos = tracks.iter().position(|t| t.id == id)?;
+        self.select_audio_track_at(&tracks, pos)
+    }
+
+    fn select_audio_track_at(&self, tracks: &[AudioTrack], pos: usize) -> Option<(AudioTrack, usize)> {
+        let mut chosen = tracks[pos].clone();
+        if !self.set("aid", &chosen.id.to_string()) || self.get_i64("aid") != Some(chosen.id) {
+            return None;
+        }
+        chosen.selected = true;
+        Some((chosen, tracks.len()))
+    }
+
+    /// Switches to the next audio track: returns the chosen track and the total count.
+    /// `None` when there are fewer than two tracks.
+    pub fn cycle_audio_track(&self) -> Option<(AudioTrack, usize)> {
+        let tracks = self.audio_tracks();
+        if tracks.len() < 2 {
             return None;
         }
         // Not `cycle audio`: after the last track it switches the sound off ("no") before
         // coming back to the first.
-        let current = self.get_i64("aid");
-        let next = audio
+        let next = tracks
             .iter()
-            .position(|&(id, _)| Some(id) == current)
-            .map_or(0, |k| (k + 1) % audio.len());
-        let (id, index) = audio[next];
-        self.set("aid", &id.to_string());
-        let language = self.get_string(&format!("track-list/{index}/lang"));
-        Some((next + 1, audio.len(), language))
+            .position(|t| t.selected)
+            .map_or(0, |current| (current + 1) % tracks.len());
+        self.select_audio_track_at(&tracks, next)
     }
 
     /// Display size (aspect ratio and rotation applied) once the video is decoded.
@@ -1248,8 +1294,11 @@ fn event_loop(api: &'static Api, handle: Handle, shared: &Shared) {
                     let p = unsafe { &*(event.data as *const EventProperty) };
                     let mode = if p.format == FORMAT_STRING && !p.data.is_null() {
                         let value = unsafe { *p.data.cast::<*const c_char>() };
-                        (!value.is_null())
-                            .then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+                        (!value.is_null()).then(|| {
+                            unsafe { CStr::from_ptr(value) }
+                                .to_string_lossy()
+                                .into_owned()
+                        })
                     } else {
                         None
                     };

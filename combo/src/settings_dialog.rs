@@ -2,47 +2,47 @@
 
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod controls;
 use controls::build_controls;
 
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    InvalidateRect, MapWindowPoints, SetBkColor, SetBkMode, SetTextColor, HDC, OPAQUE,
+    HDC, InvalidateRect, MapWindowPoints, OPAQUE, SetBkColor, SetBkMode, SetTextColor,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    ChooseColorW, CommDlgExtendedError, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-    FNERR_INVALIDFILENAME, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
+    FNERR_INVALIDFILENAME, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{
-    EnableThemeDialogTexture, InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
+    EnableThemeDialogTexture, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR,
     TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
     TCN_SELCHANGE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateDialogIndirectParamW, DefWindowProcW, GetDlgCtrlID, GetDlgItem, GetParent,
-    GetWindowRect, IsWindowVisible, MessageBoxW, SendMessageW,
-    SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_GETCURSEL,
-    CB_SETCURSEL, DLGTEMPLATE, DS_CONTROL, GWLP_ID, GWLP_USERDATA, HWND_BOTTOM, IDCANCEL, IDOK,
-    MB_ICONINFORMATION, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY, WS_BORDER, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_TABSTOP, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateDialogIndirectParamW, DLGTEMPLATE,
+    DS_CONTROL, DefWindowProcW, GWLP_ID, GWLP_USERDATA, GetDlgCtrlID, GetDlgItem, GetParent,
+    GetWindowRect, HWND_BOTTOM, IDCANCEL, IDOK, IDYES, IsWindowVisible, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, SW_HIDE, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY, WS_BORDER,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VSCROLL,
 };
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::config::{OsdMode, ViewerConfig};
 use crate::dialog::{self, ES_AUTOHSCROLL, SS_LEFT};
 use crate::file_actions::{show_error, split_command};
 use crate::gdi::{self, Brush};
-use crate::i18n::{n, tr, LangSetting};
+use crate::i18n::{LangSetting, n, tr};
 use crate::playlist::Repeat;
 use crate::snapshot::PictureFormat;
-use crate::tc_register::Registration;
+use crate::tc_register::{DetectSync, Registration};
 use crate::{module, osd_template, osd_template_dialog};
 
 const CLASS_NAME: PCWSTR = w!("MediaresSettingsDialogClass");
@@ -90,6 +90,7 @@ const IDC_RESUME_THRESHOLD: i32 = 141;
 const IDC_CONTACT_COLUMNS: i32 = 142;
 const IDC_CONTACT_ROWS: i32 = 143;
 const IDC_SEPARATE_MEDIA_TYPES: i32 = 144;
+const IDC_UPDATE_DETECT: i32 = 145;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -186,6 +187,7 @@ struct Context {
     background_brush: std::cell::RefCell<Brush>,
     /// Read from `wincmd.ini` on every opening: TC or the user may have changed the plugin list.
     registration: std::cell::RefCell<Option<Registration>>,
+    detect_update_available: bool,
     pages: Pages,
     result: std::cell::RefCell<Option<ViewerConfig>>,
 }
@@ -221,6 +223,7 @@ pub unsafe fn show(owner: HWND, current: &ViewerConfig) -> Option<ViewerConfig> 
         font_families: with_current_str(FONT_FAMILIES, &current.osd_font_name),
         background_brush: std::cell::RefCell::new(gdi::solid_brush(current.photo_background)),
         registration: std::cell::RefCell::new(Registration::find()),
+        detect_update_available: DetectSync::find().is_some_and(|sync| sync.needs_update()),
         pages: Pages::default(),
         result: std::cell::RefCell::default(),
     }));
@@ -425,7 +428,9 @@ unsafe fn register_wdx(dlg: HWND, ctx: &Context) {
     let Some(result) = result else {
         show_error(
             dlg,
-            tr("wincmd.ini not found. Add the plugin manually: Configuration → Options → Plugins → Content plugins → Add, select mediares.wlx64."),
+            tr(
+                "wincmd.ini not found. Add the plugin manually: Configuration → Options → Plugins → Content plugins → Add, select mediares.wlx64.",
+            ),
         );
         return;
     };
@@ -443,6 +448,45 @@ unsafe fn register_wdx(dlg: HWND, ctx: &Context) {
     let _ = SetWindowTextW(button, &HSTRING::from(registered_label()));
     let _ = EnableWindow(button, false);
     // The disabled button can't keep the keyboard focus.
+    if let Ok(ok) = GetDlgItem(Some(dlg), IDOK.0) {
+        let _ = SetFocus(Some(ok));
+    }
+}
+
+/// Updates `N_detect=` in `wincmd.ini` right away, then greys the button.
+unsafe fn update_detect_string(dlg: HWND, ctx: &Context) {
+    if let Some(mut sync) = DetectSync::find().filter(DetectSync::needs_update) {
+        let skip_custom = sync.replaces_custom_rule()
+            && MessageBoxW(
+                Some(dlg),
+                &HSTRING::from(tr(
+                    "Replace custom detect rules that cannot be updated automatically with the default rules? Choose No to keep them and update the other rules.",
+                )),
+                w!("Mediares"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDYES;
+        if skip_custom {
+            sync.skip_custom_rules();
+            if !sync.needs_update() {
+                return;
+            }
+        }
+        if let Err(message) = sync.update() {
+            show_error(dlg, &message);
+            return;
+        }
+        MessageBoxW(
+            Some(dlg),
+            &HSTRING::from(tr("Detect string updated, restart Total Commander.")),
+            w!("Mediares"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+        if skip_custom {
+            return;
+        }
+    }
+    let button = item(dlg, &ctx.pages, IDC_UPDATE_DETECT);
+    let _ = EnableWindow(button, false);
     if let Ok(ok) = GetDlgItem(Some(dlg), IDOK.0) {
         let _ = SetFocus(Some(ok));
     }
@@ -518,7 +562,9 @@ unsafe fn accept(dlg: HWND, ctx: &Context) {
             dlg,
             &format!(
                 "{}\n\n{}",
-                tr("Could not save the settings to this file; they apply until Total Commander is closed:"),
+                tr(
+                    "Could not save the settings to this file; they apply until Total Commander is closed:"
+                ),
                 crate::config::ini_path().display()
             ),
         );
@@ -639,7 +685,7 @@ unsafe extern "system" fn wnd_proc(
                 SetBkMode(hdc, OPAQUE);
                 SetBkColor(hdc, COLORREF(ctx.background.get()));
                 SetTextColor(hdc, COLORREF(ctx.color.get()));
-                LRESULT(ctx.background_brush.borrow().0 .0 as isize)
+                LRESULT(ctx.background_brush.borrow().0.0 as isize)
             }
             WM_NOTIFY if lparam.0 != 0 => {
                 let header = &*(lparam.0 as *const NMHDR);
@@ -663,6 +709,7 @@ unsafe extern "system" fn wnd_proc(
                     IDC_BROWSE_VIDEO_EDITOR => browse_program(hwnd, &ctx.pages, IDC_VIDEO_EDITOR),
                     IDC_BROWSE_AUDIO_EDITOR => browse_program(hwnd, &ctx.pages, IDC_AUDIO_EDITOR),
                     IDC_REGISTER_WDX => register_wdx(hwnd, ctx),
+                    IDC_UPDATE_DETECT => update_detect_string(hwnd, ctx),
                     IDC_PHOTO_OSD => edit_osd_template(hwnd, ctx, false),
                     IDC_VIDEO_OSD => edit_osd_template(hwnd, ctx, true),
                     id if id == IDOK.0 => {

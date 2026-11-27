@@ -6,29 +6,29 @@
 use std::path::Path;
 use std::sync::Once;
 
-use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, HBRUSH,
-    PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    UpdateWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos,
-    KillTimer, LoadCursorW, PeekMessageW, PostMessageW, SetCursor, SetTimer, SetWindowTextW,
-    ShowWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MSG,
-    PM_NOREMOVE, PM_REMOVE, SW_PARENTCLOSING, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_USERDATA,
+    GetClassNameW, GetClientRect, GetCursorPos, IDC_ARROW, IDC_HAND, IDC_SIZEALL, KillTimer,
+    LoadCursorW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, SW_PARENTCLOSING,
+    SW_SHOW, SetCursor, SetTimer, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_APPCOMMAND,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
 };
+use windows::core::{HSTRING, PCWSTR, w};
 
 use mediares_core::tc_api::{
-    LCP_CENTER, LCP_DARKMODE, LCP_FITLARGERONLY, LCP_FITTOWINDOW, LC_COPY, LC_NEWPARAMS,
+    LC_COPY, LC_NEWPARAMS, LCP_CENTER, LCP_DARKMODE, LCP_FITLARGERONLY, LCP_FITTOWINDOW,
 };
 
 use crate::config::ViewerConfig;
@@ -39,9 +39,9 @@ use crate::image_view::{self, point_from_lparam, view_size};
 use crate::media_events::WM_MEDIA_EVENT;
 use crate::media_view::EventEffect;
 use crate::menu_theme::{self, ThemedMenu};
-use crate::overlay::{self, PanelKind, PhotoButton, OVERLAY_TIMER_ID};
+use crate::overlay::{self, OVERLAY_TIMER_ID, PanelKind, PhotoButton};
 use crate::seek_preview::WM_SEEK_PREVIEW;
-use crate::state::{Arrived, Drag, ViewerState, ZoomMode, WM_DIR_SCANNED, WM_PLAYLIST_READY};
+use crate::state::{Arrived, Drag, ViewerState, WM_DIR_SCANNED, WM_PLAYLIST_READY, ZoomMode};
 use crate::transport_bar::Click;
 use crate::{
     config, dialog, exif_dialog, file_actions, fullscreen, gdi, module, osd_template, save_as,
@@ -63,6 +63,8 @@ mod commands;
 use commands::Command;
 
 const VK_ESCAPE: u16 = 0x1B;
+/// Menu IDs >= this select an audio track by its index in the snapshot passed to the menu.
+const AUDIO_TRACK_CMD_BASE: u32 = 1000;
 
 unsafe fn register_class() {
     static REGISTER: Once = Once::new();
@@ -214,11 +216,7 @@ unsafe fn get_live_state<'a>(hwnd: HWND) -> Option<&'a mut ViewerState> {
     let mut class = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut class) as usize;
     let ours = HSTRING::from_wide(&class[..len]) == CLASS_NAME.to_hstring();
-    if ours {
-        get_state(hwnd)
-    } else {
-        None
-    }
+    if ours { get_state(hwnd) } else { None }
 }
 
 unsafe fn redraw(hwnd: HWND) {
@@ -418,6 +416,14 @@ pub unsafe fn overlay_message(
                             Some(viewer),
                             WM_OVERLAY_COMMAND,
                             WPARAM(cmd as usize),
+                            LPARAM(0),
+                        );
+                    }
+                    Click::AudioTrack => {
+                        let _ = PostMessageW(
+                            Some(viewer),
+                            WM_OVERLAY_COMMAND,
+                            WPARAM(Command::ChooseAudioTrack as usize),
                             LPARAM(0),
                         );
                     }
@@ -751,10 +757,11 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             }
         }
         Command::NextAudioTrack => {
-            if let Some(media) = state.media.as_mut() {
-                media.cycle_audio_track();
+            if state.media.as_mut().is_some_and(|m| m.cycle_audio_track()) {
+                sync_video_osd(state);
             }
         }
+        Command::ChooseAudioTrack => show_audio_track_menu(hwnd),
         Command::FrameBack | Command::FrameForward => {
             if let Some(media) = state.media.as_mut() {
                 media.frame_step(command == Command::FrameForward);
@@ -910,6 +917,71 @@ unsafe fn pan_by(state: &mut ViewerState, hwnd: HWND, direction: (f32, f32)) {
     redraw(hwnd);
 }
 
+unsafe fn select_video_audio_track(state: &mut ViewerState, id: i64) {
+    if state
+        .media
+        .as_mut()
+        .is_some_and(|m| m.select_audio_track(id))
+    {
+        sync_video_osd(state);
+    }
+}
+
+unsafe fn show_audio_track_menu(hwnd: HWND) {
+    let Some(state) = get_state(hwnd) else { return };
+    let dark = state.show_flags & LCP_DARKMODE != 0;
+    let Some(media) = state.media.as_mut() else {
+        return;
+    };
+    let tracks = media.audio_tracks_refreshed();
+    if tracks.len() < 2 {
+        return;
+    }
+    let anchor = media.audio_track_button_rect();
+    if let Some(fs) = state.overlay.as_mut() {
+        fs.reveal_cursor(hwnd);
+    }
+    let Some(mut menu) = ThemedMenu::new(hwnd, dark) else {
+        return;
+    };
+    for (i, track) in tracks.iter().enumerate() {
+        menu.item(
+            AUDIO_TRACK_CMD_BASE + i as u32,
+            &track.menu_label(),
+            track.selected,
+        );
+    }
+    let (at, flags) = match anchor {
+        Some((host, rect)) => {
+            let mut pt = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let _ = ClientToScreen(host, &mut pt);
+            (
+                pt,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            )
+        }
+        None => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            (pt, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD)
+        }
+    };
+    let id = menu.track(hwnd, at.x, at.y, flags);
+    drop(menu);
+
+    if let Some(track) = id
+        .checked_sub(AUDIO_TRACK_CMD_BASE)
+        .and_then(|i| tracks.get(i as usize))
+    {
+        if let Some(state) = get_live_state(hwnd) {
+            select_video_audio_track(state, track.id);
+        }
+    }
+}
+
 unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
     let Some(state) = get_state(hwnd) else { return };
     let (fullscreen, media, queue) = (
@@ -918,6 +990,15 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         state.config.queue,
     );
     let video = state.media.as_ref().is_some_and(|m| m.is_video());
+    let audio_tracks = if video {
+        state
+            .media
+            .as_mut()
+            .map(|m| m.audio_tracks_refreshed())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let osd = if video {
         state.config.osd.video()
     } else {
@@ -949,6 +1030,23 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         previous_was_separator = item.is_none();
         match item {
             Some((cmd, label)) => {
+                if *cmd == Command::NextAudioTrack && audio_tracks.len() > 1 {
+                    let mut sub_items: Vec<Option<(u32, String, bool)>> = audio_tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            Some((AUDIO_TRACK_CMD_BASE + i as u32, t.menu_label(), t.selected))
+                        })
+                        .collect();
+                    sub_items.push(None);
+                    sub_items.push(Some((
+                        Command::NextAudioTrack as u32,
+                        tr(label).to_string(),
+                        false,
+                    )));
+                    menu.submenu(tr("Audio track"), &sub_items);
+                    continue;
+                }
                 let checked = match cmd {
                     Command::ToggleFullscreen => fullscreen,
                     Command::ToggleOsd => osd,
@@ -972,7 +1070,16 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
     );
     drop(menu);
 
-    if let Some(cmd) = Command::from_raw(id as usize).filter(|_| get_live_state(hwnd).is_some()) {
+    if let Some(track) = id
+        .checked_sub(AUDIO_TRACK_CMD_BASE)
+        .and_then(|i| audio_tracks.get(i as usize))
+    {
+        if let Some(state) = get_live_state(hwnd) {
+            select_video_audio_track(state, track.id);
+        }
+    } else if let Some(cmd) =
+        Command::from_raw(id as usize).filter(|_| get_live_state(hwnd).is_some())
+    {
         execute(hwnd, cmd);
     }
 }
@@ -1218,6 +1325,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                     Click::Bar => {}
                     Click::Skip(forward) => execute(hwnd, Command::track(forward)),
+                    Click::AudioTrack => execute(hwnd, Command::ChooseAudioTrack),
                 }
                 return LRESULT(0);
             }
@@ -1309,6 +1417,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                     Click::Bar => {}
                     Click::Skip(forward) => execute(hwnd, Command::track(forward)),
+                    Click::AudioTrack => execute(hwnd, Command::ChooseAudioTrack),
                 }
                 return LRESULT(0);
             }
@@ -1653,7 +1762,7 @@ mod tests {
         assert_eq!(key(0x28), Some(Command::Next)); // Down
         assert_eq!(key(0x26), Some(Command::Previous)); // Up
         assert_eq!(key(0x22), Some(Command::Next)); // PgDn
-                                                    // Pages are a photo's: on audio/video the arrows seek.
+        // Pages are a photo's: on audio/video the arrows seek.
         assert!(!Command::NextPage.available(true, false));
     }
 

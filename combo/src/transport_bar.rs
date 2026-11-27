@@ -219,6 +219,8 @@ pub struct Layout {
     pub next: RECT,
     pub time: RECT,
     pub timeline: RECT,
+    /// Empty unless the current video has multiple audio tracks.
+    pub audio_track: RECT,
     pub speaker: RECT,
     pub volume: RECT,
 }
@@ -231,6 +233,7 @@ pub enum Hit {
     Time,
     /// Fraction of the duration under the cursor (0..=1).
     Timeline(f64),
+    AudioTrack,
     Speaker,
     /// Volume under the cursor (0..=1).
     Volume(f64),
@@ -242,8 +245,15 @@ pub fn height(dpi_scale: f32) -> i32 {
     (BAR_HEIGHT * dpi_scale).round() as i32
 }
 
-/// Bar along the bottom of a `width` x `height` client area; `skip` adds previous/next buttons.
-pub fn layout(width: i32, height_px: i32, dpi_scale: f32, skip: bool) -> Layout {
+/// Bar along the bottom of a `width` x `height` client area; `skip` adds previous/next buttons;
+/// `audio_track` reserves a compact track-selector pill next to the speaker button.
+pub fn layout(
+    width: i32,
+    height_px: i32,
+    dpi_scale: f32,
+    skip: bool,
+    audio_track: bool,
+) -> Layout {
     let s = |v: f32| (v * dpi_scale).round() as i32;
     let bar_h = height(dpi_scale);
     let top = height_px - bar_h;
@@ -272,19 +282,31 @@ pub fn layout(width: i32, height_px: i32, dpi_scale: f32, skip: bool) -> Layout 
     let next = button(play.right, skip);
     let time = row(next.right + s(4.0), next.right + s(4.0) + s(120.0));
     let volume_right = (width - s(12.0)).max(time.right);
+    let track_w = s(56.0);
+    let track_gap = s(6.0);
+    let track_slot = if audio_track { track_w + track_gap } else { 0 };
     // In a narrow window the timeline keeps its room and the volume slider goes (mute stays).
     let fixed = volume_right - time.right - s(8.0 + 12.0 + 8.0) - bar_h;
-    let volume_w = if fixed - s(80.0) >= s(120.0) {
+    let volume_w = if fixed - track_slot - s(80.0) >= s(120.0) {
         s(80.0)
     } else {
         0
     };
     let volume = row((volume_right - volume_w).max(time.right), volume_right);
     let speaker = row(volume.left - s(8.0) - bar_h, volume.left - s(8.0));
-    let timeline = row(
-        time.right + s(8.0),
-        (speaker.left - s(12.0)).max(time.right + s(8.0)),
-    );
+    let (audio_track_rect, timeline_right) =
+        if audio_track && speaker.left - time.right - s(8.0 + 10.0) - track_w >= s(60.0) {
+            let right = speaker.left - track_gap;
+            let rect = row(right - track_w, right);
+            let tl_right = (rect.left - s(10.0)).max(time.right + s(8.0));
+            (rect, tl_right)
+        } else {
+            (
+                row(speaker.left, speaker.left),
+                (speaker.left - s(12.0)).max(time.right + s(8.0)),
+            )
+        };
+    let timeline = row(time.right + s(8.0), timeline_right);
     Layout {
         bar,
         prev,
@@ -292,6 +314,7 @@ pub fn layout(width: i32, height_px: i32, dpi_scale: f32, skip: bool) -> Layout 
         next,
         time,
         timeline,
+        audio_track: audio_track_rect,
         speaker,
         volume,
     }
@@ -313,6 +336,8 @@ pub fn hit(l: &Layout, x: i32, y: i32) -> Hit {
         Hit::Next
     } else if contains(&l.timeline, x, y) {
         Hit::Timeline(fraction(&l.timeline, x))
+    } else if contains(&l.audio_track, x, y) {
+        Hit::AudioTrack
     } else if contains(&l.speaker, x, y) {
         Hit::Speaker
     } else if contains(&l.volume, x, y) {
@@ -347,6 +372,8 @@ pub enum Click {
     Bar,
     /// Previous (`false`) / next (`true`) button: the caller switches files.
     Skip(bool),
+    /// Audio track selector button: the caller opens the track menu.
+    AudioTrack,
 }
 
 /// Mouse handling of the bar: button clicks and slider dragging.
@@ -368,6 +395,7 @@ impl BarControl {
             Hit::Outside => return Click::Outside,
             Hit::Prev => return Click::Skip(false),
             Hit::Next => return Click::Skip(true),
+            Hit::AudioTrack => return Click::AudioTrack,
             Hit::Play => t.toggle_play(),
             Hit::Time => {
                 toggle_time_remaining();
@@ -611,7 +639,8 @@ unsafe fn strip(
 }
 
 /// Paints the bar. `message` (a playback error, "frame saved", the file name) is written inside
-/// the timeline.
+/// the timeline; `audio_track` draws the track-selector pill when present.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn paint(
     dc: HDC,
     l: &Layout,
@@ -619,6 +648,7 @@ pub unsafe fn paint(
     marks: &Marks,
     font: HFONT,
     message: Message<'_>,
+    audio_track: Option<&str>,
     dpi_scale: f32,
 ) {
     let s = |v: f32| (v * dpi_scale).round() as i32;
@@ -643,6 +673,49 @@ pub unsafe fn paint(
     strip(dc, l.timeline, progress, message, DT_LEFT, dpi_scale);
     if state.duration > 0.0 {
         paint_marks(dc, l.timeline, state.duration, marks, dpi_scale);
+    }
+
+    if l.audio_track.right > l.audio_track.left {
+        if let Some(label) = audio_track {
+            let h = s(STRIP_HEIGHT);
+            let mid = (l.audio_track.top + l.audio_track.bottom) / 2;
+            let pill = RECT {
+                top: mid - h / 2,
+                bottom: mid - h / 2 + h,
+                ..l.audio_track
+            };
+            fill(dc, pill, TRACK);
+            let arrow_w = s(6.0).max(4);
+            let arrow_h = s(3.0).max(2);
+            let arrow_cx = pill.right - s(7.0);
+            let arrow = [
+                POINT {
+                    x: arrow_cx - arrow_w / 2,
+                    y: mid - arrow_h / 2,
+                },
+                POINT {
+                    x: arrow_cx + arrow_w / 2,
+                    y: mid - arrow_h / 2,
+                },
+                POINT {
+                    x: arrow_cx,
+                    y: mid + arrow_h - arrow_h / 2,
+                },
+            ];
+            polygon(dc, &arrow, ICON);
+            let label_area = RECT {
+                left: pill.left + s(4.0),
+                right: arrow_cx - arrow_w / 2 - s(2.0),
+                ..pill
+            };
+            text(
+                dc,
+                label_area,
+                label,
+                ICON,
+                DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
     }
 
     // Speaker: box + cone; a red bar when muted.
@@ -727,7 +800,7 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let l = layout(1000, 600, 1.0, false);
+        let l = layout(1000, 600, 1.0, false, false);
         assert_eq!(l.bar.top, 560);
         assert_eq!(hit(&l, l.play.left - 1, 580), Hit::Bar);
         assert_eq!(hit(&l, 10, 100), Hit::Outside);
@@ -742,18 +815,29 @@ mod tests {
             other => panic!("{:?}", other),
         }
         assert!(l.timeline.right <= l.speaker.left);
+        assert_eq!(l.audio_track.left, l.audio_track.right);
 
-        let l = layout(1000, 600, 1.0, true);
+        let l = layout(1000, 600, 1.0, true, true);
         assert_eq!(hit(&l, l.prev.left + 1, 580), Hit::Prev);
         assert_eq!(hit(&l, l.next.right - 1, 580), Hit::Next);
         assert!(l.play.left >= l.prev.right && l.time.left >= l.next.right);
+        assert!(l.audio_track.right > l.audio_track.left);
+        assert!(l.timeline.right <= l.audio_track.left);
+        assert!(l.audio_track.right <= l.speaker.left);
+        assert_eq!(
+            hit(&l, (l.audio_track.left + l.audio_track.right) / 2, 580),
+            Hit::AudioTrack
+        );
     }
 
     #[test]
     fn narrow_window_does_not_invert_rects() {
-        let l = layout(150, 100, 1.0, true);
-        assert!(l.timeline.right >= l.timeline.left);
-        assert!(l.volume.right >= l.volume.left);
+        for audio_track in [false, true] {
+            let l = layout(150, 100, 1.0, true, audio_track);
+            assert!(l.timeline.right >= l.timeline.left);
+            assert!(l.volume.right >= l.volume.left);
+            assert!(l.audio_track.right >= l.audio_track.left);
+        }
     }
 
     #[test]

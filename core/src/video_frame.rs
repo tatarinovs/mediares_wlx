@@ -370,7 +370,7 @@ pub(crate) fn video_codec_name(guid: &GUID) -> Option<String> {
     Some(name.into())
 }
 
-pub(crate) fn audio_codec_name(guid: &GUID) -> Option<String> {
+pub fn audio_codec_name(guid: &GUID) -> Option<String> {
     if *guid == DOLBY_AC3 {
         return Some("AC-3".into());
     }
