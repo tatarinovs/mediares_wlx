@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, COLORONCOLOR,
-    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CENTER, DT_EXPANDTABS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX,
-    DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE, HDC, HFONT, SRCCOPY,
+    GetStockObject, InvalidateRect, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, COLORONCOLOR,
+    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT,
+    DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE, HDC, HFONT, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -402,8 +402,24 @@ pub unsafe fn paint(
         .map_or(BACKGROUND, |s| s.config.photo_background);
     gdi::with_buffer(hdc, win_w, win_h, dirty, |dc| unsafe {
         let window = gdi::rect(win_w, win_h);
+        let Some(state) = state else {
+            gdi::fill(dc, window, bg);
+            return;
+        };
+        let loading = state
+            .show_loading_indicator()
+            .then(|| loading_rect(state.hwnd, window));
+        // The timer invalidates just the badge. Its opaque background covers that whole area.
+        if let Some(rect) = loading.filter(|r| {
+            r.left <= dirty.left
+                && r.top <= dirty.top
+                && r.right >= dirty.right
+                && r.bottom >= dirty.bottom
+        }) {
+            draw_loading(dc, state.hwnd, rect);
+            return;
+        }
         gdi::fill(dc, window, bg);
-        let Some(state) = state else { return };
         // Comparing: the reference on the left, the photo on screen on the right.
         let compare = state.compare.clone();
         let (view, at) = match &compare {
@@ -456,7 +472,47 @@ pub unsafe fn paint(
                 draw_osd_text(dc, &name, font, state.config.osd_font_color);
             }
         }
+        if let Some(rect) = loading {
+            draw_loading(dc, state.hwnd, rect);
+        }
     });
+}
+
+pub unsafe fn invalidate_loading(hwnd: HWND) {
+    let mut window = RECT::default();
+    if GetClientRect(hwnd, &mut window).is_ok() {
+        let _ = InvalidateRect(Some(hwnd), Some(&loading_rect(hwnd, window)), false);
+    }
+}
+
+fn loading_rect(hwnd: HWND, window: RECT) -> RECT {
+    let scale = gdi::dpi_scale(hwnd);
+    let margin = (12.0 * scale).round() as i32;
+    let right = (window.right - margin).max(0);
+    let bottom = (window.bottom - margin).max(0);
+    RECT {
+        left: (right - (176.0 * scale).round() as i32).max(0),
+        top: (bottom - (30.0 * scale).round() as i32).max(0),
+        right,
+        bottom,
+    }
+}
+
+unsafe fn draw_loading(dc: HDC, hwnd: HWND, rect: RECT) {
+    let font = gdi::create_font(
+        "Segoe UI",
+        -(13.0 * gdi::dpi_scale(hwnd)).round() as i32,
+        false,
+    );
+    gdi::fill(dc, rect, 0x0024_2424);
+    gdi::text(
+        dc,
+        rect,
+        tr("Loading image…"),
+        Some(font.0),
+        0x00FF_FFFF,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
 }
 
 /// Gray text that stays readable on the COLORREF `background`.

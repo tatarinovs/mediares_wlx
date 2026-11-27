@@ -246,7 +246,7 @@ PrefetchThreads=4
 
 ## Сборка
 
-Для проверок и сборки нужен Rust с инструментами выбранного toolchain. Релизный `build_release.bat` использует `stable-x86_64-pc-windows-gnu` (устанавливается через rustup при отсутствии); заранее добавьте каталог `bin` из w64devkit (с `dlltool.exe`) в `PATH`.
+Для сборки x64 через `build_release.bat` добавьте в `PATH` каталог `bin` из w64devkit с `dlltool.exe` и `as.exe`. Батник устанавливает `stable-x86_64-pc-windows-gnu` через rustup, если его ещё нет. Для сборки x32 требуется инструментарий MSVC.
 
 ```powershell
 cargo test --workspace --locked  # тесты всего workspace

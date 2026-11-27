@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mediares_core::image_decode::{header_looks_decodable, may_have_pages};
 use mediares_core::probe::{probe_file, MediaGroup, MediaType};
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
 
 use crate::config::ViewerConfig;
 use crate::gdi::Font;
@@ -22,6 +23,9 @@ use crate::media_view::MediaView;
 use crate::overlay::Fullscreen;
 use crate::playlist::{self, EndAction};
 use crate::shortcut::MediaEntry;
+
+pub const IMAGE_LOADING_TIMER_ID: usize = 0x4D58;
+const IMAGE_LOADING_DELAY_MS: u32 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoomMode {
@@ -57,6 +61,7 @@ pub struct ViewerState {
     pub image: Option<Arc<DecodedImage>>,
     /// The photo being decoded in the background (then `image` is `None`).
     pub pending: Option<Ticket>,
+    loading_deadline: Option<Instant>,
     /// The whole picture of `image` when that is a fitted copy, as decoded (not turned).
     whole_upright: Option<Arc<DecodedImage>>,
     /// `whole_upright` turned like `image`, made when first needed (see [`Self::whole_turned`]):
@@ -139,6 +144,7 @@ impl ViewerState {
             file_size: 0,
             image: None,
             pending: None,
+            loading_deadline: None,
             whole_upright: None,
             whole: None,
             whole_pending: None,
@@ -439,6 +445,43 @@ impl ViewerState {
         self.image.as_ref()?.exif.as_ref()?.gps()
     }
 
+    fn set_pending(&mut self, ticket: Option<Ticket>) {
+        if self.loading_deadline.take().is_some() {
+            let _ = unsafe { KillTimer(Some(self.hwnd), IMAGE_LOADING_TIMER_ID) };
+        }
+        self.pending = ticket;
+        if self.pending.is_some() {
+            self.loading_deadline =
+                Some(Instant::now() + Duration::from_millis(u64::from(IMAGE_LOADING_DELAY_MS)));
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    IMAGE_LOADING_TIMER_ID,
+                    IMAGE_LOADING_DELAY_MS,
+                    None,
+                )
+            };
+        }
+    }
+
+    pub fn show_loading_indicator(&self) -> bool {
+        self.loading_delay_elapsed() && self.pending.as_ref().is_some_and(|t| t.result().is_none())
+    }
+
+    fn loading_delay_elapsed(&self) -> bool {
+        self.loading_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub fn on_loading_timer(&self) -> bool {
+        // A message already queued before KillTimer can belong to the previous photo.
+        if !self.loading_delay_elapsed() {
+            return false;
+        }
+        let _ = unsafe { KillTimer(Some(self.hwnd), IMAGE_LOADING_TIMER_ID) };
+        self.pending.as_ref().is_some_and(|t| t.result().is_none())
+    }
+
     /// Takes the background decode results that have arrived.
     pub fn image_ready(&mut self) -> Arrived {
         let mut arrived = Arrived::Nothing;
@@ -451,7 +494,7 @@ impl ViewerState {
             }
         }
         if let Some(result) = self.pending.as_ref().and_then(Ticket::result) {
-            self.pending = None;
+            self.set_pending(None);
             self.previous = None;
             match result {
                 Some(img) => {
@@ -883,7 +926,7 @@ impl ViewerState {
         self.whole_upright = None;
         self.previous = None;
         let Some(idx) = index_after_delete(&self.dir_files, next, group) else {
-            self.pending = None;
+            self.set_pending(None);
             self.media = None;
             return false;
         };
@@ -908,7 +951,7 @@ impl ViewerState {
             .unwrap_or(0);
 
         let shown = self.image.take();
-        self.pending = None;
+        self.set_pending(None);
         self.whole = None;
         self.whole_upright = None;
         self.whole_pending = None;
@@ -960,7 +1003,7 @@ impl ViewerState {
                         self.previous = None;
                     }
                     Some(Request::Pending(ticket)) => {
-                        self.pending = Some(ticket);
+                        self.set_pending(Some(ticket));
                         self.previous = shown.or(self.previous.take());
                     }
                     None => {

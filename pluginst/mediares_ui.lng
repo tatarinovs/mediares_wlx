@@ -72,6 +72,7 @@ Move "{name}" to the Recycle Bin?=Удалить «{name}» в корзину?
 ; i18n.rs
 
 ; image_view.rs
+Loading image…=Загрузка изображения…
 Cannot open the image=Не удалось открыть изображение
 Cannot play the file=Не удалось воспроизвести файл
 RAW preview=превью RAW

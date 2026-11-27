@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal DisableDelayedExpansion
 
 echo =======================================================
 echo   Mediares - Build and Release Packaging Script
@@ -35,24 +35,29 @@ if not exist "%GNU_BIN%\x86_64-w64-mingw32-gcc.exe" (
     echo [ERROR] Bundled MinGW linker not found in %GNU_BIN%
     exit /b 1
 )
-set "PATH=%GNU_BIN%;%PATH%"
-where dlltool.exe >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] dlltool.exe not found in %GNU_BIN% or PATH.
+:: rustc can prefer the bundled dlltool, which needs as.exe beside it.
+:: Select a complete pair from PATH and explicitly use it for import libraries.
+set "DLLTOOL_BIN="
+for /f "delims=" %%D in ('where.exe $PATH:dlltool.exe 2^>nul') do (
+    if not defined DLLTOOL_BIN if exist "%%~dpDas.exe" set "DLLTOOL_BIN=%%~dpD"
+)
+if not defined DLLTOOL_BIN (
+    echo [ERROR] Add the w64devkit bin directory containing dlltool.exe and as.exe to PATH.
     exit /b 1
 )
+set "PATH=%DLLTOOL_BIN%;%PATH%"
 set "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=%GNU_BIN%\x86_64-w64-mingw32-gcc.exe"
 
 :: Keep inherited MSVC/static-CRT flags out of this release build.
-set "RUSTFLAGS="
 set "CARGO_ENCODED_RUSTFLAGS="
+set "RUSTFLAGS=-C dlltool=dlltool.exe"
 
 :: Extract the shared workspace version.
 set "VERSION=unknown"
 for /f "tokens=3 delims= " %%A in ('findstr /b "version " Cargo.toml') do (
     set "VERSION=%%~A"
 )
-echo [INFO] Target release version: v!VERSION!
+echo [INFO] Target release version: v%VERSION%
 
 :: Check command-line argument to skip tests
 set "RUN_TESTS=1"
@@ -60,7 +65,7 @@ if /i "%~1"=="--no-test" set "RUN_TESTS=0"
 if /i "%~1"=="/notest"    set "RUN_TESTS=0"
 if /i "%~1"=="notest"     set "RUN_TESTS=0"
 
-if "!RUN_TESTS!"=="1" (
+if "%RUN_TESTS%"=="1" (
     echo:
     echo [1/4] Running workspace tests...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\test_packaging.ps1"
@@ -82,7 +87,7 @@ echo:
 echo [2/4] Building MinGW release binaries as cdylib-only...
 :: Cargo still sees the manifest's rlib and can reduce profile.strip to debuginfo.
 :: Force symbol stripping for these cdylib-only artifacts as well.
-set "RUSTFLAGS=-C link-args=-Wl,--dynamicbase -C link-args=-Wl,--high-entropy-va -C link-args=-Wl,--nxcompat -C link-args=-Wl,--gc-sections"
+set "RUSTFLAGS=%RUSTFLAGS% -C link-args=-Wl,--dynamicbase -C link-args=-Wl,--high-entropy-va -C link-args=-Wl,--nxcompat -C link-args=-Wl,--gc-sections"
 for %%P in (mediares_combo mediares_wdx) do (
     cargo +%TOOLCHAIN% rustc --target-dir "%~dp0target" --locked --release --target %TARGET% -p %%P --lib --crate-type cdylib -- -C strip=symbols
     if errorlevel 1 (

@@ -41,7 +41,9 @@ use crate::media_view::EventEffect;
 use crate::menu_theme::{self, ThemedMenu};
 use crate::overlay::{self, OVERLAY_TIMER_ID, PanelKind, PhotoButton};
 use crate::seek_preview::WM_SEEK_PREVIEW;
-use crate::state::{Arrived, Drag, ViewerState, WM_DIR_SCANNED, WM_PLAYLIST_READY, ZoomMode};
+use crate::state::{
+    Arrived, Drag, ViewerState, IMAGE_LOADING_TIMER_ID, WM_DIR_SCANNED, WM_PLAYLIST_READY, ZoomMode,
+};
 use crate::transport_bar::Click;
 use crate::{
     config, dialog, exif_dialog, file_actions, fullscreen, gdi, module, osd_template, save_as,
@@ -1229,6 +1231,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             Arrived::Whole => redraw(hwnd),
             Arrived::Nothing => {}
         },
+        WM_TIMER if wparam.0 == IMAGE_LOADING_TIMER_ID => {
+            if state.on_loading_timer() {
+                image_view::invalidate_loading(hwnd);
+            }
+        }
         // A photo still decoding gets its full slideshow interval once it is shown.
         WM_TIMER if wparam.0 == SLIDESHOW_TIMER_ID && state.pending.is_some() => {}
         WM_TIMER if wparam.0 == SLIDESHOW_TIMER_ID => {

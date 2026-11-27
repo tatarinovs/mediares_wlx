@@ -246,7 +246,7 @@ PrefetchThreads=4
 
 ## Building
 
-Checks and builds require Rust and tools for the selected toolchain. Release script `build_release.bat` uses `stable-x86_64-pc-windows-gnu` (installed via rustup if missing); first add the `bin` directory from w64devkit, containing `dlltool.exe`, to `PATH`.
+To build x64 with `build_release.bat`, add the w64devkit `bin` directory containing `dlltool.exe` and `as.exe` to `PATH`. The script installs `stable-x86_64-pc-windows-gnu` via rustup if needed. The x32 build requires MSVC build tools.
 
 ```powershell
 cargo test --workspace --locked  # tests for the entire workspace
