@@ -226,6 +226,35 @@ pub struct ViewerConfig {
     /// OSD templates (see [`crate::osd_template`]).
     pub photo_osd: String,
     pub video_osd: String,
+    /// Deinterlacing mode for libmpv video playback.
+    pub deinterlace: Deinterlace,
+}
+
+/// Deinterlacing mode for libmpv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Deinterlace {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Deinterlace {
+    pub fn from_ini(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "yes" | "on" | "1" | "true" => Self::On,
+            "no" | "off" | "0" | "false" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_mpv(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "yes",
+            Self::Off => "no",
+        }
+    }
 }
 
 impl Default for ViewerConfig {
@@ -265,6 +294,7 @@ impl Default for ViewerConfig {
             audio_editor: String::new(),
             photo_osd: osd_template::DEFAULT_PHOTO.to_string(),
             video_osd: osd_template::DEFAULT_VIDEO.to_string(),
+            deinterlace: Deinterlace::Auto,
         }
     }
 }
@@ -458,11 +488,12 @@ impl ViewerConfig {
             audio_editor: section.editor("AudioEditor"),
             photo_osd: template(string("PhotoOSDTemplate", ""), osd_template::DEFAULT_PHOTO),
             video_osd: template(string("VideoOSDTemplate", ""), osd_template::DEFAULT_VIDEO),
+            deinterlace: Deinterlace::from_ini(&string("Deinterlace", "")),
         }
     }
 
     /// The settings as INI key / value pairs.
-    fn entries(&self) -> [(PCWSTR, String); 36] {
+    fn entries(&self) -> [(PCWSTR, String); 37] {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
         [
             (w!("Language"), self.language.to_ini().to_string()),
@@ -511,6 +542,7 @@ impl ViewerConfig {
                 w!("VideoOSDTemplate"),
                 template_to_ini(&self.video_osd, osd_template::DEFAULT_VIDEO),
             ),
+            (w!("Deinterlace"), self.deinterlace.as_mpv().to_string()),
         ]
     }
 

@@ -212,6 +212,9 @@ cd "$work/ffbuild"
   --enable-decoder=dnxhd,cfhd,jpeg2000,s302m,qtrle,mjpegb,fraps,cscd,tscc,tscc2 \
   --enable-decoder=tta,tak,mpc7,mpc8,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,dst,pcm_s32be,pcm_f64le,pcm_f64be \
   --enable-parser=dnxhd,jpeg2000,dvbsub,dvdsub,tak,amr \
+  --enable-demuxer=h263,oma,swf,webvtt \
+  --enable-decoder=h263,lagarith,magicyuv,atrac3p,adpcm_ima_qt,adpcm_swf,adpcm_g726,adpcm_g722,webvtt \
+  --enable-parser=h263 \
   --enable-parser=h264,hevc,av1,vp9,mpegaudio,mpegvideo,mpeg4video,aac,ac3,dca,flac,opus,mjpeg \
   "${vvc_options[@]}" \
   --enable-filter=scale,format,buffer,buffersink,abuffer,abuffersink,aresample,aformat,volume,atempo,transpose,hflip,vflip,crop,pad,yadif,xstack \

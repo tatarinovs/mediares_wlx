@@ -126,6 +126,7 @@ pub struct OpenOptions {
     pub replay_gain: bool,
     pub seek_preview: bool,
     pub defer_initial_video: bool,
+    pub deinterlace: crate::config::Deinterlace,
 }
 
 impl Drop for MediaView {
@@ -151,6 +152,7 @@ impl MediaView {
         if let Some(mut view) = previous {
             let reused = match &mut view.content {
                 Content::Video(v) if kind == MediaType::Video => {
+                    v.set_deinterlace(options.deinterlace);
                     v.open(path, options.resume, options.resume_threshold)
                 }
                 Content::Audio(a) if kind == MediaType::Audio => a.open(path, options.replay_gain),
@@ -182,13 +184,17 @@ impl MediaView {
             drop(view);
         }
         let content = match kind {
-            MediaType::Video => Content::Video(Box::new(VideoView::new(
-                viewer,
-                path,
-                options.resume,
-                options.resume_threshold,
-                options.defer_initial_video,
-            )?)),
+            MediaType::Video => {
+                let video = VideoView::new(
+                    viewer,
+                    path,
+                    options.resume,
+                    options.resume_threshold,
+                    options.defer_initial_video,
+                )?;
+                video.set_deinterlace(options.deinterlace);
+                Content::Video(Box::new(video))
+            }
             MediaType::Audio => {
                 Content::Audio(Box::new(AudioView::new(viewer, path, options.replay_gain)?))
             }

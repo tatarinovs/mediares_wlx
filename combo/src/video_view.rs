@@ -756,6 +756,16 @@ impl VideoView {
         }
     }
 
+    pub fn uses_mpv(&self) -> bool {
+        matches!(&self.player, Player::Mpv(_))
+    }
+
+    pub fn set_deinterlace(&self, mode: crate::config::Deinterlace) {
+        if let Player::Mpv(player) = &self.player {
+            player.set_deinterlace(mode);
+        }
+    }
+
     pub unsafe fn refresh_audio_tracks(&mut self) -> &[AudioTrack] {
         self.audio_tracks = self.player.audio_tracks();
         &self.audio_tracks

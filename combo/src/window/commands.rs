@@ -77,6 +77,9 @@ commands! {
     PanDown,
     NextPage,
     PreviousPage,
+    DeinterlaceAuto,
+    DeinterlaceOn,
+    DeinterlaceOff,
     Close,
 }
 
@@ -149,7 +152,8 @@ impl Command {
         use Command::*;
         match self {
             SaveFrame | Slower | Faster | NormalSpeed | FrameBack | FrameForward
-            | NextAudioTrack | ChooseAudioTrack | SaveContactSheet => video,
+            | NextAudioTrack | ChooseAudioTrack | SaveContactSheet
+            | DeinterlaceAuto | DeinterlaceOn | DeinterlaceOff => video,
             TogglePlay | ToggleMute | ToggleAutoAdvance | RepeatOff | RepeatAll | RepeatOne
             | ToggleShuffle | AbLoop => media,
             ShowLyrics => media && !video,
@@ -174,6 +178,15 @@ impl Command {
             Command::RepeatOff => Some(Repeat::Off),
             Command::RepeatAll => Some(Repeat::All),
             Command::RepeatOne => Some(Repeat::One),
+            _ => None,
+        }
+    }
+
+    pub(super) fn deinterlace_mode(self) -> Option<crate::config::Deinterlace> {
+        match self {
+            Command::DeinterlaceAuto => Some(crate::config::Deinterlace::Auto),
+            Command::DeinterlaceOn => Some(crate::config::Deinterlace::On),
+            Command::DeinterlaceOff => Some(crate::config::Deinterlace::Off),
             _ => None,
         }
     }

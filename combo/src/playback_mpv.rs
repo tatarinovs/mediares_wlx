@@ -835,6 +835,7 @@ impl MpvPlayer {
             ("osd-bar", "no"),
             ("vo", "gpu-next"),
             ("hwdec", "auto-safe"),
+            ("deinterlace", "auto"),
             // Keep reading video packets ahead through brief stalls on a busy disk.
             ("demuxer-readahead-secs", "8"),
             ("gpu-shader-cache", "yes"),
@@ -931,6 +932,10 @@ impl MpvPlayer {
     }
     pub fn is_ended(&self) -> bool {
         self.get_flag("eof-reached")
+    }
+
+    pub fn set_deinterlace(&self, mode: crate::config::Deinterlace) {
+        self.set("deinterlace", mode.as_mpv());
     }
 
     pub fn decoding_mode(&self) -> Option<String> {

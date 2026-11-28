@@ -83,6 +83,8 @@ pub struct ViewerState {
     pub quarter_turns: u8,
     /// Present while a video or audio file is shown (then `image` is `None`).
     pub media: Option<MediaView>,
+    /// Background frame playback for an animated GIF.
+    animation: Option<crate::gif_anim::GifAnimation>,
     pub zoom: ZoomMode,
     /// Top-left corner of the image in client coordinates (Custom zoom only).
     pub offset: (f32, f32),
@@ -155,6 +157,7 @@ impl ViewerState {
             pages_known: true,
             quarter_turns: 0,
             media: None,
+            animation: None,
             zoom: ZoomMode::Fit,
             offset: (0.0, 0.0),
             drag: None,
@@ -525,6 +528,70 @@ impl ViewerState {
             self.pages = img.pages;
             image_cache::prefetch(self.prefetch_candidates());
         }
+        self.maybe_start_animation();
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    pub fn stop_animation(&mut self) {
+        self.animation = None;
+    }
+
+    pub fn defer_gif_tick(&mut self) {
+        if let Some(anim) = &mut self.animation {
+            anim.defer_hidden_tick();
+        }
+    }
+
+    fn maybe_start_animation(&mut self) {
+        if self.page == 0
+            && self.animation.is_none()
+            && mediares_core::probe::has_extension(&self.file_path, &["gif"])
+            && mediares_core::image_decode::is_animated_gif(&self.file_path)
+        {
+            self.animation = Some(crate::gif_anim::GifAnimation::start(
+                self.hwnd,
+                &self.file_path,
+                self.config.photo_background,
+            ));
+        }
+    }
+
+    pub fn on_gif_frame(&mut self, session: usize) -> bool {
+        let Some(mut anim) = self.animation.take() else {
+            return false;
+        };
+        let action = anim.on_frame_ready(session);
+        self.animation = Some(anim);
+        self.apply_anim_action(action)
+    }
+
+    pub fn on_gif_timer(&mut self) -> bool {
+        let Some(mut anim) = self.animation.take() else {
+            return false;
+        };
+        let action = anim.on_timer();
+        self.animation = Some(anim);
+        self.apply_anim_action(action)
+    }
+
+    fn apply_anim_action(&mut self, action: crate::gif_anim::AnimAction) -> bool {
+        match action {
+            crate::gif_anim::AnimAction::Frame(img) => {
+                self.image = Some(turned(img, self.quarter_turns));
+                self.whole = None;
+                self.whole_upright = None;
+                self.whole_pending = None;
+                true
+            }
+            crate::gif_anim::AnimAction::Stop => {
+                self.animation = None;
+                false
+            }
+            crate::gif_anim::AnimAction::None => false,
+        }
     }
 
     /// Zooms the photo just shown in as the previous one was (see [`Self::kept_view`]).
@@ -861,6 +928,7 @@ impl ViewerState {
             replay_gain: self.config.replay_gain,
             seek_preview: self.config.seek_preview,
             defer_initial_video: self.defer_initial_video,
+            deinterlace: self.config.deinterlace,
         }
     }
 
@@ -921,6 +989,7 @@ impl ViewerState {
             .filter(|entry| survives(entry))
             .count();
         self.dir_files.retain(survives);
+        self.animation = None;
         self.image = None;
         self.whole = None;
         self.whole_upright = None;
@@ -950,6 +1019,7 @@ impl ViewerState {
             .map(|m| m.len())
             .unwrap_or(0);
 
+        self.animation = None;
         let shown = self.image.take();
         self.set_pending(None);
         self.whole = None;
@@ -1001,6 +1071,7 @@ impl ViewerState {
                         self.pages_known = true;
                         self.apply_kept_view(&img);
                         self.previous = None;
+                        self.maybe_start_animation();
                     }
                     Some(Request::Pending(ticket)) => {
                         self.set_pending(Some(ticket));
@@ -1195,6 +1266,7 @@ impl Drop for ViewerState {
         }
         // Stop playback before the surface window goes away.
         self.overlay = None;
+        self.animation = None;
         self.media = None;
     }
 }

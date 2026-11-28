@@ -11,6 +11,7 @@ mod exif_dialog;
 mod file_actions;
 mod fullscreen;
 mod gdi;
+mod gif_anim;
 mod i18n;
 mod image_cache;
 mod image_view;

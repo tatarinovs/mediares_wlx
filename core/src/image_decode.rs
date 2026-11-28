@@ -675,3 +675,109 @@ pub fn decode_oriented_cancellable(
     }
     Some((img, (w, h), exif))
 }
+
+/// Returns `true` when `path` is a valid GIF containing at least two image frames.
+/// Scans block headers without LZW decompression.
+pub fn is_animated_gif(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    gif_has_multiple_frames(BufReader::new(file))
+}
+
+fn gif_has_multiple_frames<R: std::io::Read + Seek>(mut r: R) -> bool {
+    fn skip_sub_blocks<R: std::io::Read + Seek>(r: &mut R) -> bool {
+        let mut len = [0u8; 1];
+        loop {
+            if r.read_exact(&mut len).is_err() {
+                return false;
+            }
+            if len[0] == 0 {
+                return true;
+            }
+            if r.seek(SeekFrom::Current(i64::from(len[0]))).is_err() {
+                return false;
+            }
+        }
+    }
+
+    let mut header = [0u8; 13];
+    if r.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if &header[..6] != b"GIF87a" && &header[..6] != b"GIF89a" {
+        return false;
+    }
+    if (header[10] & 0x80) != 0 {
+        let gct_bytes = 3i64 * (1i64 << ((header[10] & 0x07) + 1));
+        if r.seek(SeekFrom::Current(gct_bytes)).is_err() {
+            return false;
+        }
+    }
+
+    let mut frames = 0u32;
+    let mut tag = [0u8; 1];
+    loop {
+        if r.read_exact(&mut tag).is_err() {
+            return false;
+        }
+        match tag[0] {
+            0x3B => return false,
+            0x2C => {
+                frames += 1;
+                if frames >= 2 {
+                    return true;
+                }
+                let mut desc = [0u8; 9];
+                if r.read_exact(&mut desc).is_err() {
+                    return false;
+                }
+                if (desc[8] & 0x80) != 0 {
+                    let lct_bytes = 3i64 * (1i64 << ((desc[8] & 0x07) + 1));
+                    if r.seek(SeekFrom::Current(lct_bytes)).is_err() {
+                        return false;
+                    }
+                }
+                let mut lzw_min = [0u8; 1];
+                if r.read_exact(&mut lzw_min).is_err() || !skip_sub_blocks(&mut r) {
+                    return false;
+                }
+            }
+            0x21 => {
+                let mut label = [0u8; 1];
+                if r.read_exact(&mut label).is_err() || !skip_sub_blocks(&mut r) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod gif_tests {
+    use super::gif_has_multiple_frames;
+    use std::io::Cursor;
+
+    #[test]
+    fn static_and_animated_gif_detection() {
+        // Minimal 1-frame GIF89a with 2-color GCT.
+        let one_frame = [
+            b'G', b'I', b'F', b'8', b'9', b'a', // header
+            1, 0, 1, 0, 0x80, 0, 0, // LSD: 1x1, GCT flag + 2 colors (6 bytes)
+            0, 0, 0, 255, 255, 255, // GCT
+            0x21, 0xF9, 4, 0, 0, 0, 0, 0, // GCE extension
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, // Image Descriptor #1
+            2, 2, 0x44, 0x01, 0, // LZW min=2, 2-byte sub-block, terminator
+            0x3B, // Trailer
+        ];
+        assert!(!gif_has_multiple_frames(Cursor::new(&one_frame)));
+
+        // Insert a second Image Descriptor before Trailer.
+        let mut two_frames = one_frame[..one_frame.len() - 1].to_vec();
+        two_frames.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0, 0x3B]);
+        assert!(gif_has_multiple_frames(Cursor::new(&two_frames)));
+
+        assert!(!gif_has_multiple_frames(Cursor::new(b"not a gif")));
+    }
+}

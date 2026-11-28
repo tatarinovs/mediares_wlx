@@ -70,7 +70,7 @@ fn size(img: &DecodedImage) -> (f32, f32) {
 fn fit_scale(state: &ViewerState, img: &DecodedImage, (w, h): (f32, f32)) -> f32 {
     let (iw, ih) = size(img);
     let s = (w / iw).min(h / ih);
-    if state.config.no_upscale {
+    if state.config.no_upscale || state.is_animated() {
         s.min(1.0)
     } else {
         s
@@ -599,12 +599,15 @@ unsafe fn draw_image(
     let s = scale(state, &img, view);
     let origin = origin(state, &img, view);
     let src = copy_for_scale(state, img.clone(), s);
-    let enlarge =
-        if state.config.smooth_zoom && state.zoom == ZoomMode::Fit && state.compare.is_none() {
-            Filter::SmoothFit
-        } else {
-            zoom_filter(state, s)
-        };
+    let enlarge = if state.config.smooth_zoom
+        && state.zoom == ZoomMode::Fit
+        && state.compare.is_none()
+        && !state.is_animated()
+    {
+        Filter::SmoothFit
+    } else {
+        zoom_filter(state, s)
+    };
     draw_picture(dc, &src, img.full, s, origin, view, at, enlarge);
 }
 

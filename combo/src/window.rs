@@ -17,15 +17,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClassNameW, GetClientRect, GetCursorPos, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
-    SetCursor, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, GWLP_USERDATA,
-    GWL_STYLE, HMENU, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE, SW_PARENTCLOSING, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS,
-    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
+    GetClassNameW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
+    PeekMessageW, PostMessageW, SetCursor, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, HMENU, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
+    SW_PARENTCLOSING, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TRACK_POPUP_MENU_FLAGS, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD,
+    WS_CLIPCHILDREN,
 };
 
 use mediares_core::tc_api::{
@@ -34,6 +35,7 @@ use mediares_core::tc_api::{
 
 use crate::config::ViewerConfig;
 use crate::contact_sheet::WM_CONTACT_SHEET;
+use crate::gif_anim::{GIF_ANIM_TIMER_ID, WM_GIF_FRAME};
 use crate::i18n::tr;
 use crate::image_cache::WM_IMAGE_READY;
 use crate::image_view::{self, point_from_lparam, view_size};
@@ -763,6 +765,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 sync_video_osd(state);
             }
         }
+        Command::DeinterlaceAuto | Command::DeinterlaceOn | Command::DeinterlaceOff => {
+            if let Some(mode) = command.deinterlace_mode() {
+                let before = state.config.clone();
+                state.config.deinterlace = mode;
+                state.config.save(&before);
+                if let Some(Content::Video(v)) = state.media.as_ref().map(|m| &m.content) {
+                    v.set_deinterlace(mode);
+                }
+            }
+        }
         Command::ChooseAudioTrack => show_audio_track_menu(hwnd),
         Command::FrameBack | Command::FrameForward => {
             if let Some(media) = state.media.as_mut() {
@@ -1046,6 +1058,10 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         Some(Content::Video(v)) => v.subtitle_tracks(),
         _ => Vec::new(),
     };
+    let uses_mpv = matches!(
+        state.media.as_ref().map(|m| &m.content),
+        Some(Content::Video(v)) if v.uses_mpv()
+    );
     let subtitle_path = (!subtitle_tracks.is_empty()).then(|| state.file_path.clone());
     let subtitle_cmd_base = AUDIO_TRACK_CMD_BASE + audio_tracks.len() as u32;
     let osd = if video {
@@ -1109,19 +1125,40 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                         sub.item(Command::NextAudioTrack as u32, tr(label), false);
                         menu.submenu(tr("Audio track"), sub);
                     }
-                    continue;
+                } else {
+                    let checked = match cmd {
+                        Command::ToggleFullscreen => fullscreen,
+                        Command::ToggleOsd => osd,
+                        Command::ToggleAutoAdvance => queue.auto_advance,
+                        Command::ToggleShuffle => queue.shuffle,
+                        Command::ToggleKeepZoom => state.config.keep_zoom,
+                        Command::ToggleCompare => state.compare.is_some(),
+                        cmd => cmd.repeat_mode().is_some_and(|r| r == queue.repeat),
+                    };
+                    let label = cmd.media_label(media).unwrap_or(*label);
+                    menu.item(*cmd as u32, tr(label), checked);
                 }
-                let checked = match cmd {
-                    Command::ToggleFullscreen => fullscreen,
-                    Command::ToggleOsd => osd,
-                    Command::ToggleAutoAdvance => queue.auto_advance,
-                    Command::ToggleShuffle => queue.shuffle,
-                    Command::ToggleKeepZoom => state.config.keep_zoom,
-                    Command::ToggleCompare => state.compare.is_some(),
-                    cmd => cmd.repeat_mode().is_some_and(|r| r == queue.repeat),
-                };
-                let label = cmd.media_label(media).unwrap_or(*label);
-                menu.item(*cmd as u32, tr(label), checked);
+                if *cmd == Command::NextAudioTrack && uses_mpv {
+                    if let Some(sub) = PopupMenu::new() {
+                        let current = state.config.deinterlace;
+                        sub.item(
+                            Command::DeinterlaceAuto as u32,
+                            tr("Auto"),
+                            current == crate::config::Deinterlace::Auto,
+                        );
+                        sub.item(
+                            Command::DeinterlaceOn as u32,
+                            tr("On"),
+                            current == crate::config::Deinterlace::On,
+                        );
+                        sub.item(
+                            Command::DeinterlaceOff as u32,
+                            tr("Off"),
+                            current == crate::config::Deinterlace::Off,
+                        );
+                        menu.submenu(tr("Deinterlace"), sub);
+                    }
+                }
             }
             None => menu.separator(),
         }
@@ -1173,10 +1210,10 @@ unsafe extern "system" fn wnd_proc(
             // WM_CLOSE can destroy the state and must wait for an active handler to finish.
             WM_CLOSE | WM_DESTROY | WM_NCDESTROY | WM_PAINT | WM_WINDOWPOSCHANGING
             | WM_MEDIA_EVENT | WM_OVERLAY_COMMAND | WM_MOUSELEAVE | WM_CONTACT_SHEET
-            | WM_SEEK_PREVIEW | WM_DIR_SCANNED | WM_IMAGE_READY | WM_PLAYLIST_READY | WM_TIMER
-            | WM_SHOWWINDOW | WM_APPCOMMAND | WM_SIZE | WM_RBUTTONUP | WM_LBUTTONDOWN
-            | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_LBUTTONDBLCLK | WM_SETCURSOR
-            | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN => {}
+            | WM_SEEK_PREVIEW | WM_DIR_SCANNED | WM_IMAGE_READY | WM_GIF_FRAME
+            | WM_PLAYLIST_READY | WM_TIMER | WM_SHOWWINDOW | WM_APPCOMMAND | WM_SIZE
+            | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
+            | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         if let Some(result) = access::nested(hwnd, msg, wparam, lparam) {
@@ -1223,6 +1260,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_DESTROY => {
             // Shut the engine down while its surface window still exists.
             if let Some(state) = get_state(hwnd) {
+                state.stop_animation();
                 state.media = None;
             }
             crate::transport_bar::save_audio_level();
@@ -1302,6 +1340,20 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             Arrived::Whole => redraw(hwnd),
             Arrived::Nothing => {}
         },
+        WM_GIF_FRAME => {
+            if state.on_gif_frame(wparam.0) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        WM_TIMER if wparam.0 == GIF_ANIM_TIMER_ID => {
+            if !IsWindowVisible(hwnd).as_bool()
+                || (!state.lister.is_invalid() && IsIconic(state.lister).as_bool())
+            {
+                state.defer_gif_tick();
+            } else if state.on_gif_timer() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         WM_TIMER if wparam.0 == IMAGE_LOADING_TIMER_ID => {
             if state.on_loading_timer() {
                 image_view::invalidate_loading(hwnd);
