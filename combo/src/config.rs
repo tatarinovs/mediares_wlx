@@ -299,8 +299,11 @@ impl Default for ViewerConfig {
     }
 }
 
-/// An INI template; empty means the default.
+/// An INI template; empty means the default, `\` means intentionally blank.
 fn template(value: String, default: &str) -> String {
+    if value == "\\" {
+        return String::new();
+    }
     let value = osd_template::from_ini(&value);
     if value.trim().is_empty() {
         default.to_string()
@@ -312,6 +315,8 @@ fn template(value: String, default: &str) -> String {
 fn template_to_ini(value: &str, default: &str) -> String {
     if value == default {
         String::new()
+    } else if value.trim().is_empty() {
+        "\\".to_string()
     } else {
         osd_template::to_ini(value)
     }
@@ -807,5 +812,63 @@ mod tests {
         let section = Section::read(&HSTRING::from(path.as_os_str()));
         let _ = std::fs::remove_file(&path);
         assert_eq!(section.int("SeparateMediaTypes", -1), 0);
+    }
+
+    #[test]
+    fn empty_osd_template_round_trips_distinct_from_default() {
+        let default = ViewerConfig::default();
+        let path =
+            std::env::temp_dir().join(format!("mediares_empty_osd_{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // Saving an intentionally blank template writes the blank marker rather than empty.
+        let blank = ViewerConfig {
+            photo_osd: String::new(),
+            video_osd: String::new(),
+            ..default.clone()
+        };
+        assert!(blank.save_to(&default, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(
+            template(
+                section.string("PhotoOSDTemplate", ""),
+                osd_template::DEFAULT_PHOTO
+            ),
+            ""
+        );
+        assert_eq!(
+            template(
+                section.string("VideoOSDTemplate", ""),
+                osd_template::DEFAULT_VIDEO
+            ),
+            ""
+        );
+
+        // A literal single backslash survives round-trip as a backslash, not as blank.
+        let literal_backslash = ViewerConfig {
+            photo_osd: "\\".into(),
+            ..blank.clone()
+        };
+        assert!(literal_backslash.save_to(&blank, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(
+            template(
+                section.string("PhotoOSDTemplate", ""),
+                osd_template::DEFAULT_PHOTO
+            ),
+            "\\"
+        );
+
+        // Restoring the default clears the INI value back to default-on-load.
+        assert!(default.save_to(&literal_backslash, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            template(
+                section.string("PhotoOSDTemplate", ""),
+                osd_template::DEFAULT_PHOTO
+            ),
+            osd_template::DEFAULT_PHOTO
+        );
     }
 }

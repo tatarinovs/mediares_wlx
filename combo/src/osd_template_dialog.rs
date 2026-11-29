@@ -203,7 +203,7 @@ unsafe extern "system" fn wnd_proc(
                     id if id == IDOK.0 => {
                         let text = edit_text(hwnd);
                         ctx.result.replace(Some(if text.trim().is_empty() {
-                            ctx.default.to_string()
+                            String::new()
                         } else {
                             text
                         }));
