@@ -2,7 +2,7 @@
 
 [Русский](README.md) | **English**
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%2F%20x32-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Total Commander](https://img.shields.io/badge/Total%20Commander-WLX%20%2B%20WDX-1f6feb)](https://www.ghisler.com/)
 [![Release](https://img.shields.io/github/v/release/tatarinovs/mediares_wlx)](https://github.com/tatarinovs/mediares_wlx/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-stable-DE6E39?logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -10,10 +10,10 @@
 
 Mediares opens photos, video and audio with **F3**, displays metadata in Total Commander columns and helps find duplicates.
 
-Two versions are available:
+Two versions are available (for 64-bit and 32-bit Total Commander):
 
-- **WLX + WDX** — viewer and content plugin in a single file, `mediares.wlx64`.
-- **WDX** — metadata and duplicate search only, without the viewer (`mediares.wdx64`).
+- **WLX + WDX** — viewer and content plugin in a single file (`mediares.wlx64` / `mediares.wlx`).
+- **WDX** — metadata and duplicate search only, without the viewer (`mediares.wdx64` / `mediares.wdx`).
 
 ## Contents
 
@@ -30,15 +30,15 @@ Two versions are available:
 
 ## System requirements
 
-- Windows 10 (1607) or later, 64-bit. SVG requires Windows 10 (1703) or later.
-- 64-bit Total Commander.
+- Windows 10 (1607) or later (64-bit or 32-bit). SVG requires Windows 10 (1703) or later.
+- Total Commander (64-bit or 32-bit).
 - Windows N / KN requires the **Media Feature Pack**.
 
 HEIC, AVIF and JPEG XL may require codec extensions from Microsoft Store or [libmpv](#additional-codecs-libmpv).
 
 ## Installation
 
-1. Download an archive from [Releases](https://github.com/tatarinovs/mediares_wlx/releases/latest): `mediares-wlx-*.zip` for the viewer or `mediares-wdx-*.zip` for content features only.
+1. Download an archive from [Releases](https://github.com/tatarinovs/mediares_wlx/releases/latest): `mediares-wlx-*.zip` for the viewer or `mediares-wdx-*.zip` for content features only (archives with the `-x32` suffix are for 32-bit TC).
 2. Open the archive in Total Commander and confirm installation.
 3. Select a media file and press **F3** to view it.
 
@@ -54,9 +54,12 @@ The viewer (**F3** / **Ctrl+Q**) also provides thumbnails for Total Commander (p
 
 ![Photo view](docs/screenshots/photo.png)
 
-Supports JPEG, PNG/APNG, GIF, WebP, BMP, ICO, TGA, HDR, TIFF, JPEG XR, DDS, PSD/PSB and RAW from popular cameras. RAW files use their embedded JPEG preview; PSD/PSB files use the saved composite image. All pages of multipage TIFF files are available.
+**Formats:** JPEG, PNG/APNG, GIF, WebP, BMP, ICO, TGA, HDR, TIFF, JPEG XR, DDS, PSD/PSB, SVG/SVGZ and RAW from popular cameras.
 
-HEIC/HEIF, AVIF and JPEG XL open when the corresponding codecs are available. SVG/SVGZ are supported without text, filters or masks.
+- **RAW** files use their embedded JPEG preview; **PSD/PSB** files use the saved composite image.
+- All pages of multipage **TIFF** files are available.
+- **HEIC/HEIF, AVIF and JPEG XL** open when the corresponding Windows codecs or [libmpv](#additional-codecs-libmpv) are available.
+- **SVG/SVGZ** are supported without text, filters or masks.
 
 Features:
 
@@ -83,7 +86,7 @@ Features:
 
 - Playlist from the current folder or an M3U/M3U8 file, repeat and shuffle.
 - Seeking, frame stepping, video playback speed and audio track selection.
-- Subtitle track selection in the video context menu when using libmpv.
+- Subtitle track selection and deinterlace mode in the video context menu when using libmpv.
 - Video timeline previews, chapters and A–B repeat.
 - Save a frame or create a contact sheet.
 - Resume video from the last position.
@@ -105,50 +108,51 @@ Download the compact x64 version for Mediares from the [releases page](https://g
 
 | Action | Keys |
 |---|---|
-| Next / previous file | PgDn / PgUp, N / P, Space for photos; Backspace — previous |
-| Fullscreen | Enter, F, F11 or double-click; Esc — exit |
-| On-screen information (OSD) | O or I |
-| Settings | S |
-| Copy image, frame or cover art | Ctrl+C |
-| Print preview and printing | Ctrl+P |
-| Open in editor / show in folder | F4 / Ctrl+Enter |
-| Move to Recycle Bin | Del |
+| Next file | `PgDn`, `N`, `Space` (photos) |
+| Previous file | `PgUp`, `P`, `Backspace` |
+| Fullscreen | `Enter`, `F`, `F11` or double-click; `Esc` — exit |
+| On-screen information (OSD) | `O` or `I` |
+| Settings | `S` |
+| Copy image, frame or cover art | `Ctrl+C` |
+| Print preview and printing | `Ctrl+P` |
+| Open in editor / show in folder | `F4` / `Ctrl+Enter` |
+| Move to Recycle Bin | `Del` |
 
 ### Photos
 
 | Action | Keys / mouse |
 |---|---|
-| Zoom | + / −, Ctrl+wheel |
-| 100% / fit to window | Ctrl+1 / Ctrl+0 (fit: also * and / on numpad) |
-| 200% / 300% | Ctrl+2 / Ctrl+3 |
+| Zoom | `+` / `−`, `Ctrl+wheel` |
+| 100% / fit to window | `Ctrl+1` / `Ctrl+0` (fit: also `*` and `/` on numpad) |
+| 200% / 300% | `Ctrl+2` / `Ctrl+3` |
 | Pan a zoomed photo | Arrow keys or drag |
 | Magnifier in fit mode | Hold the left mouse button |
-| TIFF pages | ← / →; when zoomed — Ctrl+PgUp / Ctrl+PgDn |
-| Rotate left / right | L / R |
-| Save JPEG rotation losslessly | Ctrl+R |
-| Keep zoom when browsing | Z |
-| Compare two photos | C; press again to exit |
-| Slideshow | F5 |
-| EXIF / shooting location on map | E / G |
-| Save as JPEG or PNG | Ctrl+S |
+| TIFF pages | `←` / `→`; when zoomed — `Ctrl+PgUp` / `Ctrl+PgDn` |
+| Rotate left / right | `L` / `R` |
+| Save JPEG rotation losslessly | `Ctrl+R` |
+| Keep zoom when browsing | `Z` |
+| Compare two photos | `C`; press again to exit |
+| Slideshow | `F5` |
+| EXIF / shooting location on map | `E` / `G` |
+| Save as JPEG or PNG | `Ctrl+S` |
 
-By default, the mouse wheel browses photos and Ctrl+wheel zooms. You can swap this behavior in settings. In multipage TIFF files, the wheel browses pages first.
+By default, the mouse wheel browses photos and `Ctrl+wheel` zooms. You can swap this behavior in settings. In multipage TIFF files, the wheel browses pages first.
 
 ### Video and audio
 
 | Action | Keys / mouse |
 |---|---|
-| Pause / play | Space, K, click video or cover art |
-| Seek | ← / → or playback timeline |
+| Pause / play | `Space`, `K`, click video or cover art |
+| Seek | `←` / `→` or playback timeline |
 | Total / remaining time | Click time counter on transport bar |
-| Next / previous keyframe; ±1 s in audio | ↑ / ↓ |
-| Previous / next frame | , / .; forward only for MPG/MPEG/VOB |
-| Video speed / reset | [ / ] / \ |
-| Volume / mute | + / −, Ctrl+wheel / M |
-| Save frame / create contact sheet | Shift+S / Ctrl+Shift+S |
-| A–B repeat: start, end, disable | Press A in sequence |
-| Next audio track | B |
-| Lyrics / cover art | Y |
+| Next / previous keyframe (±1 s in audio) | `↑` / `↓` |
+| Previous / next frame | `,` / `.` (forward only for MPG/MPEG/VOB) |
+| Video speed / reset | `[` / `]` / `\` |
+| Volume / mute | `+` / `−`, `Ctrl+wheel` / `M` |
+| Save frame / create contact sheet | `Shift+S` / `Ctrl+Shift+S` |
+| A–B repeat: start, end, disable | Press `A` in sequence |
+| Next audio track | `B` |
+| Lyrics / cover art | `Y` |
 
 ## Metadata and columns
 
@@ -230,7 +234,9 @@ For a portable installation, place `mediares.ini` next to the plugin. Otherwise,
 ### Data storage and cache
 
 - **Video resume positions:** stored in `%LOCALAPPDATA%\mediares\mediares.sqlite3` (up to 200 recent videos), separately from the clearable metadata cache.
-- **Metadata and hash cache:** EXIF, tags, stream properties, dimensions, sharpness, hashes and fingerprints are cached in `%LOCALAPPDATA%\mediares\content-cache.sqlite3` (capped at 256 MiB / ~500,000 records, with background eviction of oldest entries). Values are reread when file size, modification time or algorithm version changes.
+- **Metadata and hash cache:** EXIF, tags, stream properties, dimensions, sharpness, hashes and fingerprints are stored in `%LOCALAPPDATA%\mediares\content-cache.sqlite3`.
+  - Capped at 256 MiB or ~500,000 records (oldest entries are evicted in the background).
+  - Values are reread when file size, modification time or algorithm version changes.
 - **Cache management:** to clear it, close all TC instances and delete `content-cache.sqlite3`. For diagnostics, set `MEDIARES_CONTENT_CACHE=off` before starting TC (or specify an absolute path on a local drive).
 - **Temporary files:** PNGs of copied frames and cover art in `%TEMP%\Mediares` are cleaned up on viewer startup or another copy once at least 24 hours old; the current clipboard image and files open in other apps are kept.
 
@@ -238,11 +244,11 @@ For a portable installation, place `mediares.ini` next to the plugin. Otherwise,
 
 - Hash, fingerprint and sharpness requests automatically prefetch neighboring files with the same extension in the current folder (subfolders are not traversed; metadata and duration are not prefetched).
 - `Audio_Fingerprint` and `Audio_PCM_Hash` are computed and cached together in a single decoding pass; `Audio_Fast_Fingerprint` is computed independently. Requesting duration does not start hashing.
-- The worker count is tuned automatically (up to 16, capped by available CPUs). You can override it in `mediares.ini` (`0` disables read-ahead, `1`–`16` sets a fixed worker count; restart TC after editing):
+- The worker count is tuned automatically (ceiling is `CPU − 1`, capped at 16 for x64 and 4 for x32). You can override it and configure removable/network drives in `mediares.ini` (restart TC after editing; see the [user guide](docs/readme_eng.txt) for details):
 
 ```ini
 [Settings]
-PrefetchThreads=4
+PrefetchThreads=4   ; 0 disables read-ahead, 1–16 sets a fixed worker count
 ```
 
 ## Building
@@ -252,8 +258,11 @@ To build x64 with `build_release.bat`, add the w64devkit `bin` directory contain
 ```powershell
 cargo test --workspace --locked  # tests for the entire workspace
 .\build_release.bat              # release DLLs and installation archives in dist/
+```
 
-# Internal and integration checks:
+Internal and integration checks (requires Python 3):
+
+```powershell
 python scripts/test_content_cache.py --dll dist/mediares_wdx_only.wdx64
 python scripts/test_prefetch.py --dll dist/mediares_wdx_only.wdx64
 python scripts/test_content_cache.py --dll dist/mediares_wdx_only.wdx64 --viewer-dll dist/mediares.wlx64 --stress
@@ -263,7 +272,11 @@ python scripts/test_save_as.py
 
 ### Building libmpv
 
-To build the compact x64 DLL for Mediares, run `build_compact_mpv.bat d3d11-lto`. The profile uses MSYS2 CLANG64 and D3D11 through `gpu-next`. The archive appears in `dist`. To build the GCC variant into `dist/d3d11-lto-gcc`, run `build_compact_mpv.bat d3d11-lto-gcc`. For a build with OpenGL support, run `build_compact_mpv.bat` without arguments.
+To build the compact x64 DLL for Mediares, run `build_compact_mpv.bat d3d11-lto`. The profile uses MSYS2 CLANG64 and D3D11 through `gpu-next`. The archive appears in `dist/`. Other profiles:
+
+- `build_compact_mpv.bat d3d11-lto-gcc` — GCC D3D11 variant (written to `dist/d3d11-lto-gcc/`).
+- `build_compact_mpv.bat` (no arguments, `d3d11` profile) — builds with both D3D11 and OpenGL support.
+- `build_compact_mpv.bat opengl-lto` — compact OpenGL-only build.
 
 Install the CLANG64 dependencies in an MSYS2 terminal with the command below. The build also needs `make`, `diffutils`, and Git (Git for Windows works).
 

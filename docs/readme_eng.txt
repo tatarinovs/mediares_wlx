@@ -1,7 +1,7 @@
 MEDIARES — media viewer and duplicate finder for Total Commander
 =================================================================
 
-Mediares is a pair of plugins for Total Commander (64-bit):
+Mediares is a pair of plugins for Total Commander (64-bit and 32-bit):
 
   * A viewer (Lister, F3): photos, RAW, PSD, video and audio in one window.
   * A content plugin: fields for columns, search and duplicate search
@@ -45,7 +45,7 @@ The fields then appear in the "mediares" group.
 2. VIEWING PHOTOS
 -----------------
 
-Formats: JPEG, PNG, GIF, WEBP, BMP, ICO, TGA, HDR, TIFF, JPEG XR (JXR),
+Formats: JPEG, PNG/APNG, GIF, WEBP, BMP, ICO, TGA, HDR, TIFF, JPEG XR (JXR),
 DDS; SVG/SVGZ (Windows 10 1703+, without text, filters or masks);
 HEIC/HEIF, AVIF and JPEG XL when the Microsoft Store
 extensions are installed ("HEIF Image Extensions" with "HEVC Video
@@ -160,7 +160,8 @@ Haswell / AMD Excavator; if unsure, take x86_64.
 
 The files of the folder (or of an opened .m3u playlist) play one after
 another. Repeat and shuffle are in the right-click menu and in the
-settings.
+settings. When using libmpv, the video context menu also offers
+subtitle track selection and deinterlace mode (Auto / On / Off).
 
   Play / pause ............. Space, K, click on the video
   Loupe while paused ....... hold the left mouse button on the video
