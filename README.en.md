@@ -32,7 +32,7 @@ Two versions are available (for 64-bit and 32-bit Total Commander):
 
 - Windows 10 (1607) or later (64-bit or 32-bit). SVG requires Windows 10 (1703) or later.
 - Total Commander (64-bit or 32-bit).
-- Windows N / KN requires the **Media Feature Pack**.
+- In Windows N / KN, **Media Feature Pack** is required for video and some audio formats if [libmpv](#additional-codecs-libmpv) is not used.
 
 HEIC, AVIF and JPEG XL may require codec extensions from Microsoft Store or [libmpv](#additional-codecs-libmpv).
 
@@ -44,7 +44,7 @@ HEIC, AVIF and JPEG XL may require codec extensions from Microsoft Store or [lib
 
 In the WLX version, content features need separate registration: open a media file with F3, press **S**, click **“Register WDX”** and restart Total Commander.
 
-You can also register them manually: **Configuration → Options → Plugins → Content plugins → Configure → Add**. Select “All files” and choose the installed `mediares.wlx64`.
+You can also register them manually: **Configuration → Options → Plugins → Content plugins → Configure → Add**. Select “All files” and choose the installed `mediares.wlx64` (or `mediares.wlx`).
 
 ## Viewer
 
