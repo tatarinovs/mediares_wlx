@@ -754,9 +754,56 @@ fn gif_has_multiple_frames<R: std::io::Read + Seek>(mut r: R) -> bool {
     }
 }
 
+/// Returns `true` when `path` is a valid APNG containing at least two animation frames.
+/// Scans PNG chunk headers up to `IDAT` without decompressing image data.
+pub fn is_animated_png(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    png_is_animated(BufReader::new(file))
+}
+
+fn png_is_animated<R: std::io::Read + Seek>(mut r: R) -> bool {
+    const MAX_CHUNKS: usize = 1024;
+
+    let mut sig = [0u8; 8];
+    if r.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+
+    for _ in 0..MAX_CHUNKS {
+        let mut hdr = [0u8; 8];
+        if r.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = &hdr[4..8];
+        if kind == b"acTL" {
+            if len != 8 {
+                return false;
+            }
+            let mut body = [0u8; 8];
+            if r.read_exact(&mut body).is_err() {
+                return false;
+            }
+            let num_frames = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            return num_frames >= 2;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        let skip = i64::from(len) + 4;
+        if r.seek(SeekFrom::Current(skip)).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod gif_tests {
-    use super::gif_has_multiple_frames;
+    use super::{decode_file, gif_has_multiple_frames, header_dimensions, png_is_animated};
+    use crate::probe::MediaType;
     use std::io::Cursor;
 
     #[test]
@@ -779,5 +826,83 @@ mod gif_tests {
         assert!(gif_has_multiple_frames(Cursor::new(&two_frames)));
 
         assert!(!gif_has_multiple_frames(Cursor::new(b"not a gif")));
+    }
+
+    fn png_chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&[0; 4]); // CRC not checked by png_is_animated
+        out
+    }
+
+    #[test]
+    fn static_and_animated_png_detection() {
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+
+        let mut static_png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        static_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        static_png.extend_from_slice(&png_chunk(b"IDAT", &[0]));
+        static_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(!png_is_animated(Cursor::new(&static_png)));
+
+        let mut single_frame_apng = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        single_frame_apng.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        single_frame_apng.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]));
+        single_frame_apng.extend_from_slice(&png_chunk(b"IDAT", &[0]));
+        single_frame_apng.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(!png_is_animated(Cursor::new(&single_frame_apng)));
+
+        let mut late_actl = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        late_actl.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        late_actl.extend_from_slice(&png_chunk(b"IDAT", &[0]));
+        late_actl.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        late_actl.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(!png_is_animated(Cursor::new(&late_actl)));
+
+        let mut bad_actl_len = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bad_actl_len.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bad_actl_len.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2]));
+        bad_actl_len.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(!png_is_animated(Cursor::new(&bad_actl_len)));
+
+        let mut animated_png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        animated_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        animated_png.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        animated_png.extend_from_slice(&png_chunk(b"IDAT", &[0]));
+        animated_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(png_is_animated(Cursor::new(&animated_png)));
+
+        assert!(!png_is_animated(Cursor::new(b"not a png")));
+    }
+
+    #[test]
+    fn apng_extension_decodes_dimensions_and_first_frame() {
+        use image::ImageEncoder;
+        let dir = std::env::temp_dir().join(format!("mediares_apng_probe_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.apng");
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(
+                img.as_raw(),
+                3,
+                2,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        std::fs::write(&path, png_bytes).unwrap();
+
+        assert_eq!(header_dimensions(&path), Some((3, 2)));
+        let decoded = decode_file(&path, MediaType::StandardImage).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3, 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,7 +24,7 @@ pub enum MediaGroup {
 
 /// Decoded by the `image` crate.
 const STANDARD_IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "thm", "png", "gif", "webp", "bmp", "ico", "tga", "hdr",
+    "jpg", "jpeg", "jpe", "thm", "png", "apng", "gif", "webp", "bmp", "ico", "tga", "hdr",
 ];
 /// Decoded by Windows Imaging Component (HEIF/AV1/JPEG XL extensions, built-in TIFF, JPEG XR and
 /// DDS). TIFF goes there too: WIC reads every compression TIFF uses (old-style JPEG included), and
@@ -206,6 +206,7 @@ mod tests {
             MediaType::StandardImage
         );
         assert_eq!(probe_file(Path::new("t.tga")), MediaType::StandardImage);
+        assert_eq!(probe_file(Path::new("anim.APNG")), MediaType::StandardImage);
     }
 
     #[test]

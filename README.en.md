@@ -54,7 +54,7 @@ The viewer (**F3** / **Ctrl+Q**) also provides thumbnails for Total Commander (p
 
 ![Photo view](docs/screenshots/photo.png)
 
-Supports JPEG, PNG, GIF, WebP, BMP, ICO, TGA, HDR, TIFF, JPEG XR, DDS, PSD/PSB and RAW from popular cameras. RAW files use their embedded JPEG preview; PSD/PSB files use the saved composite image. All pages of multipage TIFF files are available.
+Supports JPEG, PNG/APNG, GIF, WebP, BMP, ICO, TGA, HDR, TIFF, JPEG XR, DDS, PSD/PSB and RAW from popular cameras. RAW files use their embedded JPEG preview; PSD/PSB files use the saved composite image. All pages of multipage TIFF files are available.
 
 HEIC/HEIF, AVIF and JPEG XL open when the corresponding codecs are available. SVG/SVGZ are supported without text, filters or masks.
 

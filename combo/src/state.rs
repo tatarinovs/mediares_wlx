@@ -83,7 +83,7 @@ pub struct ViewerState {
     pub quarter_turns: u8,
     /// Present while a video or audio file is shown (then `image` is `None`).
     pub media: Option<MediaView>,
-    /// Background frame playback for an animated GIF.
+    /// Background frame playback for an animated GIF or APNG.
     animation: Option<crate::gif_anim::GifAnimation>,
     pub zoom: ZoomMode,
     /// Top-left corner of the image in client coordinates (Custom zoom only).
@@ -546,15 +546,29 @@ impl ViewerState {
     }
 
     fn maybe_start_animation(&mut self) {
-        if self.page == 0
-            && self.animation.is_none()
-            && mediares_core::probe::has_extension(&self.file_path, &["gif"])
-            && mediares_core::image_decode::is_animated_gif(&self.file_path)
-        {
+        if self.page != 0 || self.animation.is_some() {
+            return;
+        }
+        let is_gif = mediares_core::probe::has_extension(&self.file_path, &["gif"])
+            && mediares_core::image_decode::is_animated_gif(&self.file_path);
+        let is_apng = mediares_core::probe::has_extension(&self.file_path, &["png", "apng"])
+            && mediares_core::image_decode::is_animated_png(&self.file_path);
+        if is_gif || is_apng {
+            let exif = self.image.as_ref().and_then(|img| img.exif.clone());
+            let orientation = if self.config.auto_rotate_exif {
+                exif.as_ref()
+                    .and_then(|e| e.orientation)
+                    .filter(|o| (1..=8).contains(o))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
             self.animation = Some(crate::gif_anim::GifAnimation::start(
                 self.hwnd,
                 &self.file_path,
                 self.config.photo_background,
+                orientation,
+                exif,
             ));
         }
     }

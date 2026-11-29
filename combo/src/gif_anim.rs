@@ -1,15 +1,18 @@
-//! Background frame decoding and timer-driven playback for animated GIFs.
+//! Background frame decoding and timer-driven playback for animated GIF and APNG.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
+use mediares_core::exif::ExifInfo;
 use mediares_core::image::codecs::gif::GifDecoder;
-use mediares_core::image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, Limits};
+use mediares_core::image::codecs::png::PngDecoder;
+use mediares_core::image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, Limits, RgbaImage};
+use mediares_core::image_decode::{apply_exif_orientation, MAX_DIMENSION};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
 
@@ -84,12 +87,35 @@ pub struct GifAnimation {
     mode: Mode,
 }
 
+#[derive(Clone)]
+struct DecodeParams {
+    background: u32,
+    orientation: u16,
+    exif: Option<ExifInfo>,
+    max_cached_bytes: usize,
+}
+
 impl GifAnimation {
-    pub fn start(hwnd: HWND, path: &Path, background: u32) -> Self {
-        Self::start_with_budget(hwnd, path, background, MAX_CACHED_BYTES)
+    pub fn start(
+        hwnd: HWND,
+        path: &Path,
+        background: u32,
+        orientation: u16,
+        exif: Option<ExifInfo>,
+    ) -> Self {
+        Self::start_with_budget(
+            hwnd,
+            path,
+            DecodeParams {
+                background,
+                orientation,
+                exif,
+                max_cached_bytes: MAX_CACHED_BYTES,
+            },
+        )
     }
 
-    fn start_with_budget(hwnd: HWND, path: &Path, background: u32, max_cached_bytes: usize) -> Self {
+    fn start_with_budget(hwnd: HWND, path: &Path, params: DecodeParams) -> Self {
         let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let waiting = Arc::new(AtomicBool::new(true));
@@ -101,13 +127,12 @@ impl GifAnimation {
         let waiting_w = waiting.clone();
         let tx_w = tx.clone();
         let spawn = std::thread::Builder::new()
-            .name("mediares-gif".into())
+            .name("mediares-anim".into())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     decode_worker(
                         &path,
-                        background,
-                        max_cached_bytes,
+                        &params,
                         hwnd_raw,
                         session,
                         &stop_w,
@@ -356,32 +381,65 @@ fn wake_ui(hwnd_raw: isize, session: usize, waiting: &AtomicBool) {
     }
 }
 
-fn open_gif_frames(path: &Path) -> Option<Frames<'static>> {
-    let file = File::open(path).ok()?;
-    let mut decoder = GifDecoder::new(BufReader::new(file)).ok()?;
-    let (w, h) = decoder.dimensions();
-    let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
-    if w == 0 || h == 0 || frame_bytes > MAX_FRAME_BYTES as u64 {
-        return None;
+fn open_anim_frames(path: &Path) -> Option<Frames<'static>> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+
+    if magic.starts_with(b"GIF87a") || magic.starts_with(b"GIF89a") {
+        let mut decoder = GifDecoder::new(BufReader::new(file)).ok()?;
+        let (w, h) = decoder.dimensions();
+        let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+        if w == 0 || h == 0 || frame_bytes > MAX_FRAME_BYTES as u64 {
+            return None;
+        }
+        let mut limits = Limits::default();
+        limits.max_alloc = Some((MAX_FRAME_BYTES as u64).saturating_mul(3));
+        decoder.set_limits(limits).ok()?;
+        Some(decoder.into_frames())
+    } else if &magic == b"\x89PNG\r\n\x1a\n" {
+        // ApngDecoder holds `previous` + `current` (2x) and temporarily reserves `raw_frame_size` +
+        // RGBA8 `source` (2x) simultaneously inside `mix_next_frame`, plus png internal buffers.
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DIMENSION);
+        limits.max_image_height = Some(MAX_DIMENSION);
+        limits.max_alloc = Some((MAX_FRAME_BYTES as u64).saturating_mul(5));
+        let decoder = PngDecoder::with_limits(BufReader::new(file), limits).ok()?;
+        if !decoder.is_apng().ok()? {
+            return None;
+        }
+        let (w, h) = decoder.dimensions();
+        let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+        if w == 0 || h == 0 || frame_bytes > MAX_FRAME_BYTES as u64 {
+            return None;
+        }
+        Some(decoder.apng().ok()?.into_frames())
+    } else {
+        None
     }
-    let mut limits = Limits::default();
-    limits.max_alloc = Some((MAX_FRAME_BYTES as u64).saturating_mul(3));
-    decoder.set_limits(limits).ok()?;
-    Some(decoder.into_frames())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn finish_frame(rgba: RgbaImage, params: &DecodeParams) -> Arc<DecodedImage> {
+    let mut img = DynamicImage::ImageRgba8(rgba);
+    if params.orientation != 1 {
+        apply_exif_orientation(&mut img, params.orientation);
+    }
+    let mut decoded = image_cache::to_bgra(img, params.background, false);
+    decoded.exif = params.exif.clone();
+    Arc::new(decoded)
+}
+
 fn decode_worker(
     path: &Path,
-    background: u32,
-    max_cached_bytes: usize,
+    params: &DecodeParams,
     hwnd_raw: isize,
     session: usize,
     stop: &AtomicBool,
     waiting: &AtomicBool,
     tx: &SyncSender<WorkerMsg>,
 ) {
-    let Some(frames) = open_gif_frames(path) else {
+    let Some(frames) = open_anim_frames(path) else {
         let _ = tx.send(WorkerMsg::Error);
         wake_ui(hwnd_raw, session, waiting);
         return;
@@ -403,14 +461,9 @@ fn decode_worker(
         }
         let (num, den) = frame.delay().numer_denom_ms();
         let delay_ms = normalize_delay_ms(num, den);
-        let rgba = frame.into_buffer();
-        let image = Arc::new(image_cache::to_bgra(
-            DynamicImage::ImageRgba8(rgba),
-            background,
-            false,
-        ));
+        let image = finish_frame(frame.into_buffer(), params);
         cached_bytes = cached_bytes.saturating_add(image.bgra.len());
-        if !streaming && cached_bytes > max_cached_bytes {
+        if !streaming && cached_bytes > params.max_cached_bytes {
             streaming = true;
             if tx.send(WorkerMsg::Streaming).is_err() {
                 return;
@@ -440,7 +493,7 @@ fn decode_worker(
 
     // Over-budget animation: stream frames sequentially forever from reopened decoders.
     while !stop.load(Ordering::Relaxed) {
-        let Some(frames) = open_gif_frames(path) else {
+        let Some(frames) = open_anim_frames(path) else {
             let _ = tx.send(WorkerMsg::Error);
             wake_ui(hwnd_raw, session, waiting);
             return;
@@ -455,12 +508,7 @@ fn decode_worker(
             };
             let (num, den) = frame.delay().numer_denom_ms();
             let delay_ms = normalize_delay_ms(num, den);
-            let rgba = frame.into_buffer();
-            let image = Arc::new(image_cache::to_bgra(
-                DynamicImage::ImageRgba8(rgba),
-                background,
-                false,
-            ));
+            let image = finish_frame(frame.into_buffer(), params);
             produced += 1;
             if tx.send(WorkerMsg::Frame(AnimFrame { image, delay_ms })).is_err() {
                 return;
@@ -479,7 +527,8 @@ fn decode_worker(
 mod tests {
     use super::*;
     use mediares_core::image::codecs::gif::GifEncoder;
-    use mediares_core::image::{Delay, Frame, Rgba, RgbaImage};
+    use mediares_core::image::codecs::png::PngEncoder;
+    use mediares_core::image::{Delay, ExtendedColorType, Frame, ImageEncoder, Rgba, RgbaImage};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -494,6 +543,107 @@ mod tests {
             let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
             encoder.encode_frame(frame).expect("encode gif frame");
         }
+        path
+    }
+
+    fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in kind.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+    }
+
+    fn extract_ihdr_and_idat(png_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut pos = 8usize;
+        let mut ihdr = Vec::new();
+        let mut idat = Vec::new();
+        while pos + 12 <= png_bytes.len() {
+            let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &png_bytes[pos + 4..pos + 8];
+            let data = &png_bytes[pos + 8..pos + 8 + len];
+            match kind {
+                b"IHDR" => ihdr = data.to_vec(),
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => break,
+                _ => {}
+            }
+            pos += 12 + len;
+        }
+        (ihdr, idat)
+    }
+
+    fn push_fctl(out: &mut Vec<u8>, seq: u32, w: u32, h: u32, delay_ms: u16) {
+        let mut body = Vec::with_capacity(26);
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&w.to_be_bytes());
+        body.extend_from_slice(&h.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes()); // x_offset
+        body.extend_from_slice(&0u32.to_be_bytes()); // y_offset
+        body.extend_from_slice(&delay_ms.to_be_bytes());
+        body.extend_from_slice(&1000u16.to_be_bytes()); // delay_den
+        body.push(0); // dispose_op: None
+        body.push(0); // blend_op: Source
+        push_png_chunk(out, b"fcTL", &body);
+    }
+
+    fn write_test_apng(name: &str, colors: &[[u8; 4]], delay_ms: u16) -> PathBuf {
+        let dir = std::env::temp_dir().join("mediares_gif_anim_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+
+        let mut ihdr = Vec::new();
+        let mut idats = Vec::with_capacity(colors.len());
+        for &rgba in colors {
+            let img = RgbaImage::from_pixel(4, 4, Rgba(rgba));
+            let mut png_bytes = Vec::new();
+            PngEncoder::new(&mut png_bytes)
+                .write_image(img.as_raw(), 4, 4, ExtendedColorType::Rgba8)
+                .expect("encode png frame");
+            let (frame_ihdr, frame_idat) = extract_ihdr_and_idat(&png_bytes);
+            if ihdr.is_empty() {
+                ihdr = frame_ihdr;
+            }
+            idats.push(frame_idat);
+        }
+
+        let mut apng = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        push_png_chunk(&mut apng, b"IHDR", &ihdr);
+        let mut actl = Vec::with_capacity(8);
+        actl.extend_from_slice(&(colors.len() as u32).to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes()); // loop infinitely
+        push_png_chunk(&mut apng, b"acTL", &actl);
+
+        let mut seq = 0u32;
+        for (idx, idat) in idats.iter().enumerate() {
+            push_fctl(&mut apng, seq, 4, 4, delay_ms);
+            seq += 1;
+            if idx == 0 {
+                push_png_chunk(&mut apng, b"IDAT", idat);
+            } else {
+                let mut fdat = Vec::with_capacity(4 + idat.len());
+                fdat.extend_from_slice(&seq.to_be_bytes());
+                seq += 1;
+                fdat.extend_from_slice(idat);
+                push_png_chunk(&mut apng, b"fdAT", &fdat);
+            }
+        }
+        push_png_chunk(&mut apng, b"IEND", &[]);
+        std::fs::write(&path, apng).expect("write test apng");
         path
     }
 
@@ -532,8 +682,12 @@ mod tests {
         let mut anim = GifAnimation::start_with_budget(
             HWND(std::ptr::null_mut()),
             &path,
-            0,
-            MAX_CACHED_BYTES,
+            DecodeParams {
+                background: 0,
+                orientation: 1,
+                exif: None,
+                max_cached_bytes: MAX_CACHED_BYTES,
+            },
         );
         let session = anim.session;
 
@@ -572,7 +726,97 @@ mod tests {
         ];
         let path = write_test_gif("streaming.gif", &colors, 40);
         // Each 4x4 frame is 64 bytes; a budget of 96 bytes forces Mode::Streaming on frame 2.
-        let mut anim = GifAnimation::start_with_budget(HWND(std::ptr::null_mut()), &path, 0, 96);
+        let mut anim = GifAnimation::start_with_budget(
+            HWND(std::ptr::null_mut()),
+            &path,
+            DecodeParams {
+                background: 0,
+                orientation: 1,
+                exif: None,
+                max_cached_bytes: 96,
+            },
+        );
+        let session = anim.session;
+
+        let f0 = wait_for_frame(|| anim.on_frame_ready(session));
+        let mut seen = vec![f0.bgra[..4].to_vec()];
+        for _ in 0..5 {
+            let f = wait_for_frame(|| anim.on_timer());
+            seen.push(f.bgra[..4].to_vec());
+        }
+
+        assert_eq!(anim.mode, Mode::Streaming);
+        assert!(anim.frames.is_empty());
+        assert!(seen.iter().any(|px| px == &[0, 0, 255, 255]));
+        assert!(seen.iter().any(|px| px == &[0, 255, 0, 255]));
+        assert!(seen.iter().any(|px| px == &[255, 0, 0, 255]));
+
+        drop(anim);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cached_apng_animation_loops_frames() {
+        let colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+        ];
+        let path = write_test_apng("cached.apng", &colors, 500);
+        let mut anim = GifAnimation::start_with_budget(
+            HWND(std::ptr::null_mut()),
+            &path,
+            DecodeParams {
+                background: 0,
+                orientation: 1,
+                exif: None,
+                max_cached_bytes: MAX_CACHED_BYTES,
+            },
+        );
+        let session = anim.session;
+
+        let wakeup_deadline = Instant::now() + Duration::from_secs(5);
+        while anim.waiting.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < wakeup_deadline,
+                "worker never triggered initial UI wakeup"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let f0 = wait_for_frame(|| anim.on_frame_ready(session));
+        let f1 = wait_for_frame(|| anim.on_timer());
+        let f2 = wait_for_frame(|| anim.on_timer());
+        let f3 = wait_for_frame(|| anim.on_timer());
+
+        assert_eq!(anim.mode, Mode::Cached);
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(&f0.bgra[..4], &[0, 0, 255, 255]); // red in BGRA
+        assert_eq!(&f1.bgra[..4], &[0, 255, 0, 255]); // green in BGRA
+        assert_eq!(&f2.bgra[..4], &[255, 0, 0, 255]); // blue in BGRA
+        assert_eq!(&f3.bgra[..4], &f0.bgra[..4]);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn streaming_apng_animation_loops_when_over_budget() {
+        let colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+        ];
+        let path = write_test_apng("streaming.png", &colors, 40);
+        let mut anim = GifAnimation::start_with_budget(
+            HWND(std::ptr::null_mut()),
+            &path,
+            DecodeParams {
+                background: 0,
+                orientation: 1,
+                exif: None,
+                max_cached_bytes: 96,
+            },
+        );
         let session = anim.session;
 
         let f0 = wait_for_frame(|| anim.on_frame_ready(session));
