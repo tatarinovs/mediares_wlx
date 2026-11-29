@@ -135,6 +135,7 @@ if $compact; then
   fetch harfbuzz https://github.com/harfbuzz/harfbuzz.git 56feae4035bdd48f62ba2b8d8c16232d4d89b3a4
   fetch libass https://github.com/libass/libass.git bbb3c7f1570a4a021e52683f3fbdf74fe492ae84
   fetch libjxl https://github.com/libjxl/libjxl.git 332feb17d17311c748445f7ee75c4fb55cc38530
+  fetch dav1d https://github.com/videolan/dav1d.git b546257f770768b2c88258c533da38b91a06f737
   git -C "$src/libjxl" submodule update --init --depth 1 -- third_party/skcms
   # gpu-next uses libplacebo for shaders. Keep SPIRV-Cross available to mpv,
   # but omit its legacy shaderc render passes and the unused output drivers.
@@ -175,6 +176,57 @@ if $compact; then
   if [[ -f "$pc/libjxl_cms.pc" ]]; then
     sed -i 's|-L\${libdir} -ljxl_cms\b|\${libdir}/libjxl_cms.a|g' "$pc/libjxl_cms.pc"
   fi
+
+  # 0b. Lean libdav1d (minsize + LTO + trim_dsp, SSE/AVX2 only, no AVX-512 / tools / tests / logging)
+  dav1d_src="$work/dav1d-src"
+  prepare_worktree "$src/dav1d" "$dav1d_src"
+  python3 - "$dav1d_src" <<'PYEOF'
+import os, re, sys
+root = sys.argv[1]
+
+meson_path = os.path.join(root, 'src', 'meson.build')
+lines = open(meson_path, 'r', encoding='utf-8').read().splitlines(True)
+kept = [l for l in lines if '_avx512.asm' not in l]
+assert len(lines) - len(kept) == 14, f'Expected 14 _avx512.asm lines, got {len(lines) - len(kept)}'
+open(meson_path, 'w', encoding='utf-8', newline='\n').write(''.join(kept))
+
+x86_headers = (
+    'cdef.h', 'filmgrain.h', 'ipred.h', 'itx.h',
+    'loopfilter.h', 'looprestoration.h', 'mc.h', 'pal.h', 'refmvs.h',
+)
+for fn in x86_headers:
+    p = os.path.join(root, 'src', 'x86', fn)
+    txt = open(p, 'r', encoding='utf-8').read()
+    m = re.search(
+        r'^([ \t]*if \(!\(flags & DAV1D_X86_CPU_FLAG_AVX512ICL\)\)[^\n]*\n.*?)(?=\n#endif\s*\n\}\s*$)',
+        txt, flags=re.M | re.S,
+    )
+    assert m, f'AVX512ICL dispatch block not found in {fn}'
+    block = m.group(1)
+    assert block.count('DAV1D_X86_CPU_FLAG_AVX512ICL') == 1, f'Unexpected AVX512ICL match count in {fn}'
+    new_txt = txt[:m.start(1)] + '#if 0\n' + block + '\n#endif' + txt[m.end(1):]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new_txt)
+
+cpu_c = os.path.join(root, 'src', 'x86', 'cpu.c')
+txt = open(cpu_c, 'r', encoding='utf-8').read()
+new_txt, n = re.subn(
+    r'([ \t]*if \(X\(xcr0, 0x000000e0\)\)[^\n]*\n[ \t]*if \(X\(r\.ebx, 0xd0230000\) && X\(r\.ecx, 0x00005f42\)\)\n[ \t]*flags \|= DAV1D_X86_CPU_FLAG_AVX512ICL;\n[ \t]*\})',
+    r'#if 0\n\1\n#endif',
+    txt,
+)
+assert n == 1, f'Expected 1 AVX512ICL block in cpu.c, got {n}'
+open(cpu_c, 'w', encoding='utf-8', newline='\n').write(new_txt)
+PYEOF
+  meson_setup "$work/dav1d-build" "$dav1d_src" \
+    --prefix="$prefix_win" --libdir=lib \
+    --buildtype=minsize -Ddebug=false "${meson_lto[@]}" --default-library=static --prefer-static \
+    -Dbitdepths=8,16 -Denable_asm=true -Dtrim_dsp=true \
+    -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false -Dlogging=false \
+    -Dc_args="$cold_opt -ffunction-sections -fdata-sections"
+  meson compile -C "$work/dav1d-build"
+  meson install -C "$work/dav1d-build"
+  sed -i 's|-L\${libdir} -ldav1d\b|\${libdir}/libdav1d.a|g' "$pc/dav1d.pc"
+
   # FFmpeg's configure puts absolute archive paths before its probe object.
   # Probe with the MSYS2 pkg-config files, then link the compact archives into mpv.
   export PKG_CONFIG_PATH="$(cygpath -m $toolchain/lib/pkgconfig)"
@@ -219,14 +271,14 @@ cd "$work/ffbuild"
   "${vvc_options[@]}" \
   --enable-filter=scale,format,buffer,buffersink,abuffer,abuffersink,aresample,aformat,volume,atempo,transpose,hflip,vflip,crop,pad,yadif,xstack \
   --enable-d3d11va \
-  --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,av1_d3d11va \
+  --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2 \
   --extra-cflags="-DJXL_STATIC_DEFINE -DJXL_THREADS_STATIC_DEFINE -UHWY_SHARED_DEFINE -ffunction-sections -fdata-sections"
 make "${ff_makefiles[@]}" -j"${NUMBER_OF_PROCESSORS:-8}"
 make "${ff_makefiles[@]}" install
 
 export PKG_CONFIG_PATH="$prefix_win/lib/pkgconfig"
 if $compact; then
-  # Force FFmpeg pkg-config files to resolve FFmpeg & libjxl from our prefix, never $toolchain/lib.
+  # Force FFmpeg pkg-config files to resolve FFmpeg, libjxl & libdav1d from our prefix, never $toolchain/lib.
   python3 - "$pc" "$prefix_win/lib" <<'PYEOF'
 import glob, os, re, sys
 pc_dir, libdir = sys.argv[1], sys.argv[2]
@@ -238,6 +290,7 @@ for p in glob.glob(os.path.join(pc_dir, 'lib*.pc')):
     text = re.sub(r'-L\$\{libdir\}\s+-l(av\w+|sw\w+)', r'${libdir}/lib\1.a', text)
     text = re.sub(r'(?:-L\S+\s+)?-ljxl\b', f'{libdir}/libjxl.a', text)
     text = re.sub(r'(?:-L\S+\s+)?-ljxl_threads\b', f'{libdir}/libjxl_threads.a', text)
+    text = re.sub(r'(?:-L\S+\s+)?-ldav1d\b', f'{libdir}/libdav1d.a', text)
     open(p, 'w', encoding='utf-8').write(text)
 PYEOF
   # 1. win-iconv (~15 KB instead of ~1 MB GNU libiconv tables)
