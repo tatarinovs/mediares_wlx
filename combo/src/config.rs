@@ -1,8 +1,8 @@
 //! Viewer configuration stored in `mediares.ini`.
 //!
-//! Location: next to the DLL if a `mediares.ini` already exists there (portable installs),
-//! otherwise in the directory of TC's plugin INI passed via `ListSetDefaultParams` — the plugin
-//! folder is often read-only (Program Files).
+//! Location: next to the DLL by default when writable (or already present), otherwise in the
+//! directory of TC's plugin INI passed via `ListSetDefaultParams` (for read-only folders like
+//! Program Files).
 
 use std::path::{Path, PathBuf};
 
@@ -21,11 +21,11 @@ const SECTION: PCWSTR = w!("Settings");
 pub use mediares_core::config::{dll_path, ini_path, set_tc_ini_path, tc_ini_dir};
 
 /// A file or folder that only makes sense on this machine (shader cache, video positions,
-/// wallpaper), in `%LOCALAPPDATA%\mediares` — a portable TC carries just `mediares.ini`.
+/// wallpaper), in `DataLocation` from `mediares.ini` or `%LOCALAPPDATA%\mediares`.
 /// The parent folder is created on demand.
 pub fn local_path(name: &str) -> PathBuf {
-    let path = match std::env::var_os("LOCALAPPDATA") {
-        Some(dir) => PathBuf::from(dir).join("mediares").join(name),
+    let path = match mediares_core::config::data_dir() {
+        Some(dir) => dir.join(name),
         None => ini_path().with_file_name(name),
     };
     if let Some(dir) = path.parent() {

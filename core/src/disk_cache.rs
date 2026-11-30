@@ -84,9 +84,7 @@ fn cache_path() -> Option<PathBuf> {
         let path = PathBuf::from(value);
         return path.is_absolute().then_some(path);
     }
-    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("mediares")
-        .join("content-cache.sqlite3");
+    let path = crate::config::data_dir()?.join("content-cache.sqlite3");
     path.is_absolute().then_some(path)
 }
 

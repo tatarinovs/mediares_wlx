@@ -229,7 +229,7 @@ Press **S** in the viewer or choose **“Settings...”** from the context menu.
 
 The interface is available in Russian and English; additional translations can be added through `mediares_ui.lng`.
 
-For a portable installation, place `mediares.ini` next to the plugin. Otherwise, Total Commander's plugin settings folder is used.
+By default, `mediares.ini` is created next to the plugin (when the folder is writable; otherwise Total Commander's plugin settings folder is used).
 
 ### Data storage and cache
 
@@ -239,6 +239,13 @@ For a portable installation, place `mediares.ini` next to the plugin. Otherwise,
   - Values are reread when file size, modification time or algorithm version changes.
 - **Cache management:** to clear it, close all TC instances and delete `content-cache.sqlite3`. For diagnostics, set `MEDIARES_CONTENT_CACHE=off` before starting TC (or specify an absolute path on a local drive).
 - **Temporary files:** PNGs of copied frames and cover art in `%TEMP%\Mediares` are cleaned up on viewer startup or another copy once at least 24 hours old; the current clipboard image and files open in other apps are kept.
+- **Custom locations:** `%LOCALAPPDATA%\mediares` and `%TEMP%\Mediares` can be overridden in `mediares.ini` (environment variables such as `%COMMANDER_PATH%` and paths relative to `mediares.ini` are supported):
+
+```ini
+[Settings]
+DataLocation=%COMMANDER_PATH%\Temp\
+TempLocation=%COMMANDER_PATH%\Temp\
+```
 
 ### Background prefetch (WDX)
 

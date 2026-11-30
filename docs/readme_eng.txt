@@ -465,13 +465,19 @@ the right-click menu. You can set:
     and audio;
   * connecting the fields ("Register WDX" button).
 
-The settings are stored in mediares.ini next to Total Commander's
-settings. If you put mediares.ini next to the plugin file itself, it is
-used from there (handy for a portable installation).
+By default, mediares.ini is created next to the plugin file itself (when
+its folder is writable; otherwise Total Commander's plugin settings
+folder is used).
 Video resume positions are stored in mediares.sqlite3 (up to 200 videos),
 separately from the disposable content cache.
 The history database, wallpaper image and libmpv shader cache belong
-to the particular computer and are kept in %LOCALAPPDATA%\mediares.
+to the particular computer and are kept in %LOCALAPPDATA%\mediares;
+temporary clipboard exports are kept in %TEMP%\Mediares. Both locations
+can be overridden in mediares.ini (environment variables such as
+%COMMANDER_PATH% and relative paths are supported):
+  [Settings]
+  DataLocation=%COMMANDER_PATH%\Temp\
+  TempLocation=%COMMANDER_PATH%\Temp\
 
 The interface translations are built into the plugin; a sample comes
 in the archive as mediares_ui.lng (UTF-8). Put this file next to the

@@ -92,7 +92,7 @@ unsafe fn set_clipboard(format: u32, memory: HGLOBAL) -> bool {
 
 /// Where Ctrl+C keeps pictures that exist only in memory, so they can be pasted as files.
 fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("Mediares")
+    mediares_core::config::temp_dir()
 }
 
 const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
