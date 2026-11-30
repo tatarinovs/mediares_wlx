@@ -22,7 +22,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetDlgItem, MessageBoxW, PostMessageW, PostThreadMessageW,
+    DefWindowProcW, GetDlgItem, MessageBoxW, MoveWindow, PostMessageW, PostThreadMessageW,
     SetDlgItemTextW, ShowWindow, BS_DEFPUSHBUTTON, DC_HASDEFID, DM_GETDEFID,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL, IDOK, IDYES, MB_DEFBUTTON2,
     MB_ICONWARNING, MB_YESNO, SW_HIDE, SW_SHOWNA, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WS_BORDER,
@@ -284,14 +284,30 @@ unsafe fn show_metadata(hwnd: HWND, data: &Data) {
     let formatted = format_details(&data.path, &metadata.details);
     *data.text.borrow_mut() = formatted.clone();
     let _ = SetDlgItemTextW(hwnd, IDC_EXIF_TEXT as i32, &HSTRING::from(formatted));
-    for (id, visible) in [
-        (IDC_OPEN_MAP, place.is_some()),
-        (IDC_COPY, true),
-        (IDC_CLEAR, jpeg),
+    layout_action_buttons(hwnd, place.is_some(), true, jpeg);
+}
+
+unsafe fn layout_action_buttons(hwnd: HWND, show_map: bool, show_copy: bool, show_clear: bool) {
+    let mut x = 15;
+    for (id, width, visible) in [
+        (IDC_OPEN_MAP, 120, show_map),
+        (IDC_COPY, 105, show_copy),
+        (IDC_CLEAR, 140, show_clear),
     ] {
-        if visible {
-            if let Ok(button) = GetDlgItem(Some(hwnd), id) {
+        if let Ok(button) = GetDlgItem(Some(hwnd), id) {
+            if visible {
+                let _ = MoveWindow(
+                    button,
+                    dialog::px(hwnd, x),
+                    dialog::px(hwnd, 360),
+                    dialog::px(hwnd, width),
+                    dialog::px(hwnd, 28),
+                    true,
+                );
                 let _ = ShowWindow(button, SW_SHOWNA);
+                x += width + 10;
+            } else {
+                let _ = ShowWindow(button, SW_HIDE);
             }
         }
     }
@@ -339,9 +355,7 @@ unsafe fn clear(dlg: HWND, data: &Data) {
     );
     *data.text.borrow_mut() = formatted.clone();
     let _ = SetDlgItemTextW(dlg, IDC_EXIF_TEXT as i32, &HSTRING::from(formatted));
-    if let Ok(map) = GetDlgItem(Some(dlg), IDC_OPEN_MAP) {
-        let _ = ShowWindow(map, SW_HIDE);
-    }
+    layout_action_buttons(dlg, false, true, true);
     if let Ok(button) = GetDlgItem(Some(dlg), IDC_CLEAR) {
         // Focus leaves the button before it is disabled, or keyboard navigation gets stuck.
         if let Ok(close) = GetDlgItem(Some(dlg), IDOK.0) {
