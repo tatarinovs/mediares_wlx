@@ -745,6 +745,49 @@ impl MediaView {
         t.play();
     }
 
+    /// Seeks to 0:00 without forcing play/pause state.
+    pub unsafe fn seek_start(&mut self) {
+        if let Content::Video(v) = &mut self.content {
+            v.cancel_key_seek();
+        }
+        self.transport().seek(0.0, false);
+        self.show_status("0:00".to_string());
+        self.invalidate_bar();
+    }
+
+    pub unsafe fn rotate_video(&mut self, clockwise: bool) {
+        let Content::Video(v) = &mut self.content else {
+            return;
+        };
+        if let Some(angle) = v.rotate_video(clockwise) {
+            self.show_status(format!("{}: {}°", tr("Rotation"), angle));
+        }
+    }
+
+    pub unsafe fn cycle_subtitle_track(&mut self) {
+        let Content::Video(v) = &mut self.content else {
+            return;
+        };
+        let text = v
+            .cycle_subtitle_track()
+            .unwrap_or_else(|| tr("This file has no subtitle tracks").to_string());
+        self.show_status(text);
+    }
+
+    pub unsafe fn jump_chapter(&mut self, forward: bool) {
+        let Content::Video(v) = &mut self.content else {
+            return;
+        };
+        if v.chapters().is_empty() {
+            self.show_status(tr("This file has no chapters").to_string());
+            return;
+        }
+        if let Some(label) = v.jump_chapter(forward) {
+            self.show_status(label);
+            self.invalidate_bar();
+        }
+    }
+
     /// ±`step` s (Left / Right).
     pub unsafe fn seek_by(&mut self, forward: bool, step: f64) {
         let now = Instant::now();

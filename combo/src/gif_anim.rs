@@ -11,6 +11,7 @@ use std::time::Instant;
 use mediares_core::exif::ExifInfo;
 use mediares_core::image::codecs::gif::GifDecoder;
 use mediares_core::image::codecs::png::PngDecoder;
+use mediares_core::image::codecs::webp::WebPDecoder;
 use mediares_core::image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, Limits, RgbaImage};
 use mediares_core::image_decode::{apply_exif_orientation, MAX_DIMENSION};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -84,12 +85,14 @@ pub struct GifAnimation {
     started_at: Instant,
     first_frame_scheduled: bool,
     timer_armed: bool,
+    paused: bool,
     mode: Mode,
 }
 
 #[derive(Clone)]
 struct DecodeParams {
     background: u32,
+    checkerboard: bool,
     orientation: u16,
     exif: Option<ExifInfo>,
     max_cached_bytes: usize,
@@ -100,6 +103,7 @@ impl GifAnimation {
         hwnd: HWND,
         path: &Path,
         background: u32,
+        checkerboard: bool,
         orientation: u16,
         exif: Option<ExifInfo>,
     ) -> Self {
@@ -108,6 +112,7 @@ impl GifAnimation {
             path,
             DecodeParams {
                 background,
+                checkerboard,
                 orientation,
                 exif,
                 max_cached_bytes: MAX_CACHED_BYTES,
@@ -162,8 +167,67 @@ impl GifAnimation {
             started_at: Instant::now(),
             first_frame_scheduled: false,
             timer_armed: false,
+            paused: false,
             mode: Mode::Caching,
         }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn frame_info(&self) -> Option<(usize, usize)> {
+        if !self.first_frame_scheduled {
+            return None;
+        }
+        match self.mode {
+            Mode::Cached => Some((self.current + 1, self.frames.len())),
+            Mode::Caching | Mode::Streaming => Some((self.current + 1, 0)),
+        }
+    }
+
+    pub fn toggle_pause(&mut self) -> bool {
+        self.paused = !self.paused;
+        if self.paused {
+            self.kill_timer();
+        } else if self.first_frame_scheduled {
+            let delay = self
+                .frames
+                .get(self.current)
+                .map_or(20, |f| f.delay_ms);
+            self.arm_timer(delay);
+        }
+        self.paused
+    }
+
+    pub fn step_frame(&mut self, forward: bool) -> AnimAction {
+        self.paused = true;
+        self.kill_timer();
+        if self.mode == Mode::Caching {
+            if let Some(stop) = self.drain_caching() {
+                return stop;
+            }
+        }
+        if matches!(self.mode, Mode::Cached | Mode::Caching) && !self.frames.is_empty() {
+            let len = self.frames.len();
+            self.current = if forward {
+                (self.current + 1) % len
+            } else {
+                (self.current + len - 1) % len
+            };
+            self.first_frame_scheduled = true;
+            return AnimAction::Frame(self.frames[self.current].image.clone());
+        }
+        if self.mode == Mode::Streaming && forward {
+            if let Some(rx) = &self.rx {
+                if let Ok(WorkerMsg::Frame(frame)) = rx.try_recv() {
+                    self.current += 1;
+                    self.first_frame_scheduled = true;
+                    return AnimAction::Frame(frame.image);
+                }
+            }
+        }
+        AnimAction::None
     }
 
     fn arm_timer(&mut self, delay_ms: u32) {
@@ -260,7 +324,7 @@ impl GifAnimation {
             return AnimAction::None;
         }
 
-        if !self.timer_armed {
+        if !self.timer_armed && !self.paused {
             return self.advance();
         }
         if self.mode == Mode::Caching {
@@ -273,6 +337,9 @@ impl GifAnimation {
 
     pub fn on_timer(&mut self) -> AnimAction {
         self.kill_timer();
+        if self.paused {
+            return AnimAction::None;
+        }
         self.advance()
     }
 
@@ -383,7 +450,7 @@ fn wake_ui(hwnd_raw: isize, session: usize, waiting: &AtomicBool) {
 
 fn open_anim_frames(path: &Path) -> Option<Frames<'static>> {
     let mut file = File::open(path).ok()?;
-    let mut magic = [0u8; 8];
+    let mut magic = [0u8; 12];
     file.read_exact(&mut magic).ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
 
@@ -398,7 +465,7 @@ fn open_anim_frames(path: &Path) -> Option<Frames<'static>> {
         limits.max_alloc = Some((MAX_FRAME_BYTES as u64).saturating_mul(3));
         decoder.set_limits(limits).ok()?;
         Some(decoder.into_frames())
-    } else if &magic == b"\x89PNG\r\n\x1a\n" {
+    } else if &magic[..8] == b"\x89PNG\r\n\x1a\n" {
         // ApngDecoder holds `previous` + `current` (2x) and temporarily reserves `raw_frame_size` +
         // RGBA8 `source` (2x) simultaneously inside `mix_next_frame`, plus png internal buffers.
         let mut limits = Limits::default();
@@ -415,6 +482,20 @@ fn open_anim_frames(path: &Path) -> Option<Frames<'static>> {
             return None;
         }
         Some(decoder.apng().ok()?.into_frames())
+    } else if &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
+        let mut decoder = WebPDecoder::new(BufReader::new(file)).ok()?;
+        if !decoder.has_animation() {
+            return None;
+        }
+        let (w, h) = decoder.dimensions();
+        let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION || frame_bytes > MAX_FRAME_BYTES as u64 {
+            return None;
+        }
+        let mut limits = Limits::default();
+        limits.max_alloc = Some((MAX_FRAME_BYTES as u64).saturating_mul(3));
+        decoder.set_limits(limits).ok()?;
+        Some(decoder.into_frames())
     } else {
         None
     }
@@ -425,7 +506,7 @@ fn finish_frame(rgba: RgbaImage, params: &DecodeParams) -> Arc<DecodedImage> {
     if params.orientation != 1 {
         apply_exif_orientation(&mut img, params.orientation);
     }
-    let mut decoded = image_cache::to_bgra(img, params.background, false);
+    let mut decoded = image_cache::to_bgra_ex(img, params.background, params.checkerboard, false);
     decoded.exif = params.exif.clone();
     Arc::new(decoded)
 }
@@ -684,6 +765,7 @@ mod tests {
             &path,
             DecodeParams {
                 background: 0,
+                checkerboard: false,
                 orientation: 1,
                 exif: None,
                 max_cached_bytes: MAX_CACHED_BYTES,
@@ -731,6 +813,7 @@ mod tests {
             &path,
             DecodeParams {
                 background: 0,
+                checkerboard: false,
                 orientation: 1,
                 exif: None,
                 max_cached_bytes: 96,
@@ -768,6 +851,7 @@ mod tests {
             &path,
             DecodeParams {
                 background: 0,
+                checkerboard: false,
                 orientation: 1,
                 exif: None,
                 max_cached_bytes: MAX_CACHED_BYTES,
@@ -812,6 +896,7 @@ mod tests {
             &path,
             DecodeParams {
                 background: 0,
+                checkerboard: false,
                 orientation: 1,
                 exif: None,
                 max_cached_bytes: 96,
@@ -833,6 +918,113 @@ mod tests {
         assert!(seen.iter().any(|px| px == &[255, 0, 0, 255]));
 
         drop(anim);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn write_test_webp(name: &str, colors: &[[u8; 4]], delay_ms: u32) -> PathBuf {
+        use mediares_core::image::codecs::webp::WebPEncoder;
+
+        let dir = std::env::temp_dir().join("mediares_gif_anim_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+
+        let push_chunk = |out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            if body.len() & 1 != 0 {
+                out.push(0);
+            }
+        };
+
+        let mut chunks = Vec::new();
+        // VP8X: flags = animation (0x02), 4x4 canvas (stored as value - 1 = 3).
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = 0x02;
+        vp8x[4..7].copy_from_slice(&3u32.to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&3u32.to_le_bytes()[..3]);
+        push_chunk(&mut chunks, b"VP8X", &vp8x);
+        push_chunk(&mut chunks, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+
+        for &rgba in colors {
+            let img = RgbaImage::from_pixel(4, 4, Rgba(rgba));
+            let mut single = Vec::new();
+            WebPEncoder::new_lossless(&mut single)
+                .write_image(img.as_raw(), 4, 4, ExtendedColorType::Rgba8)
+                .expect("encode webp frame");
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(&[0; 6]); // x/2, y/2 = 0
+            anmf.extend_from_slice(&3u32.to_le_bytes()[..3]); // w-1
+            anmf.extend_from_slice(&3u32.to_le_bytes()[..3]); // h-1
+            anmf.extend_from_slice(&delay_ms.to_le_bytes()[..3]);
+            anmf.push(0x02); // blend=none, dispose=none
+            anmf.extend_from_slice(&single[12..]); // inner VP8L chunk
+            push_chunk(&mut chunks, b"ANMF", &anmf);
+        }
+
+        let mut webp = Vec::with_capacity(12 + chunks.len());
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&chunks);
+        std::fs::write(&path, webp).expect("write test webp");
+        path
+    }
+
+    #[test]
+    fn cached_webp_animation_and_pause_stepping() {
+        let colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+        ];
+        let path = write_test_webp("cached.webp", &colors, 500);
+        let mut anim = GifAnimation::start_with_budget(
+            HWND(std::ptr::null_mut()),
+            &path,
+            DecodeParams {
+                background: 0,
+                checkerboard: false,
+                orientation: 1,
+                exif: None,
+                max_cached_bytes: MAX_CACHED_BYTES,
+            },
+        );
+        let session = anim.session;
+
+        let wakeup_deadline = Instant::now() + Duration::from_secs(5);
+        while anim.waiting.load(Ordering::Acquire) {
+            assert!(Instant::now() < wakeup_deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let f0 = wait_for_frame(|| anim.on_frame_ready(session));
+        assert_eq!(&f0.bgra[..4], &[0, 0, 255, 255]); // red in BGRA
+
+        // Wait briefly for caching to complete so step_frame sees all 3 frames.
+        let cache_deadline = Instant::now() + Duration::from_secs(5);
+        while anim.mode == Mode::Caching && Instant::now() < cache_deadline {
+            let _ = anim.drain_caching();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(anim.mode, Mode::Cached);
+
+        assert!(anim.toggle_pause());
+        assert!(matches!(anim.on_timer(), AnimAction::None));
+
+        let AnimAction::Frame(f1) = anim.step_frame(true) else {
+            panic!("expected next frame");
+        };
+        assert_eq!(&f1.bgra[..4], &[0, 255, 0, 255]); // green
+        assert_eq!(anim.frame_info(), Some((2, 3)));
+
+        let AnimAction::Frame(f0_back) = anim.step_frame(false) else {
+            panic!("expected previous frame");
+        };
+        assert_eq!(&f0_back.bgra[..4], &[0, 0, 255, 255]); // red
+        assert_eq!(anim.frame_info(), Some((1, 3)));
+
+        assert!(!anim.toggle_pause());
         let _ = std::fs::remove_file(path);
     }
 }

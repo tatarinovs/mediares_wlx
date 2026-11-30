@@ -36,7 +36,7 @@ fn field(name: &str) -> i32 {
 #[test]
 fn test_supported_fields_enumeration() {
     let fields: Vec<(String, i32)> = (0..).map_while(field_info).collect();
-    assert_eq!(fields.len(), 86);
+    assert_eq!(fields.len(), 91);
     let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
     // Hashes for duplicate search come first.
     assert_eq!(
@@ -55,7 +55,7 @@ fn test_supported_fields_enumeration() {
     assert_eq!(names.last(), Some(&"Plugin_Version"));
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 86, "names are unique");
+    assert_eq!(names.len(), 91, "names are unique");
 
     for (name, kind) in [
         ("Image_dHash", FT_STRINGW),
@@ -76,6 +76,11 @@ fn test_supported_fields_enumeration() {
         ("Audio_Length", FT_TIME),
         ("Audio_Track_Total", FT_NUMERIC_32),
         ("Video_Year", FT_NUMERIC_32),
+        ("Image_Is_Animated", FT_BOOLEAN),
+        ("Image_Pages", FT_NUMERIC_32),
+        ("Video_Subtitle_Streams", FT_NUMERIC_32),
+        ("Video_Subtitle_Lang", FT_STRINGW),
+        ("Audio_Has_Lyrics", FT_BOOLEAN),
     ] {
         assert_eq!(field_info(field(name)).unwrap().1, kind, "{}", name);
     }

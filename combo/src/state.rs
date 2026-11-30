@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer,
 use crate::config::ViewerConfig;
 use crate::gdi::Font;
 use crate::i18n;
-use crate::image_cache::{self, DecodeOptions, DecodedImage, Request, Ticket};
+use crate::image_cache::{self, DecodeOptions, DecodedImage, Request, Ticket, ViewTransform};
 use crate::media_view::MediaView;
 use crate::overlay::Fullscreen;
 use crate::playlist::{self, EndAction};
@@ -26,6 +26,8 @@ use crate::shortcut::MediaEntry;
 
 pub const IMAGE_LOADING_TIMER_ID: usize = 0x4D58;
 const IMAGE_LOADING_DELAY_MS: u32 = 200;
+pub const TOAST_TIMER_ID: usize = 0x4D5A;
+const TOAST_MS: u32 = 1800;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoomMode {
@@ -79,8 +81,18 @@ pub struct ViewerState {
     pub pages: u32,
     /// Whether `pages` is known: a TIFF's count comes with its first decoded page.
     pages_known: bool,
-    /// Quarter turns clockwise made with R / L (the picture on screen differs from the file).
-    pub quarter_turns: u8,
+    /// View-only rotation and flip made with R / L / H / V (the file is untouched).
+    pub transform: ViewTransform,
+    /// Short-lived status message shown over a photo.
+    pub toast: Option<String>,
+    /// Show RGB/luma histogram overlay on photos.
+    pub show_histogram: bool,
+    /// Cached histogram for the current photo's `DecodedImage::id`.
+    pub histogram: Option<crate::histogram::Histogram>,
+    /// Interactive pixel color picker mode on photos.
+    pub color_picker: bool,
+    /// Last client cursor position while `color_picker` is active.
+    pub picker_cursor: Option<(i32, i32)>,
     /// Present while a video or audio file is shown (then `image` is `None`).
     pub media: Option<MediaView>,
     /// Background frame playback for an animated GIF or APNG.
@@ -155,7 +167,12 @@ impl ViewerState {
             page: 0,
             pages: 1,
             pages_known: true,
-            quarter_turns: 0,
+            transform: ViewTransform::default(),
+            toast: None,
+            show_histogram: false,
+            histogram: None,
+            color_picker: false,
+            picker_cursor: None,
             media: None,
             animation: None,
             zoom: ZoomMode::Fit,
@@ -429,7 +446,7 @@ impl ViewerState {
         self.offset = (0.0, 0.0);
         self.drag = None;
         self.loupe = None;
-        self.quarter_turns = 0;
+        self.transform = ViewTransform::default();
         self.load_media_prepared(prepared);
         self.has_content()
     }
@@ -553,7 +570,9 @@ impl ViewerState {
             && mediares_core::image_decode::is_animated_gif(&self.file_path);
         let is_apng = mediares_core::probe::has_extension(&self.file_path, &["png", "apng"])
             && mediares_core::image_decode::is_animated_png(&self.file_path);
-        if is_gif || is_apng {
+        let is_webp = mediares_core::probe::has_extension(&self.file_path, &["webp"])
+            && mediares_core::image_decode::is_animated_webp(&self.file_path);
+        if is_gif || is_apng || is_webp {
             let exif = self.image.as_ref().and_then(|img| img.exif.clone());
             let orientation = if self.config.auto_rotate_exif {
                 exif.as_ref()
@@ -567,10 +586,46 @@ impl ViewerState {
                 self.hwnd,
                 &self.file_path,
                 self.config.photo_background,
+                self.config.checkerboard,
                 orientation,
                 exif,
             ));
         }
+    }
+
+    pub fn is_anim_paused(&self) -> bool {
+        self.animation.as_ref().is_some_and(|a| a.is_paused())
+    }
+
+    pub fn toggle_anim_pause(&mut self) -> Option<bool> {
+        self.animation.as_mut().map(|a| a.toggle_pause())
+    }
+
+    pub fn step_anim_frame(&mut self, forward: bool) -> Option<(usize, usize)> {
+        let mut anim = self.animation.take()?;
+        let action = anim.step_frame(forward);
+        let info = anim.frame_info();
+        self.animation = Some(anim);
+        if self.apply_anim_action(action) {
+            info
+        } else {
+            None
+        }
+    }
+
+    pub unsafe fn show_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(text.into());
+        if !self.hwnd.is_invalid() {
+            SetTimer(Some(self.hwnd), TOAST_TIMER_ID, TOAST_MS, None);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub unsafe fn clear_toast(&mut self) -> bool {
+        if !self.hwnd.is_invalid() {
+            let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
+        }
+        self.toast.take().is_some()
     }
 
     pub fn on_gif_frame(&mut self, session: usize) -> bool {
@@ -594,7 +649,7 @@ impl ViewerState {
     fn apply_anim_action(&mut self, action: crate::gif_anim::AnimAction) -> bool {
         match action {
             crate::gif_anim::AnimAction::Frame(img) => {
-                self.image = Some(turned(img, self.quarter_turns));
+                self.image = Some(self.transform.apply_decoded(img));
                 self.whole = None;
                 self.whole_upright = None;
                 self.whole_pending = None;
@@ -687,12 +742,16 @@ impl ViewerState {
 
     /// The whole picture turned like the one on screen, if it has arrived; drawn when zoomed in
     /// beyond the fitted copy's own pixels.
+    pub fn whole_cached(&self) -> Option<&DecodedImage> {
+        self.whole.as_deref()
+    }
+
     pub fn whole_turned(&mut self) -> Option<Arc<DecodedImage>> {
         // Called only when the requested zoom needs more pixels than the screen-sized copy.
         self.request_whole();
         if self.whole.is_none() {
             let upright = self.whole_upright.clone()?;
-            self.whole = Some(turned(upright, self.quarter_turns));
+            self.whole = Some(self.transform.apply_decoded(upright));
         }
         self.whole.clone()
     }
@@ -827,6 +886,23 @@ impl ViewerState {
         }
     }
 
+    /// Moves to the first or last file in the directory matching the active group.
+    pub fn navigate_edge(&mut self, first: bool) -> bool {
+        let group = self.active_group();
+        let matches = |e: &MediaEntry| group.is_none_or(|g| e.group() == Some(g));
+        let idx = if first {
+            self.dir_files.iter().position(matches)
+        } else {
+            self.dir_files.iter().rposition(matches)
+        };
+        let Some(idx) = idx.filter(|&i| i != self.current_idx) else {
+            return false;
+        };
+        self.forward = !first;
+        self.go_to(idx);
+        true
+    }
+
     /// Moves to the next/previous file in the directory (wrapping around).
     pub fn navigate(&mut self, forward: bool) -> bool {
         let group = self.active_group();
@@ -950,6 +1026,7 @@ impl ViewerState {
         DecodeOptions {
             auto_rotate: self.config.auto_rotate_exif,
             background: self.config.photo_background,
+            checkerboard: self.config.checkerboard,
             fit: screen_size(self.hwnd),
             page: self.page,
         }
@@ -961,7 +1038,23 @@ impl ViewerState {
         self.image = Some(Arc::new(image_cache::rotated(img, clockwise)));
         // Turned again when needed (zooming in, printing...).
         self.whole = None;
-        self.quarter_turns = (self.quarter_turns + if clockwise { 1 } else { 3 }) % 4;
+        self.transform.rotate(clockwise);
+        self.zoom = ZoomMode::Fit;
+        self.loupe = None;
+        self.drag = None;
+        true
+    }
+
+    /// Flips the photo on screen horizontally or vertically (for viewing only; the file is untouched).
+    pub fn flip(&mut self, horizontal: bool) -> bool {
+        let Some(img) = &self.image else { return false };
+        self.image = Some(Arc::new(image_cache::flipped(img, horizontal)));
+        self.whole = None;
+        if horizontal {
+            self.transform.flip_horizontal();
+        } else {
+            self.transform.flip_vertical();
+        }
         self.zoom = ZoomMode::Fit;
         self.loupe = None;
         self.drag = None;
@@ -1043,6 +1136,8 @@ impl ViewerState {
         if kind.is_playable() {
             self.compare = None;
             self.previous = None;
+            self.color_picker = false;
+            self.picker_cursor = None;
             // The player is reused when going from one file of the same kind to the next.
             let options = self.open_options();
             self.media = unsafe {
@@ -1234,15 +1329,6 @@ pub enum Arrived {
     Whole,
 }
 
-/// `img` turned by `quarter_turns` clockwise.
-fn turned(img: Arc<DecodedImage>, quarter_turns: u8) -> Arc<DecodedImage> {
-    match quarter_turns % 4 {
-        0 => img,
-        3 => Arc::new(image_cache::rotated(&img, false)),
-        n => (0..n).fold(img, |img, _| Arc::new(image_cache::rotated(&img, true))),
-    }
-}
-
 /// The resolution of the monitor showing `hwnd`, in physical pixels.
 fn screen_size(hwnd: HWND) -> Option<(u32, u32)> {
     unsafe {
@@ -1277,6 +1363,9 @@ impl Drop for ViewerState {
     fn drop(&mut self) {
         if self.fullscreen.is_some() {
             unsafe { crate::fullscreen::set_lister_transitions(self.lister, true) };
+        }
+        unsafe {
+            let _ = self.clear_toast();
         }
         // Stop playback before the surface window goes away.
         self.overlay = None;

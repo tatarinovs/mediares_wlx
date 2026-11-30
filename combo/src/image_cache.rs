@@ -58,6 +58,8 @@ pub struct DecodeOptions {
     pub auto_rotate: bool,
     /// COLORREF that transparency is flattened onto.
     pub background: u32,
+    /// Composite alpha transparency onto a checkerboard instead of `background`.
+    pub checkerboard: bool,
     /// Width and height to fit for display, or the whole picture if absent.
     pub fit: Option<(u32, u32)>,
     /// Page of a multi-page file, from 0.
@@ -555,7 +557,12 @@ pub(crate) fn decode(
         exif,
         full,
         pages: page_count(path, kind),
-        ..to_bgra(img, options.background, kind == MediaType::RawImage)
+        ..to_bgra_ex(
+            img,
+            options.background,
+            options.checkerboard,
+            kind == MediaType::RawImage,
+        )
     })
 }
 
@@ -584,6 +591,16 @@ pub fn decode_picture(bytes: &[u8]) -> Option<DecodedImage> {
 
 /// Converts to BGRA in place, compositing alpha over the COLORREF `background`.
 pub fn to_bgra(img: DynamicImage, background: u32, is_preview: bool) -> DecodedImage {
+    to_bgra_ex(img, background, false, is_preview)
+}
+
+/// Converts to BGRA in place, compositing alpha over either a checkerboard or `background`.
+pub fn to_bgra_ex(
+    img: DynamicImage,
+    background: u32,
+    checkerboard: bool,
+    is_preview: bool,
+) -> DecodedImage {
     let has_alpha = img.color().has_alpha();
     let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
@@ -591,6 +608,32 @@ pub fn to_bgra(img: DynamicImage, background: u32, is_preview: bool) -> DecodedI
     if !has_alpha {
         for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
+        }
+    } else if checkerboard && width > 0 && height > 0 {
+        let cell = if width.min(height) <= 32 {
+            2
+        } else if width.min(height) <= 128 {
+            4
+        } else {
+            8
+        };
+        let row_pixels = width as usize;
+        for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = px[3] as u32;
+            let (r, g, b) = if a == 255 {
+                (px[0], px[1], px[2])
+            } else {
+                let x = (idx % row_pixels) as u32;
+                let y = (idx / row_pixels) as u32;
+                let tile = if ((x / cell) ^ (y / cell)) & 1 == 0 {
+                    0xCCu32
+                } else {
+                    0x99u32
+                };
+                let blend = |c: u8| ((c as u32 * a + tile * (255 - a) + 127) / 255) as u8;
+                (blend(px[0]), blend(px[1]), blend(px[2]))
+            };
+            px.copy_from_slice(&[b, g, r, 255]);
         }
     } else {
         let bg = [
@@ -711,6 +754,93 @@ pub fn to_dynamic(img: &DecodedImage) -> Option<DynamicImage> {
         .map(DynamicImage::ImageRgba8)
 }
 
+/// Flips the picture horizontally or vertically.
+pub fn flipped(img: &DecodedImage, horizontal: bool) -> DecodedImage {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut dst = vec![0u8; img.bgra.len()];
+    let row_bytes = w * 4;
+    if horizontal {
+        for y in 0..h {
+            let src_row = &img.bgra[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..w {
+                let s = x * 4;
+                let d = (w - 1 - x) * 4;
+                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+            }
+        }
+    } else {
+        for y in 0..h {
+            let src_row = &img.bgra[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut dst[(h - 1 - y) * row_bytes..(h - y) * row_bytes];
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    DecodedImage {
+        id: DecodedImage::next_id(),
+        width: img.width,
+        height: img.height,
+        full: img.full,
+        bgra: dst,
+        is_preview: img.is_preview,
+        pages: img.pages,
+        exif: img.exif.clone(),
+    }
+}
+
+/// View-only $D_4$ transform: first rotate `quarter_turns` (0..4) clockwise, then flip
+/// horizontally if `flip_h`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewTransform {
+    pub quarter_turns: u8,
+    pub flip_h: bool,
+}
+
+impl ViewTransform {
+    pub fn is_identity(self) -> bool {
+        self.quarter_turns.is_multiple_of(4) && !self.flip_h
+    }
+
+    pub fn rotate(&mut self, clockwise: bool) {
+        let delta = if clockwise != self.flip_h { 1 } else { 3 };
+        self.quarter_turns = (self.quarter_turns + delta) % 4;
+    }
+
+    pub fn flip_horizontal(&mut self) {
+        self.flip_h = !self.flip_h;
+    }
+
+    pub fn flip_vertical(&mut self) {
+        self.quarter_turns = (self.quarter_turns + 2) % 4;
+        self.flip_h = !self.flip_h;
+    }
+
+    pub fn apply_decoded(self, img: std::sync::Arc<DecodedImage>) -> std::sync::Arc<DecodedImage> {
+        let mut out = match self.quarter_turns % 4 {
+            0 => img,
+            3 => std::sync::Arc::new(rotated(&img, false)),
+            n => (0..n).fold(img, |acc, _| std::sync::Arc::new(rotated(&acc, true))),
+        };
+        if self.flip_h {
+            out = std::sync::Arc::new(flipped(&out, true));
+        }
+        out
+    }
+
+    pub fn apply_dynamic(self, mut img: DynamicImage) -> DynamicImage {
+        img = match self.quarter_turns % 4 {
+            1 => img.rotate90(),
+            2 => img.rotate180(),
+            3 => img.rotate270(),
+            _ => img,
+        };
+        if self.flip_h {
+            img = img.fliph();
+        }
+        img
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +926,7 @@ mod tests {
             options: DecodeOptions {
                 auto_rotate: true,
                 background: BACKGROUND,
+                checkerboard: false,
                 fit: None,
                 page: 0,
             },
@@ -818,6 +949,7 @@ mod tests {
         let options = DecodeOptions {
             auto_rotate: true,
             background: BACKGROUND,
+            checkerboard: false,
             fit: None,
             page: 0,
         };
@@ -854,6 +986,7 @@ mod tests {
             options: DecodeOptions {
                 auto_rotate: false,
                 background: 0,
+                checkerboard: false,
                 fit: None,
                 page: 0,
             },
@@ -881,6 +1014,7 @@ mod tests {
         let options = DecodeOptions {
             auto_rotate: true,
             background: BACKGROUND,
+            checkerboard: false,
             fit: Some((1920, 1080)),
             page: 0,
         };
@@ -914,5 +1048,71 @@ mod tests {
         let gone = job("Cargo.toml", options.whole());
         q.whole.push_back(gone);
         assert!(q.next_job().is_none());
+    }
+
+    #[test]
+    fn checkerboard_blends_transparent_pixels_in_tiles() {
+        // 16x16 uses adaptive 2px tiles.
+        let img = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        let out = to_bgra_ex(DynamicImage::ImageRgba8(img), 0, true, false);
+        assert_eq!(&out.bgra[0..4], &[0xCC, 0xCC, 0xCC, 255]); // (0, 0)
+        assert_eq!(&out.bgra[2 * 4..2 * 4 + 4], &[0x99, 0x99, 0x99, 255]); // (2, 0)
+        let row2 = 2 * 16 * 4;
+        assert_eq!(&out.bgra[row2..row2 + 4], &[0x99, 0x99, 0x99, 255]); // (0, 2)
+        assert_eq!(
+            &out.bgra[row2 + 2 * 4..row2 + 2 * 4 + 4],
+            &[0xCC, 0xCC, 0xCC, 255]
+        ); // (2, 2)
+    }
+
+    #[test]
+    fn view_transform_matches_step_by_step_d4_operations() {
+        let base = Arc::new(DecodedImage {
+            id: DecodedImage::next_id(),
+            width: 2,
+            height: 3,
+            full: (2, 3),
+            bgra: vec![
+                1, 0, 0, 255, 2, 0, 0, 255, //
+                3, 0, 0, 255, 4, 0, 0, 255, //
+                5, 0, 0, 255, 6, 0, 0, 255,
+            ],
+            is_preview: false,
+            pages: 1,
+            exif: None,
+        });
+        let ops = ['R', 'L', 'H', 'V'];
+        for &a in &ops {
+            for &b in &ops {
+                for &c in &ops {
+                    let mut direct = base.clone();
+                    let mut tr = ViewTransform::default();
+                    for op in [a, b, c] {
+                        match op {
+                            'R' => {
+                                direct = Arc::new(rotated(&direct, true));
+                                tr.rotate(true);
+                            }
+                            'L' => {
+                                direct = Arc::new(rotated(&direct, false));
+                                tr.rotate(false);
+                            }
+                            'H' => {
+                                direct = Arc::new(flipped(&direct, true));
+                                tr.flip_horizontal();
+                            }
+                            'V' => {
+                                direct = Arc::new(flipped(&direct, false));
+                                tr.flip_vertical();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    let composed = tr.apply_decoded(base.clone());
+                    assert_eq!((composed.width, composed.height), (direct.width, direct.height), "seq {a}{b}{c}");
+                    assert_eq!(composed.bgra, direct.bgra, "seq {a}{b}{c}");
+                }
+            }
+        }
     }
 }

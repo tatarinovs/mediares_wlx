@@ -60,7 +60,14 @@ pub(crate) unsafe fn save_rotation(hwnd: HWND) {
     }
     let owner = dialog::modal_owner(hwnd);
     let path = state.file_path.clone();
-    if state.quarter_turns == 0 {
+    if state.transform.flip_h {
+        file_actions::show_error(
+            owner,
+            tr("Lossless save supports rotation only.\nUse Save as (Ctrl+S) for a flipped photo."),
+        );
+        return;
+    }
+    if state.transform.quarter_turns == 0 {
         file_actions::show_error(owner, tr("Turn the photo with L / R first."));
         return;
     }
@@ -78,7 +85,7 @@ pub(crate) unsafe fn save_rotation(hwnd: HWND) {
     } else {
         1
     };
-    let orientation = mediares_core::orientation::turned(current, state.quarter_turns);
+    let orientation = mediares_core::orientation::turned(current, state.transform.quarter_turns);
     if let Err(e) = mediares_core::orientation::set_jpeg_orientation(&path, orientation) {
         file_actions::show_error(
             owner,
@@ -94,6 +101,7 @@ pub(crate) unsafe fn save_rotation(hwnd: HWND) {
     if auto_rotate {
         // The file now shows upright by itself; the turned picture stays until it is re-read.
         state.reload();
+        state.show_toast(tr("Rotation saved"));
         refresh(state);
     } else {
         file_actions::show_error(
@@ -109,7 +117,7 @@ pub(crate) unsafe fn set_wallpaper(hwnd: HWND) {
     let Some(state) = get_state(hwnd) else { return };
     let path = state.file_path.clone();
     let as_is = state.image.is_some()
-        && state.quarter_turns == 0
+        && state.transform.is_identity()
         && mediares_core::probe::has_extension(&path, &["jpg", "jpeg", "png", "bmp"])
         && read_orientation(&path).is_none_or(|o| o == 1);
     let source = if as_is {
@@ -150,10 +158,11 @@ pub(crate) unsafe fn print(hwnd: HWND, printer: Option<&str>, margins: Option<RE
         options: crate::image_cache::DecodeOptions {
             auto_rotate: state.config.auto_rotate_exif,
             background: state.config.photo_background,
+            checkerboard: state.config.checkerboard,
             fit: None,
             page: state.page,
         },
-        quarter_turns: state.quarter_turns,
+        transform: state.transform,
     });
     crate::print::print(
         dialog::modal_owner(hwnd),

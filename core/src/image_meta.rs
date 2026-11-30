@@ -18,6 +18,8 @@ const MAX_AI_PARAM_BYTES: usize = 4096;
 pub struct ImageExtraMeta {
     pub dpi: Option<u32>,
     pub ai_parameters: Option<String>,
+    pub is_animated: Option<bool>,
+    pub pages: Option<u32>,
 }
 
 pub fn read_image_extra_meta(path: &Path) -> Option<ImageExtraMeta> {
@@ -29,16 +31,30 @@ pub fn read_image_extra_meta(path: &Path) -> Option<ImageExtraMeta> {
     }
     let head = &head[..n];
     if n >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
-        read_png_extra(&mut file)
+        let mut meta = read_png_extra(&mut file)?;
+        meta.is_animated = Some(crate::image_decode::is_animated_png(path));
+        meta.pages = Some(1);
+        Some(meta)
     } else if head[..3] == [0xFF, 0xD8, 0xFF] {
-        read_jpeg_extra(&mut file)
+        let mut meta = read_jpeg_extra(&mut file)?;
+        meta.is_animated = Some(false);
+        meta.pages = Some(1);
+        Some(meta)
     } else if head[..4] == *b"II*\0" || head[..4] == *b"MM\0*" {
+        let kind = crate::probe::probe_file(path);
         Some(ImageExtraMeta {
             dpi: crate::exif::read_tiff_dpi(&mut file).and_then(valid_dpi),
             ai_parameters: None,
+            is_animated: Some(false),
+            pages: Some(crate::image_decode::page_count(path, kind)),
         })
     } else {
-        Some(ImageExtraMeta::default())
+        Some(ImageExtraMeta {
+            dpi: None,
+            ai_parameters: None,
+            is_animated: Some(crate::image_decode::is_animated_image(path)),
+            pages: Some(1),
+        })
     }
 }
 
@@ -181,7 +197,12 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
         .or_else(|| param_desc.filter(|d| ai_software || looks_like_ai_params(d)))
         .or(provenance);
 
-    Some(ImageExtraMeta { dpi, ai_parameters })
+    Some(ImageExtraMeta {
+        dpi,
+        ai_parameters,
+        is_animated: None,
+        pages: None,
+    })
 }
 
 fn latin1_to_string(bytes: &[u8]) -> String {
@@ -325,6 +346,8 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
         ai_parameters: user_comment
             .or(com_text)
             .or_else(|| credentials.ai_source()),
+        is_animated: None,
+        pages: None,
     })
 }
 

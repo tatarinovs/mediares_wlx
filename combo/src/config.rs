@@ -190,6 +190,8 @@ pub struct ViewerConfig {
     pub slideshow_seconds: u32,
     /// COLORREF around photos (and under their transparency).
     pub photo_background: u32,
+    /// Composite alpha transparency onto a checkerboard instead of `photo_background`.
+    pub checkerboard: bool,
     /// Fit mode shows images smaller than the window at 100% instead of enlarging them.
     pub no_upscale: bool,
     /// Enlarged photos and album art are smoothed (bicubic) instead of showing square pixels.
@@ -274,6 +276,7 @@ impl Default for ViewerConfig {
             overlay_autohide: true,
             slideshow_seconds: 4,
             photo_background: crate::image_cache::BACKGROUND,
+            checkerboard: false,
             no_upscale: false,
             smooth_zoom: true,
             keep_zoom: false,
@@ -466,6 +469,7 @@ impl ViewerConfig {
                 as u32,
             photo_background: int("PhotoBackground", d.photo_background as i32) as u32
                 & 0x00FF_FFFF,
+            checkerboard: int("Checkerboard", d.checkerboard as i32) != 0,
             no_upscale: int("NoUpscale", d.no_upscale as i32) != 0,
             smooth_zoom: int("SmoothZoom", d.smooth_zoom as i32) != 0,
             keep_zoom: int("KeepZoom", d.keep_zoom as i32) != 0,
@@ -498,7 +502,7 @@ impl ViewerConfig {
     }
 
     /// The settings as INI key / value pairs.
-    fn entries(&self) -> [(PCWSTR, String); 37] {
+    fn entries(&self) -> [(PCWSTR, String); 38] {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
         [
             (w!("Language"), self.language.to_ini().to_string()),
@@ -517,6 +521,7 @@ impl ViewerConfig {
             (w!("OverlayAutoHide"), flag(self.overlay_autohide)),
             (w!("SlideshowSeconds"), self.slideshow_seconds.to_string()),
             (w!("PhotoBackground"), self.photo_background.to_string()),
+            (w!("Checkerboard"), flag(self.checkerboard)),
             (w!("NoUpscale"), flag(self.no_upscale)),
             (w!("SmoothZoom"), flag(self.smooth_zoom)),
             (w!("KeepZoom"), flag(self.keep_zoom)),
@@ -870,5 +875,32 @@ mod tests {
             ),
             osd_template::DEFAULT_PHOTO
         );
+    }
+
+    #[test]
+    fn checkerboard_defaults_false_and_round_trips() {
+        let default = ViewerConfig::default();
+        assert!(!default.checkerboard);
+
+        let path =
+            std::env::temp_dir().join(format!("mediares_checkerboard_{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let updated = ViewerConfig {
+            checkerboard: true,
+            ..default.clone()
+        };
+        assert!(updated.save_to(&default, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(section.int("Checkerboard", 0), 1);
+
+        let reverted = ViewerConfig {
+            checkerboard: false,
+            ..updated.clone()
+        };
+        assert!(reverted.save_to(&updated, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(section.int("Checkerboard", -1), 0);
     }
 }

@@ -184,7 +184,7 @@ pub(super) unsafe fn build_controls(
     }
 
     let loupe = below(viewing, 7);
-    group(tr("Background, loupe and slideshow"), loupe, 3);
+    group(tr("Background, loupe and slideshow"), loupe, 4);
     let background = row(loupe, 0);
     control(
         w!("STATIC"),
@@ -207,6 +207,14 @@ pub(super) unsafe fn build_controls(
         (FIELD + 145, background - 1, 45, BUTTON_HEIGHT),
         IDC_BACKGROUND_PREVIEW,
     );
+    checkbox(
+        GROUPED,
+        row(loupe, 1),
+        GROUPED_W,
+        tr("Checkerboard background for transparency (T)"),
+        IDC_CHECKERBOARD,
+        cfg.checkerboard,
+    );
     let loupe_labels = ctx
         .loupe_scales
         .iter()
@@ -219,7 +227,7 @@ pub(super) unsafe fn build_controls(
         .unwrap_or(0);
     field(
         GROUPED,
-        row(loupe, 1),
+        row(loupe, 2),
         tr("Loupe zoom (left click):"),
         IDC_LOUPE_SCALE,
         loupe_labels,
@@ -238,7 +246,7 @@ pub(super) unsafe fn build_controls(
         .unwrap_or(0);
     field(
         GROUPED,
-        row(loupe, 2),
+        row(loupe, 3),
         tr("Slideshow interval (F5):"),
         IDC_SLIDESHOW,
         slide_labels,

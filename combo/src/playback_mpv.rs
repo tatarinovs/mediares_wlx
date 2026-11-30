@@ -688,6 +688,10 @@ fn stream_meta(probe: &Props) -> Option<VideoMeta> {
     let audio = audio_tracks.as_mut().and_then(Iterator::next);
     let audio_streams =
         audio_tracks.map(|tracks| tracks.count() as u32 + u32::from(audio.is_some()));
+    let mut sub_tracks = probe.tracks("sub");
+    let sub = sub_tracks.as_mut().and_then(Iterator::next);
+    let subtitle_streams =
+        sub_tracks.map(|tracks| tracks.count() as u32 + u32::from(sub.is_some()));
     if video.is_none() && audio.is_none() {
         return None;
     }
@@ -732,6 +736,11 @@ fn stream_meta(probe: &Props) -> Option<VideoMeta> {
         audio_lang: audio
             .as_ref()
             .and_then(|a| probe.string(&format!("{a}lang")))
+            .filter(|l| !l.eq_ignore_ascii_case("und")),
+        subtitle_streams,
+        subtitle_lang: sub
+            .as_ref()
+            .and_then(|s| probe.string(&format!("{s}lang")))
             .filter(|l| !l.eq_ignore_ascii_case("und")),
     })
 }
@@ -1139,6 +1148,16 @@ impl MpvPlayer {
     pub fn select_subtitle_track(&self, id: Option<i64>) {
         let value = id.map(|id| id.to_string());
         self.set("sid", value.as_deref().unwrap_or("no"));
+    }
+
+    pub fn video_rotation(&self) -> i32 {
+        let raw = self.get_i64("video-params/rotate").unwrap_or(0);
+        raw.rem_euclid(360) as i32
+    }
+
+    pub fn set_video_rotate(&self, angle: Option<i32>) {
+        let value = angle.map(|a| a.rem_euclid(360).to_string());
+        self.set("video-rotate", value.as_deref().unwrap_or("auto"));
     }
 
     /// Selects the audio track with `id`; returns it and the total track count.

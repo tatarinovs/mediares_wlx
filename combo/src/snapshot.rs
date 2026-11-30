@@ -40,6 +40,7 @@ use crate::playback_mpv;
 use crate::transport_bar::format_time;
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 /// Thumbnails of videos show the frame here (the very first ones are often black).
 const THUMBNAIL_AT: f64 = 0.1;
@@ -272,6 +273,31 @@ pub unsafe fn copy_to_clipboard(owner: HWND, img: &DecodedImage, file: Option<&P
     if let Some(sequence) = sequence {
         cleanup_exports(&temp_dir(), file, SystemTime::now(), Some(sequence));
     }
+    ok
+}
+
+/// Puts `text` on the clipboard as `CF_UNICODETEXT`.
+pub unsafe fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let Some(bytes) = wide.len().checked_mul(2) else {
+        return false;
+    };
+    let Some(mem) = global_block(bytes, |dest| unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dest, bytes);
+    }) else {
+        return false;
+    };
+    if OpenClipboard(Some(owner)).is_err() {
+        let _ = GlobalFree(Some(mem));
+        return false;
+    }
+    if EmptyClipboard().is_err() {
+        let _ = CloseClipboard();
+        let _ = GlobalFree(Some(mem));
+        return false;
+    }
+    let ok = set_clipboard(CF_UNICODETEXT, mem);
+    let _ = CloseClipboard();
     ok
 }
 

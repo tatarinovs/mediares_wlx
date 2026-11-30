@@ -58,24 +58,30 @@ Neighbouring photos are loaded in advance, so paging is instant.
   Next photo ............... Space, PgDn, N, mouse wheel
   Previous photo ........... PgUp, Backspace, P
                              (also the mouse side buttons)
+  First / last file ........ Home / End
   Pan / page with arrows ... arrow keys: pan a zoomed-in photo, or page
                              through photos while one fits the window
   TIFF pages ............... → / ← and the mouse wheel (zoomed in:
                              Ctrl+PgDn / Ctrl+PgUp); past the last
                              page — the next file
+  Animation pause / frames . K, , / . (GIF, APNG and animated WebP)
   Zoom in / out ............ + / −, Ctrl+wheel (towards the cursor)
   100% / fit to window ..... Ctrl+1 / Ctrl+0 (fit: also * and / on the
                              numeric keypad)
   200% / 300% .............. Ctrl+2 / Ctrl+3
   Loupe .................... hold the left mouse button on the photo
   Rotate left / right ...... L / R (on screen only, the file is untouched)
+  Flip horiz. / vert. ...... H / V (on screen only, the file is untouched)
   Save rotation to JPEG .... Ctrl+R (no re-encoding)
   Keep the zoom ............ Z (the next photo at the same zoom and spot)
+  Checkerboard background .. T (for transparent areas)
+  Histogram ................ Shift+H (RGB + luminance overlay)
+  Color picker ............. X (click copies #RRGGBB, Esc to exit)
   Compare with this photo .. C (two photos side by side, shared zoom)
   Full screen .............. Enter, F, F11, double click; Esc to leave
   Info line (OSD) .......... O or I
   Slideshow ................ F5
-  EXIF info ................ E
+  File info ................ E (EXIF/DPI/AI for photos, video & audio specs)
   Where it was taken ....... G (OpenStreetMap; photos with GPS)
   Copy image ............... Ctrl+C
   Save as .................. Ctrl+S
@@ -95,16 +101,18 @@ and margins.
 Save as (Ctrl+S) saves the photo as JPEG or PNG. Without quality loss
 where possible: a file already in that format is simply copied, and
 a RAW is saved to JPEG as is, with all shooting details (date, camera,
-lens, exposure, GPS). If the photo was rotated with L / R, the new file
-is saved rotated.
+lens, exposure, GPS). If the photo was rotated or flipped with
+L / R / H / V, the new file is saved transformed.
 
 Save rotation (Ctrl+R) writes the turn made with L / R into the JPEG
 file itself: only the EXIF orientation tag changes, the image is not
 re-encoded.
 
-The EXIF window (E) has "Open on map" and "Clear EXIF" buttons; the
-latter removes the camera details, dates, GPS, XMP and comments from a
-JPEG, keeping the orientation and size; the image is not re-encoded.
+The File info window (E) has a "Copy" button, and for photos also
+"Open on map" and "Clear EXIF"; the latter removes camera details,
+dates, GPS, XMP and comments from a JPEG, keeping orientation and size
+without re-encoding. For video and audio it shows codecs, streams and
+tags.
 
 Copy (Ctrl+C): the image can be pasted both into an editor and into
 a folder as a file.
@@ -159,17 +167,20 @@ The x86_64-v3 variant is faster but needs a CPU no older than Intel
 Haswell / AMD Excavator; if unsure, take x86_64.
 
 The files of the folder (or of an opened .m3u playlist) play one after
-another. Repeat and shuffle are in the right-click menu and in the
-settings. When using libmpv, the video context menu also offers
-subtitle track selection and deinterlace mode (Auto / On / Off).
+another. The Repeat submenu and shuffle are in the right-click menu and
+in the settings. When using libmpv, the video context menu also offers
+subtitle track selection, chapters and deinterlace mode (Auto / On / Off).
 
   Play / pause ............. Space, K, click on the video
   Loupe while paused ....... hold the left mouse button on the video
   Seek ±5 seconds .......... ← / →, click on the progress bar
+  Seek to start (0:00) ..... Home (last file — End)
   Total / remaining time ... click on the time counter on the bar
   Next / previous key frame  ↑ / ↓ (audio: ±1 second)
+  Previous / next chapter .. Shift+← / Shift+→
   Previous / next frame .... , / .
   Slower / faster .......... [ / ]  (normal speed — \)
+  Rotate video (libmpv) .... L / R
   Volume ................... + / −, wheel over the bar, Ctrl+wheel
   Mute ..................... M
   Next / previous file ..... N / P, PgDn / PgUp, Backspace
@@ -180,7 +191,10 @@ subtitle track selection and deinterlace mode (Auto / On / Off).
                              picture; 4x4, set in the settings)
   A-B loop ................. A (start, end, off)
   Audio track .............. B (next one)
-  Lyrics ................... Y (in place of the album art)
+  Subtitles (libmpv) ....... V (next subtitle track)
+  Lyrics ................... Y (embedded or sidecar .lrc/.txt, synced LRC)
+  Save cover as ............ Ctrl+S (audio, when cover art is present)
+  File info ................ E (video, audio streams and tags)
   Copy frame / album art ... Ctrl+C
   Open in editor ........... F4
   Show in folder ........... Ctrl+Enter
@@ -364,6 +378,8 @@ Photos:
   Image_Orientation              Orientation (Text: Landscape/Portrait/Square | Short: H/V/S | Angle | EXIF)
   Image_Bit_Depth                Bits per channel: 8, 16 for 16-bit PNG/TIFF, 10-12 for HDR HEIC/AVIF
   Image_Has_Alpha                Whether there is an alpha channel (PNG, WebP, TIFF...)
+  Image_Is_Animated              Whether the image is animated (GIF, APNG, WebP)
+  Image_Pages                    Number of pages / frames (multipage TIFF or animation)
   Image_Sharpness                Shot sharpness (Laplacian variance): sorting by it finds
                                  blurred and out-of-focus shots of one session (delayed)
   Image_DPI                      Print resolution, DPI (from EXIF, JFIF, or PNG pHYs)
@@ -402,6 +418,8 @@ Video:
   Video_Audio_Sample_Rate_Hz     Audio sample rate, Hz
   Video_Audio_Streams            Number of audio tracks
   Video_Audio_Lang               Language of the first audio track
+  Video_Subtitle_Streams         Number of subtitle tracks
+  Video_Subtitle_Lang            Languages of subtitle tracks
   Video_Summary                  One-line summary of video and audio streams
   Video_Title                    Title
   Video_Artist, Video_Director   Artist, director
@@ -422,6 +440,7 @@ Music:
   Audio_Disc, Audio_Disc_Total   Disc number and total discs
   Audio_Comment                  Comment
   Audio_Has_Cover                Whether there is album art
+  Audio_Has_Lyrics               Whether tags contain lyrics
   Audio_ReplayGain_dB            Track ReplayGain, dB; empty when absent
   Audio_Codec                    Format: MP3, FLAC, AAC...
   Audio_Lossless                 Lossless (FLAC, WAV, ALAC...)

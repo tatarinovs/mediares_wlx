@@ -128,6 +128,8 @@ fields! {
     ImageSharpness, "Image_Sharpness", FT_NUMERIC_32, "", Sharpness, Image;
     ImageDpi, "Image_DPI", FT_NUMERIC_32, "", ImageExtra, Image;
     ImageAiParameters, "Image_AI_Parameters", FT_STRINGW, "", ImageExtra, StandardImage;
+    ImageIsAnimated, "Image_Is_Animated", FT_BOOLEAN, "", ImageExtra, StandardImage;
+    ImagePages, "Image_Pages", FT_NUMERIC_32, "", ImageExtra, Image;
     PhotoMake, "Photo_Make", FT_STRINGW, "", Exif, Image;
     PhotoModel, "Photo_Model", FT_STRINGW, "", Exif, Image;
     PhotoLens, "Photo_Lens", FT_STRINGW, "", Exif, Image;
@@ -161,6 +163,8 @@ fields! {
     VideoAudioSampleRate, "Video_Audio_Sample_Rate_Hz", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioStreams, "Video_Audio_Streams", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioLang, "Video_Audio_Lang", FT_STRINGW, "", VideoMeta, Video;
+    VideoSubtitleStreams, "Video_Subtitle_Streams", FT_NUMERIC_32, "", VideoMeta, Video;
+    VideoSubtitleLang, "Video_Subtitle_Lang", FT_STRINGW, "", VideoMeta, Video;
     VideoSummary, "Video_Summary", FT_STRINGW, "", VideoMeta, Video;
     VideoTitle, "Video_Title", FT_STRINGW, "", VideoTags, Video;
     VideoArtist, "Video_Artist", FT_STRINGW, "", VideoTags, Video;
@@ -185,6 +189,7 @@ fields! {
     AudioDiscTotal, "Audio_Disc_Total", FT_NUMERIC_32, "", Tags, Audio;
     AudioComment, "Audio_Comment", FT_STRINGW, "", Tags, Audio;
     AudioHasCover, "Audio_Has_Cover", FT_BOOLEAN, "", Tags, Audio;
+    AudioHasLyrics, "Audio_Has_Lyrics", FT_BOOLEAN, "", Tags, Audio;
     AudioCodec, "Audio_Codec", FT_STRINGW, "", Tags, Audio;
     AudioLossless, "Audio_Lossless", FT_BOOLEAN, "", Tags, Audio;
     AudioReplayGain, "Audio_ReplayGain_dB", FT_NUMERIC_FLOATING, "", Tags, Audio;
@@ -598,6 +603,8 @@ fn image_extra_value(path: &Path, field: Field) -> Option<Value> {
     match field {
         Field::ImageDpi => extra.dpi.map(int),
         Field::ImageAiParameters => extra.ai_parameters.clone().map(Value::Text),
+        Field::ImageIsAnimated => extra.is_animated.map(Value::Bool),
+        Field::ImagePages => extra.pages.map(int),
         _ => None,
     }
 }
@@ -789,6 +796,15 @@ fn video_meta_value(
             }
             return crate::cache::get_video_meta(path)?
                 .audio_lang
+                .clone()
+                .map(Value::Text);
+        }
+        VideoSubtitleStreams => {
+            return crate::cache::get_video_meta(path)?.subtitle_streams.map(int);
+        }
+        VideoSubtitleLang => {
+            return crate::cache::get_video_meta(path)?
+                .subtitle_lang
                 .clone()
                 .map(Value::Text);
         }
@@ -1075,6 +1091,7 @@ fn tags_value(path: &Path, field: Field) -> Option<Value> {
         AudioChannels => num(tags.channels.map(u32::from)),
         AudioBitDepth => num(tags.bit_depth.map(u32::from)),
         AudioHasCover => Some(Value::Bool(tags.has_cover)),
+        AudioHasLyrics => Some(Value::Bool(tags.has_lyrics)),
         AudioCodec => tags.codec.map(|c| Value::Text(c.into())),
         AudioLossless => tags.lossless.map(Value::Bool),
         AudioComposer => text(&tags.composer),

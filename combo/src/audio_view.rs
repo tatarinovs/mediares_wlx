@@ -118,10 +118,19 @@ struct LyricsBox {
     text_height: i32,
     /// Height the text has inside the box (without the padding).
     room: i32,
+    /// Vertical center of the active synced line relative to the text block top.
+    active_mid_y: Option<i32>,
     /// Scrolled by the wheel: stays put until the next track. Otherwise it follows the playback.
     manual: Option<i32>,
     /// The offset last painted, to repaint only when it moved.
     painted: i32,
+    /// The active synced line index last painted.
+    painted_active: Option<usize>,
+}
+
+enum LyricsData {
+    Plain(String),
+    Synced(Vec<(f64, String)>),
 }
 
 /// Room above and below the text inside its box, at 96 DPI.
@@ -137,6 +146,9 @@ pub struct AudioView {
     /// "MP3", "FLAC"...
     format: String,
     cover: Option<Arc<DecodedImage>>,
+    cover_bytes: Option<Vec<u8>>,
+    lyrics: Option<LyricsData>,
+    has_external_lyrics: bool,
     metadata: Option<MetadataTask>,
     error: Option<String>,
     end_reported: bool,
@@ -169,6 +181,9 @@ impl AudioView {
             file_stem: String::new(),
             format: String::new(),
             cover: None,
+            cover_bytes: None,
+            lyrics: None,
+            has_external_lyrics: false,
             metadata: None,
             error: None,
             end_reported: false,
@@ -220,6 +235,9 @@ impl AudioView {
             AudioTags::default()
         };
         self.cover = None;
+        self.cover_bytes = None;
+        self.lyrics = None;
+        self.has_external_lyrics = false;
         self.metadata = MetadataTask::start(path);
         self.file_stem = path
             .file_stem()
@@ -313,6 +331,16 @@ impl AudioView {
         self.cover.clone()
     }
 
+    pub fn cover_for_save(&self) -> Option<(Option<&[u8]>, Arc<DecodedImage>)> {
+        self.cover
+            .clone()
+            .map(|img| (self.cover_bytes.as_deref(), img))
+    }
+
+    pub fn has_external_lyrics(&self) -> bool {
+        self.has_external_lyrics
+    }
+
     /// "Artist — Title" for the window caption, if tagged.
     pub fn display_title(&self) -> Option<String> {
         self.tags.display_title()
@@ -320,12 +348,17 @@ impl AudioView {
 
     /// `WM_TIMER` with [`PROGRESS_TIMER_ID`].
     pub fn on_tick(&mut self) -> EventEffect {
-        if let Some((mut tags, cover)) = self.metadata.as_ref().and_then(MetadataTask::take) {
+        if let Some((mut tags, cover, cover_bytes, lyrics, has_external_lyrics)) =
+            self.metadata.as_ref().and_then(MetadataTask::take)
+        {
             if let Backend::Mpv(player) = &self.backend {
                 player.fill_tags(&mut tags);
             }
             self.tags = tags;
             self.cover = cover;
+            self.cover_bytes = cover_bytes;
+            self.lyrics = lyrics;
+            self.has_external_lyrics = has_external_lyrics;
             self.metadata = None;
             self.apply_replay_gain();
             return EventEffect::Relayout;
@@ -456,7 +489,7 @@ impl AudioView {
         let (art, text_rect, align) = if wide {
             let side = h.min(w * 2 / 5);
             // Lines of a song text want more width than a square gives.
-            let width = if self.shown_lyrics().is_some() {
+            let width = if self.has_shown_lyrics() {
                 side.max(w / 2)
             } else {
                 side
@@ -503,10 +536,9 @@ impl AudioView {
             )
         };
 
-        let lyrics = self.shown_lyrics().map(str::to_owned);
         self.lyrics_box.rect = RECT::default();
-        if let (Some(lyrics), true) = (&lyrics, art.right > art.left) {
-            self.paint_lyrics(dc, art, lyrics, lyrics_font, s(LYRICS_PADDING));
+        if self.has_shown_lyrics() && art.right > art.left {
+            self.paint_lyrics(dc, art, lyrics_font, s(LYRICS_PADDING), s(6.0));
         } else if art.right > art.left {
             match &cover {
                 Some(img) => draw_fitted(dc, img, art, smooth),
@@ -559,7 +591,7 @@ impl AudioView {
             .collect::<Vec<_>>()
             .join(" · ");
         lines.push((format, LineKind::Small));
-        if t.lyrics.is_some() {
+        if self.lyrics.is_some() {
             let hint = if self.show_lyrics {
                 tr("Album art: Y")
             } else {
@@ -570,22 +602,36 @@ impl AudioView {
         lines
     }
 
-    /// Y: the song text in place of the album art and back. False if the tags hold no text.
+    /// Y: the song text in place of the album art and back. False if no embedded or sidecar lyrics.
     pub fn toggle_lyrics(&mut self) -> bool {
-        if self.tags.lyrics.is_none() {
+        if self.lyrics.is_none() {
             return false;
         }
         self.show_lyrics = !self.show_lyrics;
         true
     }
 
-    /// The song text, while it is shown in place of the album art.
-    fn shown_lyrics(&self) -> Option<&str> {
-        self.tags.lyrics.as_deref().filter(|_| self.show_lyrics)
+    fn has_shown_lyrics(&self) -> bool {
+        self.show_lyrics && self.lyrics.is_some()
+    }
+
+    fn active_lrc_index(&self) -> Option<usize> {
+        let LyricsData::Synced(lines) = self.lyrics.as_ref()? else {
+            return None;
+        };
+        let pos = self.transport().position();
+        lines.iter().rposition(|(t, _)| *t <= pos)
     }
 
     /// The text box in the art's square `art`; scrolled to the playback position (or the wheel's).
-    unsafe fn paint_lyrics(&mut self, dc: HDC, art: RECT, lyrics: &str, font: HFONT, pad: i32) {
+    unsafe fn paint_lyrics(
+        &mut self,
+        dc: HDC,
+        art: RECT,
+        font: HFONT,
+        pad: i32,
+        line_gap: i32,
+    ) {
         fill(dc, art, PLACEHOLDER);
         let inner = RECT {
             left: art.left + pad,
@@ -597,35 +643,108 @@ impl AudioView {
             return;
         }
         let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_EXPANDTABS;
-        let mut wide: Vec<u16> = lyrics.encode_utf16().collect();
-        let mut measured = inner;
-        let old = SelectObject(dc, font.into());
-        DrawTextW(dc, &mut wide, &mut measured, flags | DT_CALCRECT);
-        SelectObject(dc, old);
-        let text_height = measured.bottom - measured.top;
         let room = inner.bottom - inner.top;
 
-        let lb = &mut self.lyrics_box;
-        lb.rect = art;
-        lb.text_height = text_height;
-        lb.room = room;
-        let offset = self.lyrics_offset();
-        self.lyrics_box.painted = offset;
-        // Short texts sit in the middle of the box.
-        let top = if text_height < room {
-            inner.top + (room - text_height) / 2
-        } else {
-            inner.top - offset
-        };
-        let r = RECT {
-            top,
-            bottom: top + text_height,
-            ..inner
-        };
-        let saved = SaveDC(dc);
-        IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
-        gdi::text(dc, r, lyrics, Some(font), TEXT_COLOR, flags);
-        let _ = RestoreDC(dc, saved);
+        match &self.lyrics {
+            Some(LyricsData::Plain(lyrics)) => {
+                let mut wide: Vec<u16> = lyrics.encode_utf16().collect();
+                let mut measured = inner;
+                let old = SelectObject(dc, font.into());
+                DrawTextW(dc, &mut wide, &mut measured, flags | DT_CALCRECT);
+                SelectObject(dc, old);
+                let text_height = measured.bottom - measured.top;
+
+                let lb = &mut self.lyrics_box;
+                lb.rect = art;
+                lb.text_height = text_height;
+                lb.room = room;
+                lb.active_mid_y = None;
+                lb.painted_active = None;
+                let offset = self.lyrics_offset();
+                self.lyrics_box.painted = offset;
+                let top = if text_height < room {
+                    inner.top + (room - text_height) / 2
+                } else {
+                    inner.top - offset
+                };
+                let r = RECT {
+                    top,
+                    bottom: top + text_height,
+                    ..inner
+                };
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+                gdi::text(dc, r, lyrics, Some(font), TEXT_COLOR, flags);
+                let _ = RestoreDC(dc, saved);
+            }
+            Some(LyricsData::Synced(lines)) => {
+                let active = self.active_lrc_index();
+                let old = SelectObject(dc, font.into());
+                let mut blank_wide: Vec<u16> = " ".encode_utf16().collect();
+                let mut blank_rc = inner;
+                DrawTextW(dc, &mut blank_wide, &mut blank_rc, flags | DT_CALCRECT);
+                let blank_h = (blank_rc.bottom - blank_rc.top).max(12);
+
+                let mut heights = Vec::with_capacity(lines.len());
+                let mut total_h = 0i32;
+                let mut active_mid_y = None;
+                for (i, (_, line)) in lines.iter().enumerate() {
+                    let h = if line.trim().is_empty() {
+                        blank_h
+                    } else {
+                        let mut wide: Vec<u16> = line.encode_utf16().collect();
+                        let mut measured = inner;
+                        DrawTextW(dc, &mut wide, &mut measured, flags | DT_CALCRECT);
+                        (measured.bottom - measured.top).max(blank_h)
+                    };
+                    if active == Some(i) {
+                        active_mid_y = Some(total_h + h / 2);
+                    }
+                    heights.push(h);
+                    total_h += h;
+                    if i + 1 < lines.len() {
+                        total_h += line_gap;
+                    }
+                }
+                SelectObject(dc, old);
+
+                let lines_owned: Vec<String> = lines.iter().map(|(_, s)| s.clone()).collect();
+                let lb = &mut self.lyrics_box;
+                lb.rect = art;
+                lb.text_height = total_h;
+                lb.room = room;
+                lb.active_mid_y = active_mid_y;
+                lb.painted_active = active;
+                let offset = self.lyrics_offset();
+                self.lyrics_box.painted = offset;
+
+                let mut y = if total_h < room {
+                    inner.top + (room - total_h) / 2
+                } else {
+                    inner.top - offset
+                };
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+                for (i, (line, h)) in lines_owned.iter().zip(heights).enumerate() {
+                    if !line.trim().is_empty() && y + h > inner.top && y < inner.bottom {
+                        let color = if active == Some(i) {
+                            TITLE_COLOR
+                        } else {
+                            DIM_COLOR
+                        };
+                        let r = RECT {
+                            top: y,
+                            bottom: y + h,
+                            ..inner
+                        };
+                        gdi::text(dc, r, line, Some(font), color, flags);
+                    }
+                    y += h + line_gap;
+                }
+                let _ = RestoreDC(dc, saved);
+            }
+            None => {}
+        }
     }
 
     /// How far the text can scroll: its height beyond the box.
@@ -640,9 +759,15 @@ impl AudioView {
         if let Some(manual) = self.lyrics_box.manual {
             return manual.clamp(0, limit);
         }
+        if limit == 0 {
+            return 0;
+        }
+        if let Some(mid_y) = self.lyrics_box.active_mid_y {
+            return (mid_y - self.lyrics_box.room / 2).clamp(0, limit);
+        }
         let transport = self.transport();
         let duration = transport.duration().max(self.known_duration());
-        if limit == 0 || duration <= 0.0 {
+        if duration <= 0.0 {
             return 0;
         }
         // The first screen stays for the intro, the last one for the outro.
@@ -651,13 +776,15 @@ impl AudioView {
         (f64::from(limit) * progress).round() as i32
     }
 
-    /// Repaints the text box once the playback has moved the text by a pixel.
+    /// Repaints the text box once the playback has moved the text by a pixel or changed active line.
     fn follow_playback(&self) {
         let lb = &self.lyrics_box;
-        if lb.rect.right <= lb.rect.left || lb.manual.is_some() {
+        if lb.rect.right <= lb.rect.left {
             return;
         }
-        if self.lyrics_offset() != lb.painted {
+        let active_changed = self.active_lrc_index() != lb.painted_active;
+        let offset_changed = lb.manual.is_none() && self.lyrics_offset() != lb.painted;
+        if active_changed || offset_changed {
             unsafe {
                 let _ = InvalidateRect(Some(self.viewer), Some(&lb.rect), false);
             }
@@ -683,7 +810,13 @@ impl AudioView {
     }
 }
 
-type Metadata = (AudioTags, Option<Arc<DecodedImage>>);
+type Metadata = (
+    AudioTags,
+    Option<Arc<DecodedImage>>,
+    Option<Vec<u8>>,
+    Option<LyricsData>,
+    bool,
+);
 struct MetadataTask(Arc<Mutex<Option<Metadata>>>);
 
 impl MetadataTask {
@@ -699,14 +832,27 @@ impl MetadataTask {
                 }
                 let _com = mediares_core::mf_init::ComScope::new();
                 let mut tags = read_tags(&path, true).unwrap_or_default();
-                let cover = tags
-                    .cover
-                    .take()
-                    .and_then(|bytes| image_cache::decode_picture(&bytes))
+                let cover_bytes = tags.cover.take();
+                let cover = cover_bytes
+                    .as_deref()
+                    .and_then(image_cache::decode_picture)
                     .map(Arc::new)
                     .or_else(|| folder_cover(&path));
+                let embedded = tags.lyrics.clone();
+                let (raw_lyrics, has_external_lyrics) = match embedded {
+                    Some(text) => (Some(text), false),
+                    None => match load_sidecar_lyrics(&path) {
+                        Some(text) => (Some(text), true),
+                        None => (None, false),
+                    },
+                };
+                let lyrics = raw_lyrics.map(|text| match parse_lrc(&text) {
+                    Some(synced) => LyricsData::Synced(synced),
+                    None => LyricsData::Plain(text),
+                });
                 if let Some(result) = weak.upgrade() {
-                    *result.lock().unwrap_or_else(|e| e.into_inner()) = Some((tags, cover));
+                    *result.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((tags, cover, cover_bytes, lyrics, has_external_lyrics));
                 }
             })
             .ok()?;
@@ -716,6 +862,133 @@ impl MetadataTask {
     fn take(&self) -> Option<Metadata> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+}
+
+fn load_sidecar_lyrics(track: &Path) -> Option<String> {
+    const MAX_LYRICS_BYTES: u64 = 256 * 1024;
+    let dir = track.parent()?;
+    let stem = track.file_stem()?.to_string_lossy();
+    for ext in ["lrc", "txt"] {
+        let candidate = dir.join(format!("{stem}.{ext}"));
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LYRICS_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if let Some(text) = decode_lyrics_bytes(&bytes) {
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn decode_lyrics_bytes(bytes: &[u8]) -> Option<String> {
+    let text = if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        match std::str::from_utf8(body) {
+            Ok(s) => s.to_owned(),
+            Err(_) => mediares_core::ffi::ansi_to_os_string(body)?
+                .to_string_lossy()
+                .into_owned(),
+        }
+    };
+    Some(text.trim().replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
+    let (mins, rest) = tag.split_once(':')?;
+    if mins.is_empty() || !mins.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let m: f64 = mins.parse().ok()?;
+    let (secs, frac) = match rest.split_once(['.', ':']) {
+        Some((s, f)) => (s, Some(f)),
+        None => (rest, None),
+    };
+    if secs.is_empty() || secs.len() > 2 || !secs.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let s: f64 = secs.parse().ok()?;
+    if s >= 60.0 {
+        return None;
+    }
+    let f_sec = match frac {
+        Some(f) if !f.is_empty() && f.len() <= 3 && f.chars().all(|c| c.is_ascii_digit()) => {
+            let val: f64 = f.parse().ok()?;
+            val / 10f64.powi(f.len() as i32)
+        }
+        Some(_) => return None,
+        None => 0.0,
+    };
+    Some(m * 60.0 + s + f_sec)
+}
+
+fn parse_lrc(text: &str) -> Option<Vec<(f64, String)>> {
+    let mut offset_sec = 0.0f64;
+    let mut raw_lines: Vec<(f64, String)> = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim();
+        let mut timestamps = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some((tag, after_close)) = after_open.split_once(']') else {
+                break;
+            };
+            if let Some(t) = parse_lrc_timestamp(tag.trim()) {
+                timestamps.push(t);
+                rest = after_close;
+            } else if timestamps.is_empty() {
+                if let Some((k, v)) = tag.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("offset") {
+                        if let Ok(ms) = v.trim().parse::<f64>() {
+                            if ms.is_finite() {
+                                offset_sec = ms / 1000.0;
+                            }
+                        }
+                    }
+                }
+                rest = after_close.trim();
+                break;
+            } else {
+                break;
+            }
+        }
+        if !timestamps.is_empty() {
+            let lyric = rest.trim().to_string();
+            for t in timestamps {
+                raw_lines.push((t, lyric.clone()));
+            }
+        }
+    }
+    if raw_lines.len() < 2 {
+        return None;
+    }
+    for (t, _) in &mut raw_lines {
+        *t = (*t - offset_sec).max(0.0);
+    }
+    raw_lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(raw_lines)
 }
 
 impl Drop for AudioView {
@@ -755,6 +1028,7 @@ pub fn folder_cover(track: &Path) -> Option<Arc<DecodedImage>> {
         DecodeOptions {
             auto_rotate: false,
             background: BACKGROUND,
+            checkerboard: false,
             // Scans of several thousand pixels are reduced while decoding, like embedded art.
             fit: Some((image_cache::PICTURE_SIDE, image_cache::PICTURE_SIDE)),
             page: 0,
@@ -812,5 +1086,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_line(&t), "48 кГц");
+    }
+
+    #[test]
+    fn parses_lrc_with_multi_timestamps_and_offset() {
+        let lrc = "\
+[ar:Artist]\n\
+[ti:Song]\n\
+[offset:500]\n\
+[00:10.50][00:30.00]Chorus line\n\
+[00:05.00]Verse one\n";
+        let lines = parse_lrc(lrc).expect("parsed as synced");
+        assert_eq!(lines.len(), 3);
+        assert!((lines[0].0 - 4.5).abs() < 1e-6);
+        assert_eq!(lines[0].1, "Verse one");
+        assert!((lines[1].0 - 10.0).abs() < 1e-6);
+        assert_eq!(lines[1].1, "Chorus line");
+        assert!((lines[2].0 - 29.5).abs() < 1e-6);
+        assert_eq!(lines[2].1, "Chorus line");
+
+        assert!(parse_lrc("Just plain lyrics\nWithout timestamps").is_none());
     }
 }

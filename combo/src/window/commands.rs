@@ -25,12 +25,15 @@ commands! {
     ShowSettings,
     Next,
     Previous,
+    FirstFile,
+    LastFile,
     ZoomIn,
     ZoomOut,
     ZoomActualSize,
     ZoomFit,
     TogglePlay,
     ToggleMute,
+    SeekStart,
     SeekBack,
     SeekForward,
     KeyframeBack,
@@ -49,6 +52,14 @@ commands! {
     ToggleSlideshow,
     RotateLeft,
     RotateRight,
+    FlipHorizontal,
+    FlipVertical,
+    ToggleCheckerboard,
+    ToggleHistogram,
+    ToggleColorPicker,
+    ToggleAnimPause,
+    AnimFrameBack,
+    AnimFrameForward,
     Delete,
     OpenInEditor,
     ShowInFolder,
@@ -59,6 +70,14 @@ commands! {
     NormalSpeed,
     FrameBack,
     FrameForward,
+    AbLoop,
+    NextAudioTrack,
+    ChooseAudioTrack,
+    NextSubtitleTrack,
+    PrevChapter,
+    NextChapter,
+    SaveContactSheet,
+    ShowLyrics,
     SaveAs,
     SaveRotation,
     OpenMap,
@@ -66,11 +85,6 @@ commands! {
     Zoom300,
     ToggleKeepZoom,
     ToggleCompare,
-    AbLoop,
-    NextAudioTrack,
-    ChooseAudioTrack,
-    SaveContactSheet,
-    ShowLyrics,
     PanLeft,
     PanRight,
     PanUp,
@@ -101,8 +115,13 @@ impl Command {
         )),
         Some((Command::ToggleOsd, n("Show OSD\tO"))),
         Some((Command::ToggleSlideshow, n("Slideshow\tF5"))),
+        Some((Command::ToggleAnimPause, n("Pause animation\tK"))),
+        Some((Command::AnimFrameBack, n("Previous animation frame\t,"))),
+        Some((Command::AnimFrameForward, n("Next animation frame\t."))),
         Some((Command::RotateLeft, n("Rotate left\tL"))),
         Some((Command::RotateRight, n("Rotate right\tR"))),
+        Some((Command::FlipHorizontal, n("Flip horizontally\tH"))),
+        Some((Command::FlipVertical, n("Flip vertically\tV"))),
         Some((
             Command::SaveRotation,
             n("Save rotation to file (JPEG, lossless)\tCtrl+R"),
@@ -112,6 +131,12 @@ impl Command {
             n("Keep the zoom on the next photo\tZ"),
         )),
         Some((Command::ToggleCompare, n("Compare with this photo\tC"))),
+        Some((
+            Command::ToggleCheckerboard,
+            n("Checkerboard transparency\tT"),
+        )),
+        Some((Command::ToggleHistogram, n("Histogram\tShift+H"))),
+        Some((Command::ToggleColorPicker, n("Color picker\tX"))),
         None,
         Some((Command::Slower, n("Slower\t["))),
         Some((Command::Faster, n("Faster\t]"))),
@@ -125,12 +150,9 @@ impl Command {
             Command::ToggleAutoAdvance,
             n("Auto-advance to the next file"),
         )),
-        Some((Command::RepeatOff, n("No repeat"))),
-        Some((Command::RepeatAll, n("Repeat list"))),
-        Some((Command::RepeatOne, n("Repeat file"))),
         Some((Command::ToggleShuffle, n("Shuffle"))),
         None,
-        Some((Command::ShowExif, n("EXIF info...\tE"))),
+        Some((Command::ShowExif, n("File info...\tE"))),
         Some((Command::ShowLyrics, n("Lyrics\tY"))),
         Some((Command::OpenMap, n("Open on map\tG"))),
         Some((Command::OpenInEditor, n("Open in editor\tF4"))),
@@ -152,13 +174,17 @@ impl Command {
         use Command::*;
         match self {
             SaveFrame | Slower | Faster | NormalSpeed | FrameBack | FrameForward
-            | NextAudioTrack | ChooseAudioTrack | SaveContactSheet
-            | DeinterlaceAuto | DeinterlaceOn | DeinterlaceOff => video,
+            | NextAudioTrack | ChooseAudioTrack | NextSubtitleTrack | PrevChapter | NextChapter
+            | SaveContactSheet | DeinterlaceAuto | DeinterlaceOn | DeinterlaceOff => video,
+            RotateLeft | RotateRight => !media || video,
             TogglePlay | ToggleMute | ToggleAutoAdvance | RepeatOff | RepeatAll | RepeatOne
-            | ToggleShuffle | AbLoop => media,
+            | ToggleShuffle | AbLoop | SeekStart => media,
             ShowLyrics => media && !video,
-            ShowExif | ToggleSlideshow | RotateLeft | RotateRight | SaveRotation | SetWallpaper
-            | SaveAs | OpenMap | ToggleKeepZoom | ToggleCompare | NextPage | PreviousPage => !media,
+            SaveAs => !media || !video,
+            ToggleSlideshow | SaveRotation | SetWallpaper | OpenMap | ToggleKeepZoom
+            | ToggleCompare | NextPage | PreviousPage | FirstFile | LastFile | FlipHorizontal
+            | FlipVertical | ToggleCheckerboard | ToggleHistogram | ToggleColorPicker
+            | ToggleAnimPause | AnimFrameBack | AnimFrameForward => !media,
             ToggleOsd | Print => !media || video,
             _ => true,
         }
@@ -226,8 +252,8 @@ impl Command {
         if ctrl && !shift && vk == 0x0D {
             return Some(ShowInFolder); // Ctrl+Enter
         }
-        if !media && ctrl && !shift && vk == 0x53 {
-            return Some(SaveAs); // Ctrl+S
+        if ctrl && !shift && vk == 0x53 {
+            return Some(SaveAs); // Ctrl+S (photo or audio cover)
         }
         if !media && ctrl && !shift && vk == 0x52 {
             return Some(SaveRotation); // Ctrl+R
@@ -252,6 +278,9 @@ impl Command {
         if media && !ctrl {
             let player = match vk {
                 0x20 | 0x4B => Some(TogglePlay), // Space, K
+                0x24 => Some(SeekStart),         // Home
+                0x25 if shift => Some(PrevChapter),
+                0x27 if shift => Some(NextChapter),
                 0x25 => Some(SeekBack),          // Left: -step (5 s by default)
                 0x27 => Some(SeekForward),       // Right: +step
                 0x26 => Some(KeyframeForward),   // Up: next key frame (audio: +1 s)
@@ -267,6 +296,9 @@ impl Command {
                 0x41 => Some(AbLoop),            // A
                 0x59 => Some(ShowLyrics),        // Y
                 0x42 => Some(NextAudioTrack),    // B
+                0x56 => Some(NextSubtitleTrack), // V
+                0x4C => Some(RotateLeft),        // L
+                0x52 => Some(RotateRight),       // R
                 _ => None,
             };
             if player.is_some() {
@@ -312,10 +344,20 @@ impl Command {
             0x53 => Some(ShowSettings),                   // S
             0x4C => Some(RotateLeft),                     // L
             0x52 => Some(RotateRight),                    // R
+            0x48 if shift => Some(ToggleHistogram),       // Shift+H
+            0x48 => Some(FlipHorizontal),                 // H
+            0x56 => Some(FlipVertical),                   // V
+            0x54 => Some(ToggleCheckerboard),             // T
+            0x58 => Some(ToggleColorPicker),              // X
+            0x4B => Some(ToggleAnimPause),                // K
+            0xBC => Some(AnimFrameBack),                  // ,
+            0xBE => Some(AnimFrameForward),               // .
             0x5A => Some(ToggleKeepZoom),                 // Z
             0x43 => Some(ToggleCompare),                  // C
             0x2E => Some(Delete),                         // Del
             0x6A | 0x6F => Some(ZoomFit),                 // numpad * and /
+            0x24 => Some(FirstFile),                      // Home
+            0x23 => Some(LastFile),                       // End
             // Pages of a multi-page file; in other files they page through the files as well.
             0x27 => Some(NextPage),                      // Right
             0x25 => Some(PreviousPage),                  // Left

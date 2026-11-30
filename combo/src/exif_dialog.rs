@@ -1,9 +1,21 @@
-//! Modal dialog showing EXIF metadata.
+//! Modal dialog showing file metadata for photos, videos, and audio.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
+use mediares_core::audio_tags::{read_tags, AudioTags};
+use mediares_core::cache::{
+    get_audio_meta, get_image_extra, get_image_size, get_pixel_format, get_video_meta,
+    get_video_tags,
+};
 use mediares_core::exif::{read_exif, ExifInfo};
+use mediares_core::image_decode::PixelFormat;
+use mediares_core::image_meta::ImageExtraMeta;
+use mediares_core::mf_audio::AudioStreamMeta;
+use mediares_core::probe::{probe_file, MediaType};
+use mediares_core::video_frame::{detect_video_container, VideoMeta};
+use mediares_core::video_tags::VideoTags;
 use windows::core::HSTRING;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -13,32 +25,71 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetDlgItem, MessageBoxW, PostMessageW, PostThreadMessageW,
     SetDlgItemTextW, ShowWindow, BS_DEFPUSHBUTTON, DC_HASDEFID, DM_GETDEFID,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL, IDOK, IDYES, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, SW_HIDE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WS_BORDER, WS_TABSTOP,
-    WS_VSCROLL,
+    MB_ICONWARNING, MB_YESNO, SW_HIDE, SW_SHOWNA, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WS_BORDER,
+    WS_TABSTOP, WS_VSCROLL,
 };
 
 use crate::dialog;
 use crate::i18n::tr;
+use crate::osd_template;
+use crate::transport_bar::format_time;
 
 const CLASS_NAME: PCWSTR = w!("MediaresExifDialogClass");
 const IDC_EXIF_TEXT: usize = 201;
 const IDC_OPEN_MAP: i32 = 202;
 const IDC_CLEAR: i32 = 203;
+const IDC_COPY: i32 = 204;
 const WM_EXIF_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
+
+/// Live state supplied by the active viewer so libmpv-only formats and runtime tracks appear.
+#[derive(Default, Clone)]
+pub struct LiveInfo {
+    pub audio_tracks: Vec<String>,
+    pub subtitle_tracks: Vec<String>,
+    pub has_external_lyrics: bool,
+    pub video_meta: Option<VideoMeta>,
+    pub video_tags: Option<VideoTags>,
+    pub audio_tags: Option<AudioTags>,
+}
 
 /// What the dialog's buttons work on; lives in the window until it is gone.
 struct Data {
     path: PathBuf,
     token: usize,
     metadata: Option<Receiver<Metadata>>,
-    place: std::cell::Cell<Option<(f64, f64)>>,
-    cleared: std::cell::Cell<bool>,
+    place: Cell<Option<(f64, f64)>>,
+    cleared: Cell<bool>,
+    text: RefCell<String>,
+}
+
+#[derive(Default)]
+enum MediaDetails {
+    #[default]
+    None,
+    Photo {
+        exif: Option<ExifInfo>,
+        extra: Option<ImageExtraMeta>,
+        size: Option<(u32, u32)>,
+        pixel: Option<PixelFormat>,
+        jpeg: bool,
+    },
+    Video {
+        container: Option<String>,
+        meta: Option<VideoMeta>,
+        tags: Option<VideoTags>,
+        audio_tracks: Vec<String>,
+        subtitle_tracks: Vec<String>,
+    },
+    Audio {
+        tags: Option<AudioTags>,
+        stream: Option<AudioStreamMeta>,
+        has_external_lyrics: bool,
+    },
 }
 
 #[derive(Default)]
 struct Metadata {
-    info: Option<ExifInfo>,
-    jpeg: bool,
+    details: MediaDetails,
 }
 
 fn load_metadata(
@@ -68,12 +119,59 @@ fn load_metadata(
     Some(receive)
 }
 
-/// Shows the dialog; true if the file's metadata was cleared from it.
-pub unsafe fn show(owner: HWND, file_path: &Path) -> bool {
-    show_with_reader(owner, file_path, |path| Metadata {
-        info: read_exif(path),
-        jpeg: mediares_core::image_decode::is_jpeg(path),
-    })
+/// Shows the dialog for any media file; true if JPEG metadata was cleared from it.
+pub unsafe fn show_info(owner: HWND, file_path: &Path, live: LiveInfo) -> bool {
+    show_with_reader(owner, file_path, move |path| read_metadata(path, live))
+}
+
+fn read_metadata(path: &Path, live: LiveInfo) -> Metadata {
+    let kind = probe_file(path);
+    let details = if kind == MediaType::Video {
+        let meta = live.video_meta.or_else(|| {
+            get_video_meta(path).map(|m| (*m).clone())
+        });
+        let tags = live.video_tags.or_else(|| {
+            get_video_tags(path).map(|t| (*t).clone())
+        });
+        MediaDetails::Video {
+            container: detect_video_container(path),
+            meta,
+            tags,
+            audio_tracks: live.audio_tracks,
+            subtitle_tracks: live.subtitle_tracks,
+        }
+    } else if kind == MediaType::Audio {
+        let tags = live.audio_tags.or_else(|| read_tags(path, false));
+        let stream = if tags.is_none() {
+            get_audio_meta(path).map(|s| (*s).clone())
+        } else {
+            None
+        };
+        MediaDetails::Audio {
+            tags,
+            stream,
+            has_external_lyrics: live.has_external_lyrics,
+        }
+    } else {
+        let exif = read_exif(path);
+        let extra = get_image_extra(path).map(|e| (*e).clone());
+        let size = get_image_size(path).or_else(|| {
+            exif.as_ref()
+                .and_then(|e| e.width.zip(e.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+        });
+        let pixel = (kind == MediaType::StandardImage)
+            .then(|| get_pixel_format(path))
+            .flatten();
+        MediaDetails::Photo {
+            exif,
+            extra,
+            size,
+            pixel,
+            jpeg: mediares_core::image_decode::is_jpeg(path),
+        }
+    };
+    Metadata { details }
 }
 
 unsafe fn show_with_reader(
@@ -89,7 +187,7 @@ unsafe fn show_with_reader(
     let Some(dlg) = dialog::create_frame(
         owner,
         CLASS_NAME,
-        &format!("{} - {}", tr("EXIF metadata"), filename),
+        &format!("{} - {}", tr("File info"), filename),
         540,
         440,
     ) else {
@@ -99,9 +197,9 @@ unsafe fn show_with_reader(
     let token = crate::media_events::next_token();
     let metadata = load_metadata(dlg, token, file_path.to_path_buf(), read);
     let initial_text = if metadata.is_some() {
-        tr("Reading EXIF metadata...").to_string()
+        tr("Reading metadata...").to_string()
     } else {
-        exif_text(file_path, None)
+        format_details(file_path, &MediaDetails::None)
     };
     // Monospace so the label column lines up.
     let font = dialog::font(dlg, "Consolas", -13);
@@ -130,7 +228,8 @@ unsafe fn show_with_reader(
     );
 
     for (id, label, rect) in [
-        (IDC_OPEN_MAP, tr("Open on map"), (15, 360, 150, 28)),
+        (IDC_OPEN_MAP, tr("Open on map"), (15, 360, 120, 28)),
+        (IDC_COPY, tr("Copy"), (145, 360, 105, 28)),
         (IDC_CLEAR, tr("Clear EXIF"), (260, 360, 140, 28)),
     ] {
         let button = dialog::control(
@@ -148,8 +247,9 @@ unsafe fn show_with_reader(
         path: file_path.to_path_buf(),
         token,
         metadata,
-        place: std::cell::Cell::new(None),
-        cleared: std::cell::Cell::new(false),
+        place: Cell::new(None),
+        cleared: Cell::new(false),
+        text: RefCell::new(initial_text),
     }));
     crate::set_window_long_ptr(dlg, GWLP_USERDATA, data as isize);
 
@@ -174,17 +274,24 @@ unsafe fn show_metadata(hwnd: HWND, data: &Data) {
     else {
         return;
     };
-    let place = metadata.info.as_ref().and_then(ExifInfo::gps);
+    let (place, jpeg) = match &metadata.details {
+        MediaDetails::Photo { exif, jpeg, .. } => {
+            (exif.as_ref().and_then(ExifInfo::gps), *jpeg)
+        }
+        _ => (None, false),
+    };
     data.place.set(place);
-    let _ = SetDlgItemTextW(
-        hwnd,
-        IDC_EXIF_TEXT as i32,
-        &HSTRING::from(exif_text(&data.path, metadata.info.as_ref())),
-    );
-    for (id, visible) in [(IDC_OPEN_MAP, place.is_some()), (IDC_CLEAR, metadata.jpeg)] {
+    let formatted = format_details(&data.path, &metadata.details);
+    *data.text.borrow_mut() = formatted.clone();
+    let _ = SetDlgItemTextW(hwnd, IDC_EXIF_TEXT as i32, &HSTRING::from(formatted));
+    for (id, visible) in [
+        (IDC_OPEN_MAP, place.is_some()),
+        (IDC_COPY, true),
+        (IDC_CLEAR, jpeg),
+    ] {
         if visible {
             if let Ok(button) = GetDlgItem(Some(hwnd), id) {
-                let _ = ShowWindow(button, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA);
+                let _ = ShowWindow(button, SW_SHOWNA);
             }
         }
     }
@@ -218,11 +325,20 @@ unsafe fn clear(dlg: HWND, data: &Data) {
     data.cleared.set(true);
     data.place.set(None);
     let info = read_exif(&data.path);
-    let _ = SetDlgItemTextW(
-        dlg,
-        IDC_EXIF_TEXT as i32,
-        &HSTRING::from(exif_text(&data.path, info.as_ref())),
+    let size = get_image_size(&data.path);
+    let pixel = get_pixel_format(&data.path);
+    let formatted = format_details(
+        &data.path,
+        &MediaDetails::Photo {
+            exif: info,
+            extra: None,
+            size,
+            pixel,
+            jpeg: true,
+        },
     );
+    *data.text.borrow_mut() = formatted.clone();
+    let _ = SetDlgItemTextW(dlg, IDC_EXIF_TEXT as i32, &HSTRING::from(formatted));
     if let Ok(map) = GetDlgItem(Some(dlg), IDC_OPEN_MAP) {
         let _ = ShowWindow(map, SW_HIDE);
     }
@@ -235,23 +351,256 @@ unsafe fn clear(dlg: HWND, data: &Data) {
     }
 }
 
-fn exif_text(file_path: &Path, info: Option<&ExifInfo>) -> String {
-    let rows = info.map(display_rows).unwrap_or_default();
-    let mut text = if rows.is_empty() {
-        format!(
-            "{}\r\n",
-            tr("No EXIF metadata found, or the format is not supported.")
-        )
+fn format_aligned(rows: &[(&str, String)]) -> String {
+    let width = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    rows.iter()
+        .map(|(k, v)| format!("{:<width$} : {}\r\n", k, v))
+        .collect()
+}
+
+fn format_details(file_path: &Path, details: &MediaDetails) -> String {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    let mut ai_params: Option<String> = None;
+
+    match details {
+        MediaDetails::None => {}
+        MediaDetails::Photo {
+            exif,
+            extra,
+            size,
+            pixel,
+            ..
+        } => {
+            if let Some((w, h)) = size {
+                rows.push((tr("Resolution"), format!("{w} x {h}")));
+            }
+            if let Some(p) = pixel {
+                rows.push((tr("Bit depth"), format!("{} {}", p.bits_per_channel, tr("bit"))));
+                if p.alpha {
+                    rows.push((tr("Alpha channel"), tr("Yes").to_string()));
+                }
+            }
+            if let Some(ex) = extra {
+                if let Some(dpi) = ex.dpi {
+                    rows.push((tr("DPI"), dpi.to_string()));
+                }
+                if let Some(pages) = ex.pages.filter(|&p| p > 1) {
+                    rows.push((tr("Pages"), pages.to_string()));
+                }
+                if ex.is_animated == Some(true) {
+                    rows.push((tr("Animated"), tr("Yes").to_string()));
+                }
+                ai_params = ex.ai_parameters.clone();
+            }
+            if let Some(info) = exif {
+                rows.extend(display_rows(info));
+            }
+        }
+        MediaDetails::Video {
+            container,
+            meta,
+            tags,
+            audio_tracks,
+            subtitle_tracks,
+        } => {
+            if let Some(c) = container {
+                rows.push((tr("Container"), c.clone()));
+            }
+            if let Some(m) = meta {
+                if m.width > 0 && m.height > 0 {
+                    rows.push((tr("Resolution"), format!("{} x {}", m.width, m.height)));
+                }
+                if m.frame_rate > 0.0 {
+                    rows.push((tr("Frames per second"), osd_template::format_fps(m.frame_rate)));
+                }
+                if m.duration_sec > 0.0 {
+                    rows.push((tr("Duration"), format_time(m.duration_sec)));
+                }
+                if let Some(c) = &m.codec {
+                    rows.push((tr("Video codec"), c.clone()));
+                }
+                if let Some(hdr) = m.dynamic_range {
+                    rows.push((tr("Dynamic range"), hdr.to_string()));
+                }
+                if let Some(rot) = m.rotation.filter(|&r| r != 0) {
+                    rows.push((tr("Rotation"), format!("{rot}°")));
+                }
+                if let Some(kbps) = m.bitrate_kbps {
+                    rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
+                }
+                if let Some(ac) = &m.audio_codec {
+                    rows.push((tr("Audio codec"), ac.clone()));
+                }
+                if let Some(ch) = m.audio_channels {
+                    rows.push((tr("Audio channels"), osd_template::channels(ch)));
+                }
+                if let Some(sr) = m.audio_sample_rate {
+                    rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
+                }
+                if !audio_tracks.is_empty() {
+                    rows.push((tr("Audio tracks"), audio_tracks.join("; ")));
+                } else if let Some(n) = m.audio_streams.filter(|&n| n > 0) {
+                    let v = match &m.audio_lang {
+                        Some(lang) => format!("{n} ({lang})"),
+                        None => n.to_string(),
+                    };
+                    rows.push((tr("Audio tracks"), v));
+                }
+                if !subtitle_tracks.is_empty() {
+                    rows.push((tr("Subtitle tracks"), subtitle_tracks.join("; ")));
+                } else if let Some(n) = m.subtitle_streams.filter(|&n| n > 0) {
+                    let v = match &m.subtitle_lang {
+                        Some(lang) => format!("{n} ({lang})"),
+                        None => n.to_string(),
+                    };
+                    rows.push((tr("Subtitle tracks"), v));
+                }
+            }
+            if let Some(t) = tags {
+                if let Some(v) = &t.title {
+                    rows.push((tr("Title"), v.clone()));
+                }
+                if let Some(v) = &t.artist {
+                    rows.push((tr("Artist"), v.clone()));
+                }
+                if let Some(v) = &t.director {
+                    rows.push((tr("Director"), v.clone()));
+                }
+                if let Some(v) = &t.date {
+                    rows.push((tr("Date / year"), v.clone()));
+                }
+                if let Some(v) = &t.genre {
+                    rows.push((tr("Genre"), v.clone()));
+                }
+                if let Some(v) = &t.comment {
+                    rows.push((tr("Comment"), v.clone()));
+                }
+            }
+        }
+        MediaDetails::Audio {
+            tags,
+            stream,
+            has_external_lyrics,
+        } => {
+            if let Some(t) = tags {
+                if let Some(v) = &t.title {
+                    rows.push((tr("Title"), v.clone()));
+                }
+                if let Some(v) = &t.artist {
+                    rows.push((tr("Artist"), v.clone()));
+                }
+                if let Some(v) = &t.album {
+                    rows.push((tr("Album"), v.clone()));
+                }
+                if let Some(v) = &t.album_artist {
+                    rows.push((tr("Album artist"), v.clone()));
+                }
+                if let Some(y) = t.year {
+                    rows.push((tr("Date / year"), y.to_string()));
+                }
+                if let Some(n) = t.track {
+                    let v = match t.track_total {
+                        Some(tot) => format!("{n}/{tot}"),
+                        None => n.to_string(),
+                    };
+                    rows.push((tr("Track"), v));
+                }
+                if let Some(n) = t.disc {
+                    let v = match t.disc_total {
+                        Some(tot) => format!("{n}/{tot}"),
+                        None => n.to_string(),
+                    };
+                    rows.push((tr("Disc"), v));
+                }
+                if let Some(v) = &t.genre {
+                    rows.push((tr("Genre"), v.clone()));
+                }
+                if let Some(v) = &t.composer {
+                    rows.push((tr("Composer"), v.clone()));
+                }
+                if let Some(c) = t.codec {
+                    rows.push((tr("Audio codec"), c.to_string()));
+                }
+                if let Some(lossless) = t.lossless {
+                    rows.push((
+                        tr("Lossless"),
+                        tr(if lossless { "Yes" } else { "No" }).to_string(),
+                    ));
+                }
+                if t.duration_sec > 0.0 {
+                    rows.push((tr("Duration"), format_time(t.duration_sec)));
+                }
+                if let Some(kbps) = t.bitrate_kbps {
+                    rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
+                }
+                if let Some(sr) = t.sample_rate {
+                    rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
+                }
+                if let Some(bits) = t.bit_depth {
+                    rows.push((tr("Bit depth"), format!("{bits} {}", tr("bit"))));
+                }
+                if let Some(ch) = t.channels {
+                    rows.push((tr("Audio channels"), osd_template::channels(u32::from(ch))));
+                }
+                if let Some(rg) = t.replay_gain_db {
+                    rows.push((tr("ReplayGain"), format!("{rg:+.2} dB")));
+                }
+                rows.push((
+                    tr("Album art"),
+                    tr(if t.has_cover { "Yes" } else { "No" }).to_string(),
+                ));
+                let lyrics_label = if t.has_lyrics {
+                    tr("Embedded")
+                } else if *has_external_lyrics {
+                    tr("External")
+                } else {
+                    tr("No")
+                };
+                rows.push((tr("Lyrics"), lyrics_label.to_string()));
+                if let Some(v) = &t.comment {
+                    rows.push((tr("Comment"), v.clone()));
+                }
+            } else if let Some(s) = stream {
+                if let Some(c) = &s.codec {
+                    rows.push((tr("Audio codec"), c.clone()));
+                }
+                if let Some(lossless) = s.lossless {
+                    rows.push((
+                        tr("Lossless"),
+                        tr(if lossless { "Yes" } else { "No" }).to_string(),
+                    ));
+                }
+                if s.duration_sec > 0.0 {
+                    rows.push((tr("Duration"), format_time(s.duration_sec)));
+                }
+                if let Some(kbps) = s.bitrate_kbps {
+                    rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
+                }
+                if let Some(sr) = s.sample_rate {
+                    rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
+                }
+                if let Some(bits) = s.bit_depth {
+                    rows.push((tr("Bit depth"), format!("{bits} {}", tr("bit"))));
+                }
+                if let Some(ch) = s.channels {
+                    rows.push((tr("Audio channels"), osd_template::channels(ch)));
+                }
+            }
+        }
+    }
+
+    let mut text = if rows.is_empty() && ai_params.is_none() {
+        format!("{}\r\n", tr("No metadata found, or the format is not supported."))
     } else {
-        let width = rows
-            .iter()
-            .map(|(k, _)| k.chars().count())
-            .max()
-            .unwrap_or(0);
-        rows.iter()
-            .map(|(k, v)| format!("{:<width$} : {}\r\n", k, v))
-            .collect()
+        format_aligned(&rows)
     };
+    if let Some(ai) = ai_params {
+        text.push_str(&format!("\r\n--- {} ---\r\n{}\r\n", tr("AI generation parameters"), ai));
+    }
     text.push_str(&format!("\r\n--- {} ---\r\n", tr("File path")));
     text.push_str(&file_path.to_string_lossy());
     text.push_str("\r\n");
@@ -356,11 +705,16 @@ unsafe extern "system" fn wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_COMMAND if id == IDC_OPEN_MAP || id == IDC_CLEAR => {
+            WM_COMMAND if id == IDC_OPEN_MAP || id == IDC_CLEAR || id == IDC_COPY => {
                 let data = crate::get_window_long_ptr(hwnd, GWLP_USERDATA) as *mut Data;
                 if let Some(data) = data.as_ref() {
                     if id == IDC_CLEAR {
                         clear(hwnd, data);
+                    } else if id == IDC_COPY {
+                        let text = data.text.borrow().clone();
+                        if crate::snapshot::copy_text_to_clipboard(hwnd, &text) {
+                            let _ = SetDlgItemTextW(hwnd, IDC_COPY, &HSTRING::from(tr("Copied")));
+                        }
                     } else if let Some(place) = data.place.get() {
                         crate::file_actions::open_map(hwnd, place);
                     }
@@ -399,7 +753,7 @@ mod tests {
     fn closes_while_the_exif_reader_is_still_waiting() {
         let ui_thread = unsafe { GetCurrentThreadId() };
         let file = format!("exif-close-test-{}-{ui_thread}.jpg", std::process::id());
-        let title = HSTRING::from(format!("{} - {file}", tr("EXIF metadata")));
+        let title = HSTRING::from(format!("{} - {file}", tr("File info")));
         let (reading, reader_started) = mpsc::channel();
         let (release, reader_may_finish) = mpsc::channel();
         let (closed, modal_returned) = mpsc::channel();
@@ -463,5 +817,82 @@ mod tests {
         assert!(has(tr("GPS coordinates"), "55.751244, -37.618423"));
         // Cyrillic "с" (seconds); the old pair had a Latin "c" by mistake.
         assert!(has(tr("Exposure"), "1/250 \u{0441}"));
+    }
+
+    #[test]
+    fn formats_photo_ai_video_and_audio_details() {
+        let photo = format_details(
+            Path::new("C:\\art.png"),
+            &MediaDetails::Photo {
+                exif: None,
+                extra: Some(ImageExtraMeta {
+                    dpi: Some(300),
+                    ai_parameters: Some("Steps: 20, Sampler: Euler".into()),
+                    is_animated: Some(false),
+                    pages: Some(1),
+                }),
+                size: Some((1024, 1024)),
+                pixel: Some(PixelFormat {
+                    bits_per_channel: 8,
+                    channels: 4,
+                    alpha: true,
+                }),
+                jpeg: false,
+            },
+        );
+        assert!(photo.contains("1024 x 1024"));
+        assert!(photo.contains("300"));
+        assert!(photo.contains("Steps: 20, Sampler: Euler"));
+
+        let video = format_details(
+            Path::new("C:\\clip.mkv"),
+            &MediaDetails::Video {
+                container: Some("Matroska".into()),
+                meta: Some(VideoMeta {
+                    width: 1920,
+                    height: 1080,
+                    duration_sec: 90.0,
+                    frame_rate: 24.0,
+                    codec: Some("HEVC".into()),
+                    bitrate_kbps: Some(8000),
+                    audio_codec: Some("AAC".into()),
+                    audio_channels: Some(2),
+                    audio_sample_rate: Some(48000),
+                    rotation: None,
+                    dynamic_range: Some("HDR10"),
+                    audio_streams: Some(2),
+                    audio_lang: Some("eng".into()),
+                    subtitle_streams: Some(1),
+                    subtitle_lang: Some("rus".into()),
+                }),
+                tags: None,
+                audio_tracks: vec!["1. English".into()],
+                subtitle_tracks: vec!["1. Russian".into()],
+            },
+        );
+        assert!(video.contains("Matroska"));
+        assert!(video.contains("1920 x 1080"));
+        assert!(video.contains("HDR10"));
+        assert!(video.contains("1. Russian"));
+
+        let audio = format_details(
+            Path::new("C:\\song.flac"),
+            &MediaDetails::Audio {
+                tags: Some(AudioTags {
+                    title: Some("Track".into()),
+                    artist: Some("Band".into()),
+                    codec: Some("FLAC"),
+                    lossless: Some(true),
+                    has_cover: true,
+                    has_lyrics: false,
+                    ..Default::default()
+                }),
+                stream: None,
+                has_external_lyrics: true,
+            },
+        );
+        assert!(audio.contains("Track"));
+        assert!(audio.contains("FLAC"));
+        assert!(audio.contains(tr("External")));
     }
 }

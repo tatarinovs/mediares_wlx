@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, InvalidateRect, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, COLORONCOLOR,
-    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT,
-    DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE, HDC, HFONT, SRCCOPY,
+    CreatePen, DeleteObject, DrawTextW, GetStockObject, InvalidateRect, Rectangle, SelectObject,
+    SetBrushOrgEx, SetStretchBltMode, StretchDIBits, COLORONCOLOR, DEFAULT_GUI_FONT,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT, DT_NOCLIP,
+    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE, HDC, HFONT, NULL_BRUSH, PS_SOLID,
+    SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -477,6 +479,27 @@ pub unsafe fn paint(
                 draw_osd_text(dc, &name, font, state.config.osd_font_color);
             }
         }
+        if state.show_histogram {
+            if let Some(img) = state.image.clone() {
+                if state.histogram.as_ref().is_none_or(|h| h.image_id != img.id) {
+                    state.histogram = Some(crate::histogram::Histogram::compute(&img));
+                }
+                if let Some(hist) = &state.histogram {
+                    let scale = gdi::dpi_scale(state.hwnd);
+                    crate::histogram::draw(dc, hist, window, scale, loading.is_some());
+                }
+            }
+        }
+        if state.color_picker {
+            if let (Some(img), Some(pt)) = (state.image.clone(), state.picker_cursor) {
+                if let Some(px) = sample_pixel(state, &img, view, pt) {
+                    draw_color_picker(dc, state.hwnd, window, pt, px);
+                }
+            }
+        }
+        if let Some(toast) = state.toast.as_deref() {
+            draw_toast(dc, state.hwnd, window, toast);
+        }
         if let Some(rect) = loading {
             draw_loading(dc, state.hwnd, rect);
         }
@@ -915,6 +938,205 @@ unsafe fn draw_osd(dc: HDC, state: &mut ViewerState, x: i32) {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledPixel {
+    pub x: u32,
+    pub y: u32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl SampledPixel {
+    pub fn hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    pub fn colorref(self) -> u32 {
+        u32::from(self.r) | (u32::from(self.g) << 8) | (u32::from(self.b) << 16)
+    }
+}
+
+pub fn sample_pixel_at(
+    src: &DecodedImage,
+    full: (u32, u32),
+    scale: f32,
+    origin: (f32, f32),
+    view_pt: (i32, i32),
+) -> Option<SampledPixel> {
+    if scale <= 0.0 || full.0 == 0 || full.1 == 0 || src.width == 0 || src.height == 0 {
+        return None;
+    }
+    let fx = ((view_pt.0 as f32 - origin.0) / scale).floor();
+    let fy = ((view_pt.1 as f32 - origin.1) / scale).floor();
+    if fx < 0.0 || fy < 0.0 {
+        return None;
+    }
+    let (fx, fy) = (fx as u32, fy as u32);
+    if fx >= full.0 || fy >= full.1 {
+        return None;
+    }
+    let sx = ((u64::from(fx) * u64::from(src.width)) / u64::from(full.0)) as u32;
+    let sy = ((u64::from(fy) * u64::from(src.height)) / u64::from(full.1)) as u32;
+    let sx = sx.min(src.width - 1);
+    let sy = sy.min(src.height - 1);
+    let i = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+    let px = src.bgra.get(i..i + 4)?;
+    Some(SampledPixel {
+        x: fx,
+        y: fy,
+        b: px[0],
+        g: px[1],
+        r: px[2],
+    })
+}
+
+pub unsafe fn sample_pixel(
+    state: &ViewerState,
+    img: &DecodedImage,
+    view: (f32, f32),
+    client_pt: (i32, i32),
+) -> Option<SampledPixel> {
+    let view_pt = to_view(state, client_pt);
+    let s = scale(state, img, view);
+    let orig = origin(state, img, view);
+    let src = state.whole_cached().unwrap_or(img);
+    sample_pixel_at(src, img.full, s, orig, view_pt)
+}
+
+unsafe fn draw_bordered_box(dc: HDC, rect: RECT, fill_color: u32, border_color: u32) {
+    gdi::fill(dc, rect, fill_color);
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(border_color));
+    let old_pen = SelectObject(dc, pen.into());
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let _ = Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(pen.into());
+}
+
+unsafe fn draw_color_picker(
+    dc: HDC,
+    hwnd: HWND,
+    window: RECT,
+    cursor: (i32, i32),
+    px: SampledPixel,
+) {
+    let scale = gdi::dpi_scale(hwnd);
+    let s = |v: f32| (v * scale).round() as i32;
+    let font = gdi::create_font("Consolas", -s(12.0), false);
+    let label = format!(
+        "{}  RGB({}, {}, {})  ({}, {})",
+        px.hex(),
+        px.r,
+        px.g,
+        px.b,
+        px.x,
+        px.y
+    );
+    let mut wide: Vec<u16> = label.encode_utf16().collect();
+    let mut measured = RECT::default();
+    let old = SelectObject(dc, font.0.into());
+    DrawTextW(
+        dc,
+        &mut wide,
+        &mut measured,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SelectObject(dc, old);
+
+    let pad = s(8.0);
+    let swatch = s(16.0);
+    let gap = s(8.0);
+    let box_w = pad + swatch + gap + (measured.right - measured.left) + pad;
+    let box_h = swatch.max(measured.bottom - measured.top) + pad * 2;
+    let offset = s(18.0);
+
+    let mut left = cursor.0 + offset;
+    if left + box_w > window.right - s(6.0) {
+        left = (cursor.0 - offset - box_w).max(s(6.0));
+    }
+    let mut top = cursor.1 + offset;
+    if top + box_h > window.bottom - s(6.0) {
+        top = (cursor.1 - offset - box_h).max(s(6.0));
+    }
+    let rect = RECT {
+        left,
+        top,
+        right: left + box_w,
+        bottom: top + box_h,
+    };
+    draw_bordered_box(dc, rect, 0x0020_2020, 0x0060_6060);
+
+    let swatch_top = rect.top + (box_h - swatch) / 2;
+    let swatch_rect = RECT {
+        left: rect.left + pad,
+        top: swatch_top,
+        right: rect.left + pad + swatch,
+        bottom: swatch_top + swatch,
+    };
+    draw_bordered_box(dc, swatch_rect, px.colorref(), 0x00A0_A0A0);
+
+    let text_rect = RECT {
+        left: swatch_rect.right + gap,
+        top: rect.top,
+        right: rect.right - pad,
+        bottom: rect.bottom,
+    };
+    gdi::text(
+        dc,
+        text_rect,
+        &label,
+        Some(font.0),
+        0x00F0_F0F0,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+unsafe fn draw_toast(dc: HDC, hwnd: HWND, window: RECT, text: &str) {
+    let scale = gdi::dpi_scale(hwnd);
+    let s = |v: f32| (v * scale).round() as i32;
+    let font = gdi::create_font("Segoe UI", -s(13.0), false);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut measured = RECT::default();
+    let old = SelectObject(dc, font.0.into());
+    DrawTextW(
+        dc,
+        &mut wide,
+        &mut measured,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SelectObject(dc, old);
+
+    let pad_x = s(14.0);
+    let pad_y = s(7.0);
+    let max_w = (window.right - window.left - s(24.0)).max(s(80.0));
+    let box_w = ((measured.right - measured.left) + pad_x * 2).min(max_w);
+    let box_h = (measured.bottom - measured.top) + pad_y * 2;
+    let left = window.left + ((window.right - window.left) - box_w) / 2;
+    let bottom = (window.bottom - s(18.0)).max(box_h + s(4.0));
+    let rect = RECT {
+        left,
+        top: bottom - box_h,
+        right: left + box_w,
+        bottom,
+    };
+    draw_bordered_box(dc, rect, 0x0024_2424, 0x0058_5858);
+    let inner = RECT {
+        left: rect.left + pad_x,
+        right: rect.right - pad_x,
+        ..rect
+    };
+    gdi::text(
+        dc,
+        inner,
+        text,
+        Some(font.0),
+        0x00FF_FFFF,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
 /// Client-relative cursor from a mouse message `LPARAM`.
 pub fn point_from_lparam(lparam: isize) -> POINT {
     POINT {
@@ -1075,5 +1297,39 @@ mod tests {
     fn thousands() {
         assert_eq!(format_thousands(0), "0");
         assert_eq!(format_thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn samples_pixel_coordinates_and_hex() {
+        let img = DecodedImage {
+            id: 1,
+            width: 2,
+            height: 2,
+            full: (4, 4),
+            bgra: vec![
+                10, 20, 30, 255, // (0,0): RGB(30,20,10)
+                40, 50, 60, 255, // (1,0): RGB(60,50,40)
+                70, 80, 90, 255, // (0,1)
+                100, 110, 120, 255, // (1,1)
+            ],
+            is_preview: false,
+            pages: 1,
+            exif: None,
+        };
+        // Displayed at 2.0x with origin (10, 20): client (16, 24) -> full (3, 2) -> src (1, 1).
+        let px = sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (16, 24)).unwrap();
+        assert_eq!(
+            px,
+            SampledPixel {
+                x: 3,
+                y: 2,
+                r: 120,
+                g: 110,
+                b: 100
+            }
+        );
+        assert_eq!(px.hex(), "#786E64");
+        assert_eq!(sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (9, 20)), None);
+        assert_eq!(sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (18, 28)), None);
     }
 }

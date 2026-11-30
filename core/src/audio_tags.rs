@@ -42,6 +42,8 @@ pub struct AudioTags {
     pub lossless: Option<bool>,
     /// An embedded picture exists (even if `cover` was not kept).
     pub has_cover: bool,
+    /// Embedded song text exists (even if `lyrics` was not kept for the column cache).
+    pub has_lyrics: bool,
     /// Encoded front cover (JPEG/PNG...), or the first embedded picture.
     pub cover: Option<Vec<u8>>,
     /// ReplayGain of the track: gain in dB and peak amplitude (1.0 = full scale).
@@ -495,8 +497,11 @@ impl AudioTags {
 
     /// The first non-empty song text wins.
     fn set_lyrics(&mut self, text: &str) {
-        if self.lyrics.is_none() && !text.trim().is_empty() {
-            self.lyrics = Some(text.trim().replace("\r\n", "\n").replace('\r', "\n"));
+        if !text.trim().is_empty() {
+            self.has_lyrics = true;
+            if self.lyrics.is_none() {
+                self.lyrics = Some(text.trim().replace("\r\n", "\n").replace('\r', "\n"));
+            }
         }
     }
 

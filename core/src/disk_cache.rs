@@ -612,14 +612,14 @@ macro_rules! metadata {
 
 metadata!(crate::exif::ExifInfo, 2, 2);
 #[cfg(feature = "tags")]
-metadata!(crate::audio_tags::AudioTags, 3, 1);
-metadata!(crate::video_frame::VideoMeta, 4, 3);
+metadata!(crate::audio_tags::AudioTags, 3, 2);
+metadata!(crate::video_frame::VideoMeta, 4, 4);
 metadata!(crate::mf_audio::AudioStreamMeta, 5, 1);
 metadata!(crate::video_tags::VideoTags, 6, 3);
 metadata!((u32, u32), 7, 1);
 metadata!(crate::image_decode::PixelFormat, 8, 1);
 metadata!(Vec<crate::wic_decode::TiffPage>, 9, 1);
-metadata!(crate::image_meta::ImageExtraMeta, 14, 4);
+metadata!(crate::image_meta::ImageExtraMeta, 14, 5);
 
 fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -1129,6 +1129,7 @@ impl JsonCodec for crate::audio_tags::AudioTags {
         w.str_opt("codec", self.codec);
         w.bool_opt("lossless", self.lossless);
         w.bool_val("has_cover", self.has_cover);
+        w.bool_val("has_lyrics", self.has_lyrics);
         if !w.f32_opt("replay_gain_db", self.replay_gain_db)
             || !w.f32_opt("replay_peak", self.replay_peak)
         {
@@ -1167,6 +1168,7 @@ impl JsonCodec for crate::audio_tags::AudioTags {
                 }
                 "lossless" => v.lossless = p.parse_opt(JsonParser::parse_bool)?,
                 "has_cover" => v.has_cover = p.parse_bool()?,
+                "has_lyrics" => v.has_lyrics = p.parse_bool()?,
                 "replay_gain_db" => v.replay_gain_db = p.parse_opt(JsonParser::parse_f32)?,
                 "replay_peak" => v.replay_peak = p.parse_opt(JsonParser::parse_f32)?,
                 _ => p.skip_value()?,
@@ -1197,6 +1199,8 @@ impl JsonCodec for crate::video_frame::VideoMeta {
         w.str_opt("dynamic_range", self.dynamic_range);
         w.u32_opt("audio_streams", self.audio_streams);
         w.str_opt("audio_lang", self.audio_lang.as_deref());
+        w.u32_opt("sub_streams", self.subtitle_streams);
+        w.str_opt("sub_lang", self.subtitle_lang.as_deref());
         Some(w.finish())
     }
 
@@ -1223,6 +1227,8 @@ impl JsonCodec for crate::video_frame::VideoMeta {
                 }
                 "audio_streams" => v.audio_streams = p.parse_opt(JsonParser::parse_u32)?,
                 "audio_lang" => v.audio_lang = p.parse_opt(JsonParser::parse_str)?,
+                "sub_streams" => v.subtitle_streams = p.parse_opt(JsonParser::parse_u32)?,
+                "sub_lang" => v.subtitle_lang = p.parse_opt(JsonParser::parse_str)?,
                 _ => p.skip_value()?,
             }
             Some(())
@@ -1395,6 +1401,8 @@ impl JsonCodec for crate::image_meta::ImageExtraMeta {
         let mut w = ObjWriter::new();
         w.u32_opt("dpi", self.dpi);
         w.str_opt("ai_parameters", self.ai_parameters.as_deref());
+        w.bool_opt("anim", self.is_animated);
+        w.u32_opt("pages", self.pages);
         Some(w.finish())
     }
 
@@ -1405,6 +1413,8 @@ impl JsonCodec for crate::image_meta::ImageExtraMeta {
             match k {
                 "dpi" => v.dpi = p.parse_opt(JsonParser::parse_u32)?,
                 "ai_parameters" => v.ai_parameters = p.parse_opt(JsonParser::parse_str)?,
+                "anim" => v.is_animated = p.parse_opt(JsonParser::parse_bool)?,
+                "pages" => v.pages = p.parse_opt(JsonParser::parse_u32)?,
                 _ => p.skip_value()?,
             }
             Some(())
@@ -1547,6 +1557,8 @@ mod tests {
                 dynamic_range: Some("HDR10"),
                 audio_streams: Some(2),
                 audio_lang: Some("eng".into()),
+                subtitle_streams: Some(3),
+                subtitle_lang: Some("rus".into()),
             },
         );
         roundtrip(
@@ -1629,6 +1641,7 @@ mod tests {
             codec: Some("FLAC"),
             lossless: Some(true),
             has_cover: true,
+            has_lyrics: true,
             cover: Some(vec![1, 2, 3]),
             lyrics: Some("private lyrics".into()),
             replay_gain_db: Some(-6.54),
@@ -1637,9 +1650,9 @@ mod tests {
         let mut store = Store::open(&fixture.path()).unwrap();
         put(&mut store, &fixture.key(), &tags);
         let payload = tags.columns().unwrap().payload.unwrap();
-        assert!(!payload.contains("\"cover\"") && !payload.contains("lyrics"));
-        // has_cover is deliberately retained, unlike the image bytes.
-        assert!(payload.contains("has_cover"));
+        assert!(!payload.contains("\"cover\"") && !payload.contains("\"lyrics\""));
+        // has_cover and has_lyrics are deliberately retained, unlike the raw bytes/text.
+        assert!(payload.contains("has_cover") && payload.contains("has_lyrics"));
         tags.cover = None;
         tags.lyrics = None;
         assert_eq!(store.read::<AudioTags>(&fixture.key()).unwrap(), tags);

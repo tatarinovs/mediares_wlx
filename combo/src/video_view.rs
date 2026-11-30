@@ -355,6 +355,8 @@ pub struct VideoView {
     /// The paused frame magnified while the left button is held; the surface is hidden then
     /// and the viewer draws it.
     loupe: Option<FrameLoupe>,
+    /// View-only clockwise video rotation override (degrees, libmpv only).
+    video_rotate: Option<i32>,
 }
 
 /// How seeking behaves on the current file.
@@ -536,6 +538,7 @@ impl VideoView {
             preview: Cell::new(None),
             settle_check: Cell::new(None),
             loupe: None,
+            video_rotate: None,
         })
     }
 
@@ -597,6 +600,7 @@ impl VideoView {
         self.chapters.clear();
         self.step_paused.set(false);
         self.error = None;
+        self.video_rotate = None;
         true
     }
 
@@ -764,6 +768,76 @@ impl VideoView {
         if let Player::Mpv(player) = &self.player {
             player.set_deinterlace(mode);
         }
+    }
+
+    /// View-only video rotation (libmpv only); returns the new angle in degrees.
+    pub fn rotate_video(&mut self, clockwise: bool) -> Option<i32> {
+        let Player::Mpv(player) = &self.player else {
+            return None;
+        };
+        let current = self
+            .video_rotate
+            .unwrap_or_else(|| player.video_rotation());
+        let next = (current + if clockwise { 90 } else { 270 }).rem_euclid(360);
+        player.set_video_rotate(Some(next));
+        self.video_rotate = Some(next);
+        Some(next)
+    }
+
+    /// Cycles subtitle tracks (`None` -> first -> ... -> last -> `None`); returns status text.
+    pub fn cycle_subtitle_track(&self) -> Option<String> {
+        let tracks = self.subtitle_tracks();
+        if tracks.is_empty() {
+            return None;
+        }
+        let next_pos = tracks
+            .iter()
+            .position(|t| t.selected)
+            .map_or(Some(0), |idx| (idx + 1 < tracks.len()).then_some(idx + 1));
+        match next_pos {
+            Some(idx) => {
+                let track = &tracks[idx];
+                self.select_subtitle_track(Some(track.id));
+                Some(format!("{}: {}", tr("Subtitles"), track.label))
+            }
+            None => {
+                self.select_subtitle_track(None);
+                Some(format!("{}: {}", tr("Subtitles"), tr("Off")))
+            }
+        }
+    }
+
+    /// Jumps to the previous or next chapter; returns the chapter label on jump.
+    pub fn jump_chapter(&mut self, forward: bool) -> Option<String> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let pos = self.transport().position();
+        let target_idx = if forward {
+            self.chapters.iter().position(|(t, _)| *t > pos + 0.5)?
+        } else {
+            let cur = self
+                .chapters
+                .iter()
+                .rposition(|(t, _)| *t <= pos + 0.25)
+                .unwrap_or(0);
+            if pos - self.chapters[cur].0 > 2.0 || cur == 0 {
+                cur
+            } else {
+                cur - 1
+            }
+        };
+        let (target_sec, title) = (
+            self.chapters[target_idx].0,
+            self.chapters[target_idx].1.clone(),
+        );
+        self.cancel_key_seek();
+        self.transport().seek(target_sec, false);
+        Some(if title.trim().is_empty() {
+            format!("{} {}", tr("Chapter"), target_idx + 1)
+        } else {
+            title
+        })
     }
 
     pub unsafe fn refresh_audio_tracks(&mut self) -> &[AudioTrack] {

@@ -70,6 +70,8 @@ pub struct VideoMeta {
     pub dynamic_range: Option<crate::disk_cache::StaticName>,
     pub audio_streams: Option<u32>,
     pub audio_lang: Option<String>,
+    pub subtitle_streams: Option<u32>,
+    pub subtitle_lang: Option<String>,
 }
 
 /// Detects container format from header magic bytes, falling back to uppercase extension.
@@ -258,27 +260,43 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
             .ok();
         let mut audio_streams = 0u32;
         let mut first_audio_idx = None;
+        let mut subtitle_streams = 0u32;
+        let mut first_sub_idx = None;
+        const MF_MEDIA_TYPE_SUBTITLE: GUID = GUID::from_u128(0xa6d13581_ed50_4e65_ae08_26065576aabc);
         for idx in 0u32..64 {
             let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
                 break;
             };
-            if mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(MFMediaType_Audio) {
-                if first_audio_idx.is_none() {
-                    first_audio_idx = Some(idx);
+            match mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() {
+                Some(g) if g == MFMediaType_Audio => {
+                    if first_audio_idx.is_none() {
+                        first_audio_idx = Some(idx);
+                    }
+                    audio_streams += 1;
                 }
-                audio_streams += 1;
+                Some(g) if g == MF_MEDIA_TYPE_SUBTITLE => {
+                    if first_sub_idx.is_none() {
+                        first_sub_idx = Some(idx);
+                    }
+                    subtitle_streams += 1;
+                }
+                _ => {}
             }
         }
-        let audio_lang = first_audio_idx.and_then(|idx| {
-            let pv = reader
-                .GetPresentationAttribute(idx, &MF_SD_LANGUAGE)
-                .ok()
-                .map(PropVariant)?;
-            let s = pv.string()?;
-            let trimmed = s.trim();
-            (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("und"))
-                .then(|| trimmed.to_string())
-        });
+        let stream_lang = |idx: Option<u32>| {
+            idx.and_then(|idx| {
+                let pv = reader
+                    .GetPresentationAttribute(idx, &MF_SD_LANGUAGE)
+                    .ok()
+                    .map(PropVariant)?;
+                let s = pv.string()?;
+                let trimmed = s.trim();
+                (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("und"))
+                    .then(|| trimmed.to_string())
+            })
+        };
+        let audio_lang = stream_lang(first_audio_idx);
+        let subtitle_lang = stream_lang(first_sub_idx);
         let positive = |v: windows::core::Result<u32>| v.ok().filter(|&v| v > 0);
         let meta = VideoMeta {
             width: (frame_size >> 32) as u32,
@@ -311,6 +329,8 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
                 .and_then(dynamic_range_name),
             audio_streams: Some(audio_streams),
             audio_lang,
+            subtitle_streams: Some(subtitle_streams),
+            subtitle_lang,
         };
         Some((meta, write_sharing))
     }

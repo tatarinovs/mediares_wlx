@@ -13,14 +13,15 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClassNameW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
     PeekMessageW, PostMessageW, SetCursor, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, HMENU, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, HMENU, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
     SW_PARENTCLOSING, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TRACK_POPUP_MENU_FLAGS, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -36,7 +37,7 @@ use mediares_core::tc_api::{
 use crate::config::ViewerConfig;
 use crate::contact_sheet::WM_CONTACT_SHEET;
 use crate::gif_anim::{GIF_ANIM_TIMER_ID, WM_GIF_FRAME};
-use crate::i18n::tr;
+use crate::i18n::{n, tr};
 use crate::image_cache::WM_IMAGE_READY;
 use crate::image_view::{self, point_from_lparam, view_size};
 use crate::media_events::WM_MEDIA_EVENT;
@@ -44,7 +45,8 @@ use crate::media_view::{Content, EventEffect};
 use crate::overlay::{self, PanelKind, PhotoButton, OVERLAY_TIMER_ID};
 use crate::seek_preview::WM_SEEK_PREVIEW;
 use crate::state::{
-    Arrived, Drag, ViewerState, ZoomMode, IMAGE_LOADING_TIMER_ID, WM_DIR_SCANNED, WM_PLAYLIST_READY,
+    Arrived, Drag, ViewerState, ZoomMode, IMAGE_LOADING_TIMER_ID, TOAST_TIMER_ID, WM_DIR_SCANNED,
+    WM_PLAYLIST_READY,
 };
 use crate::transport_bar::Click;
 use crate::{
@@ -537,6 +539,62 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             let before = state.config.clone();
             state.config.keep_zoom = !before.keep_zoom;
             state.config.save(&before);
+            state.show_toast(if state.config.keep_zoom {
+                tr("Keep zoom: on")
+            } else {
+                tr("Keep zoom: off")
+            });
+        }
+        Command::ToggleCheckerboard => {
+            let before = state.config.clone();
+            let mut next = before.clone();
+            next.checkerboard = !before.checkerboard;
+            next.save(&before);
+            state.apply_config(next);
+            state.show_toast(if state.config.checkerboard {
+                tr("Checkerboard transparency: on")
+            } else {
+                tr("Checkerboard transparency: off")
+            });
+            refresh(state);
+        }
+        Command::ToggleHistogram => {
+            state.show_histogram = !state.show_histogram;
+            if !state.show_histogram {
+                state.histogram = None;
+            }
+            redraw(hwnd);
+        }
+        Command::ToggleColorPicker => {
+            state.color_picker = !state.color_picker;
+            if state.color_picker {
+                let pt = cursor_in(hwnd);
+                state.picker_cursor = Some((pt.x, pt.y));
+                state.show_toast(tr("Color picker: click to copy HEX"));
+            } else {
+                state.picker_cursor = None;
+            }
+            redraw(hwnd);
+        }
+        Command::ToggleAnimPause => {
+            if let Some(paused) = state.toggle_anim_pause() {
+                state.show_toast(if paused {
+                    tr("Animation paused")
+                } else {
+                    tr("Animation resumed")
+                });
+            }
+        }
+        Command::AnimFrameBack | Command::AnimFrameForward => {
+            if let Some((idx, total)) = state.step_anim_frame(command == Command::AnimFrameForward) {
+                let label = if total > 0 {
+                    format!("{} {}/{}", tr("Frame"), idx, total)
+                } else {
+                    format!("{} {}", tr("Frame"), idx)
+                };
+                state.show_toast(label);
+                refresh(state);
+            }
         }
         Command::ToggleOsd => {
             // Switches the OSD for the kind of content shown (audio has none).
@@ -552,7 +610,23 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         }
         Command::ShowExif => {
             let path = state.file_path.clone();
-            let cleared = exif_dialog::show(dialog::modal_owner(hwnd), &path);
+            let mut live = exif_dialog::LiveInfo::default();
+            if let Some(media) = state.media.as_mut() {
+                if media.is_video() {
+                    let tracks = media.audio_tracks_refreshed();
+                    live.audio_tracks = tracks.into_iter().map(|t| t.menu_label()).collect();
+                    if let Some(Content::Video(v)) = state.media.as_ref().map(|m| &m.content) {
+                        live.subtitle_tracks =
+                            v.subtitle_tracks().into_iter().map(|s| s.label).collect();
+                        live.video_meta = Some(v.info.clone());
+                        live.video_tags = v.tags().map(|t| (*t).clone());
+                    }
+                } else if let Some(a) = media.audio() {
+                    live.has_external_lyrics = a.has_external_lyrics();
+                    live.audio_tags = Some(a.tags.clone());
+                }
+            }
+            let cleared = exif_dialog::show_info(dialog::modal_owner(hwnd), &path, live);
             // The OSD shows camera fields read before; the state may be gone with the window.
             if let (true, Some(state)) = (cleared, get_live_state(hwnd)) {
                 if state.media.is_none() && state.file_path == path {
@@ -576,6 +650,11 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         }
         Command::Next | Command::Previous => {
             if state.navigate(command == Command::Next) {
+                refresh(state);
+            }
+        }
+        Command::FirstFile | Command::LastFile => {
+            if state.navigate_edge(command == Command::FirstFile) {
                 refresh(state);
             }
         }
@@ -625,6 +704,8 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                     tr("Nothing to copy")
                 };
                 media.show_status(text.to_string());
+            } else if copied {
+                state.show_toast(tr("Image copied to the clipboard"));
             }
         }
         Command::SaveFrame => {
@@ -653,7 +734,20 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             update_title(state);
         }
         Command::RotateLeft | Command::RotateRight => {
-            if state.rotate(command == Command::RotateRight) {
+            let cw = command == Command::RotateRight;
+            if let Some(media) = state.media.as_mut() {
+                media.rotate_video(cw);
+            } else if state.rotate(cw) {
+                refresh(state);
+            }
+        }
+        Command::FlipHorizontal | Command::FlipVertical => {
+            if state.flip(command == Command::FlipHorizontal) {
+                state.show_toast(if command == Command::FlipHorizontal {
+                    tr("Flipped horizontally")
+                } else {
+                    tr("Flipped vertically")
+                });
                 refresh(state);
             }
         }
@@ -693,10 +787,41 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         }
         Command::SaveAs => {
             if state.media.is_none() && state.image.is_some() {
-                let (path, turns) = (state.file_path.clone(), state.quarter_turns);
+                let (path, transform) = (state.file_path.clone(), state.transform);
                 let page = state.shown_page();
                 let auto_rotate = state.config.auto_rotate_exif;
-                save_as::save_as(dialog::modal_owner(hwnd), &path, page, turns, auto_rotate);
+                if let Some(target) =
+                    save_as::save_as(dialog::modal_owner(hwnd), &path, page, transform, auto_rotate)
+                {
+                    if let Some(state) = get_live_state(hwnd) {
+                        state.show_toast(format!(
+                            "{}: {}",
+                            tr("Saved"),
+                            target.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                }
+            } else if let Some((bytes, img)) = state
+                .media
+                .as_ref()
+                .and_then(|m| m.audio())
+                .and_then(|a| a.cover_for_save())
+            {
+                let path = state.file_path.clone();
+                if let Some(target) = save_as::save_cover(
+                    dialog::modal_owner(hwnd),
+                    &path,
+                    bytes,
+                    &img,
+                ) {
+                    if let Some(media) = get_live_state(hwnd).and_then(|s| s.media.as_mut()) {
+                        media.show_status(format!(
+                            "{}: {}",
+                            tr("Saved"),
+                            target.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                }
             }
         }
         Command::Slower | Command::Faster | Command::NormalSpeed => {
@@ -715,7 +840,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             if media.audio_mut().is_some_and(|a| a.toggle_lyrics()) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if media.audio().is_some() {
-                media.show_status(tr("The tags hold no lyrics").to_string());
+                media.show_status(tr("No lyrics found").to_string());
             }
         }
         Command::SaveContactSheet => {
@@ -763,6 +888,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         Command::NextAudioTrack => {
             if state.media.as_mut().is_some_and(|m| m.cycle_audio_track()) {
                 sync_video_osd(state);
+            }
+        }
+        Command::NextSubtitleTrack => {
+            if let Some(media) = state.media.as_mut() {
+                media.cycle_subtitle_track();
+            }
+        }
+        Command::PrevChapter | Command::NextChapter => {
+            if let Some(media) = state.media.as_mut() {
+                media.jump_chapter(command == Command::NextChapter);
             }
         }
         Command::DeinterlaceAuto | Command::DeinterlaceOn | Command::DeinterlaceOff => {
@@ -835,6 +970,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         Command::PanDown => pan_by(state, hwnd, (0.0, -1.0)),
         Command::TogglePlay
         | Command::ToggleMute
+        | Command::SeekStart
         | Command::SeekBack
         | Command::SeekForward
         | Command::KeyframeBack
@@ -847,6 +983,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             match command {
                 Command::TogglePlay => media.toggle_play(),
                 Command::ToggleMute => media.toggle_mute(),
+                Command::SeekStart => media.seek_start(),
                 Command::SeekBack | Command::SeekForward => {
                     let step = state.config.seek_step_sec as f64;
                     media.seek_by(command == Command::SeekForward, step)
@@ -1062,6 +1199,15 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         state.media.as_ref().map(|m| &m.content),
         Some(Content::Video(v)) if v.uses_mpv()
     );
+    let has_chapters = matches!(
+        state.media.as_ref().map(|m| &m.content),
+        Some(Content::Video(v)) if !v.chapters().is_empty()
+    );
+    let has_cover = matches!(
+        state.media.as_ref().map(|m| &m.content),
+        Some(Content::Audio(a)) if a.cover().is_some()
+    );
+    let animated = !media && state.is_animated();
     let subtitle_path = (!subtitle_tracks.is_empty()).then(|| state.file_path.clone());
     let subtitle_cmd_base = AUDIO_TRACK_CMD_BASE + audio_tracks.len() as u32;
     let osd = if video {
@@ -1084,6 +1230,14 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
             cmd.available(media, video)
                 && (cmd != Command::OpenMap || gps)
                 && (!matches!(cmd, Command::NextPage | Command::PreviousPage) || pages)
+                && (!matches!(
+                    cmd,
+                    Command::ToggleAnimPause | Command::AnimFrameBack | Command::AnimFrameForward
+                ) || animated)
+                && (!matches!(cmd, Command::RotateLeft | Command::RotateRight)
+                    || !media
+                    || uses_mpv)
+                && (cmd != Command::SaveAs || !media || has_cover)
         })
     });
     let mut previous_was_separator = true;
@@ -1109,7 +1263,28 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                                 track.selected,
                             );
                         }
+                        sub.separator();
+                        sub.item(
+                            Command::NextSubtitleTrack as u32,
+                            tr("Next subtitle track\tV"),
+                            false,
+                        );
                         menu.submenu(tr("Subtitles"), sub);
+                    }
+                }
+                if *cmd == Command::NextAudioTrack && has_chapters {
+                    if let Some(sub) = PopupMenu::new() {
+                        sub.item(
+                            Command::PrevChapter as u32,
+                            tr("Previous chapter\tShift+Left"),
+                            false,
+                        );
+                        sub.item(
+                            Command::NextChapter as u32,
+                            tr("Next chapter\tShift+Right"),
+                            false,
+                        );
+                        menu.submenu(tr("Chapters"), sub);
                     }
                 }
                 if *cmd == Command::NextAudioTrack && audio_tracks.len() > 1 {
@@ -1133,10 +1308,34 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                         Command::ToggleShuffle => queue.shuffle,
                         Command::ToggleKeepZoom => state.config.keep_zoom,
                         Command::ToggleCompare => state.compare.is_some(),
+                        Command::ToggleCheckerboard => state.config.checkerboard,
+                        Command::ToggleHistogram => state.show_histogram,
+                        Command::ToggleColorPicker => state.color_picker,
+                        Command::ToggleAnimPause => state.is_anim_paused(),
                         cmd => cmd.repeat_mode().is_some_and(|r| r == queue.repeat),
                     };
-                    let label = cmd.media_label(media).unwrap_or(*label);
+                    let label = if *cmd == Command::SaveAs && media {
+                        n("Save cover as...\tCtrl+S")
+                    } else {
+                        cmd.media_label(media).unwrap_or(*label)
+                    };
                     menu.item(*cmd as u32, tr(label), checked);
+                }
+                if *cmd == Command::ToggleAutoAdvance {
+                    if let Some(sub) = PopupMenu::new() {
+                        for (repeat_cmd, repeat_label) in [
+                            (Command::RepeatOff, n("No repeat")),
+                            (Command::RepeatAll, n("Repeat list")),
+                            (Command::RepeatOne, n("Repeat file")),
+                        ] {
+                            sub.item(
+                                repeat_cmd as u32,
+                                tr(repeat_label),
+                                repeat_cmd.repeat_mode() == Some(queue.repeat),
+                            );
+                        }
+                        menu.submenu(tr("Repeat"), sub);
+                    }
                 }
                 if *cmd == Command::NextAudioTrack && uses_mpv {
                     if let Some(sub) = PopupMenu::new() {
@@ -1297,6 +1496,8 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_MOUSELEAVE => {
             if let Some(media) = &state.media {
                 media.hide_preview();
+            } else if state.picker_cursor.take().is_some() {
+                redraw(hwnd);
             }
         }
         WM_CONTACT_SHEET => {
@@ -1357,6 +1558,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER if wparam.0 == IMAGE_LOADING_TIMER_ID => {
             if state.on_loading_timer() {
                 image_view::invalidate_loading(hwnd);
+            }
+        }
+        WM_TIMER if wparam.0 == TOAST_TIMER_ID => {
+            if state.clear_toast() {
+                redraw(hwnd);
             }
         }
         // A photo still decoding gets its full slideshow interval once it is shown.
@@ -1462,6 +1668,15 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let (Some(img), Some(view)) = (state.image.clone(), view_size(state)) else {
                 return LRESULT(0);
             };
+            if state.color_picker {
+                if let Some(px) = image_view::sample_pixel(state, &img, view, (pt.x, pt.y)) {
+                    let hex = px.hex();
+                    if snapshot::copy_text_to_clipboard(hwnd, &hex) {
+                        state.show_toast(format!("{}: {}", tr("Copied"), hex));
+                    }
+                }
+                return LRESULT(0);
+            }
             if state.zoom == ZoomMode::Fit {
                 let at = image_view::to_view(state, (pt.x, pt.y));
                 image_view::loupe_begin(state, &img, view, at);
@@ -1498,6 +1713,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             } else if state.loupe.is_some() {
                 let at = image_view::to_view(state, (pt.x, pt.y));
                 image_view::loupe_follow(state, &img, view, at);
+                redraw(hwnd);
+            } else if state.color_picker {
+                state.picker_cursor = Some((pt.x, pt.y));
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
                 redraw(hwnd);
             }
         }
@@ -1562,6 +1787,8 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let cursor = if state.drag.is_some() {
                 IDC_SIZEALL
+            } else if state.color_picker && state.media.is_none() {
+                IDC_CROSS
             } else if state.zoom != ZoomMode::Fit {
                 IDC_HAND
             } else {
@@ -1632,7 +1859,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let zoomed = state.media.is_none() && state.zoom != ZoomMode::Fit;
-            if vk == VK_ESCAPE && state.fullscreen.is_some() {
+            if vk == VK_ESCAPE && state.color_picker && state.media.is_none() {
+                state.color_picker = false;
+                state.picker_cursor = None;
+                redraw(hwnd);
+            } else if vk == VK_ESCAPE && state.fullscreen.is_some() {
                 execute(hwnd, Command::ToggleFullscreen);
             } else if let Some(cmd) =
                 Command::from_key(vk, ctrl_down(), shift_down(), state.media.is_some(), zoomed)
@@ -1860,7 +2091,62 @@ mod tests {
             Command::from_key(0xBC, false, false, true, false),
             Some(Command::FrameBack)
         ); // ,
-        assert_eq!(Command::from_key(0xBE, false, false, false, false), None); // '.' on a photo: to the Lister
+        assert_eq!(
+            Command::from_key(0xBE, false, false, false, false),
+            Some(Command::AnimFrameForward)
+        ); // '.' steps frames on animated photos
+        assert_eq!(
+            Command::from_key(0x4B, false, false, false, false),
+            Some(Command::ToggleAnimPause)
+        ); // K
+        assert_eq!(
+            Command::from_key(0x48, false, false, false, false),
+            Some(Command::FlipHorizontal)
+        ); // H
+        assert_eq!(
+            Command::from_key(0x48, false, true, false, false),
+            Some(Command::ToggleHistogram)
+        ); // Shift+H
+        assert_eq!(
+            Command::from_key(0x56, false, false, false, false),
+            Some(Command::FlipVertical)
+        ); // V on photo
+        assert_eq!(
+            Command::from_key(0x54, false, false, false, false),
+            Some(Command::ToggleCheckerboard)
+        ); // T
+        assert_eq!(
+            Command::from_key(0x58, false, false, false, false),
+            Some(Command::ToggleColorPicker)
+        ); // X
+        assert_eq!(
+            Command::from_key(0x24, false, false, false, false),
+            Some(Command::FirstFile)
+        ); // Home
+        assert_eq!(
+            Command::from_key(0x23, false, false, false, false),
+            Some(Command::LastFile)
+        ); // End
+        assert_eq!(
+            Command::from_key(0x24, false, false, true, false),
+            Some(Command::SeekStart)
+        ); // Home on media
+        assert_eq!(
+            Command::from_key(0x56, false, false, true, false),
+            Some(Command::NextSubtitleTrack)
+        ); // V on video
+        assert_eq!(
+            Command::from_key(0x25, false, true, true, false),
+            Some(Command::PrevChapter)
+        ); // Shift+Left
+        assert_eq!(
+            Command::from_key(0x27, false, true, true, false),
+            Some(Command::NextChapter)
+        ); // Shift+Right
+        assert_eq!(
+            Command::from_key(0x53, true, false, true, false),
+            Some(Command::SaveAs)
+        ); // Ctrl+S (cover on audio)
     }
 
     #[test]
@@ -1932,12 +2218,15 @@ mod tests {
 
     #[test]
     fn photo_keys_do_not_apply_to_media() {
-        // Z, E, L: their commands exist for photos only (`execute` ignores them elsewhere).
-        for vk in [0x5A, 0x45, 0x4C] {
+        // Z, H, T, X: their commands exist for photos only (`execute` ignores them elsewhere).
+        for vk in [0x5A, 0x48, 0x54, 0x58] {
             let cmd = Command::from_key(vk, false, false, true, false).expect("mapped");
             assert!(cmd.available(false, false), "{cmd:?} on a photo");
             assert!(!cmd.available(true, true), "{cmd:?} on a video");
         }
+        // E is available on photos, videos, and audio.
+        let info = Command::from_key(0x45, false, false, true, false).expect("mapped");
+        assert!(info.available(false, false) && info.available(true, true) && info.available(true, false));
         // Player keys of video only don't act on audio either.
         let faster = Command::from_key(0xDD, false, false, true, false).expect("mapped");
         assert!(faster.available(true, true) && !faster.available(true, false));

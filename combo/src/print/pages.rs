@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::image_cache::{self, DecodeOptions, DecodedImage};
+use crate::image_cache::{self, DecodeOptions, DecodedImage, ViewTransform};
 use mediares_core::probe::MediaType;
 
 #[derive(Clone)]
@@ -12,20 +12,12 @@ pub(crate) struct Source {
     pub path: PathBuf,
     pub kind: MediaType,
     pub options: DecodeOptions,
-    pub quarter_turns: u8,
+    pub transform: ViewTransform,
 }
 
 impl Source {
-    pub fn turn(&self, mut image: Arc<DecodedImage>) -> Arc<DecodedImage> {
-        match self.quarter_turns % 4 {
-            3 => Arc::new(image_cache::rotated(&image, false)),
-            n => {
-                for _ in 0..n {
-                    image = Arc::new(image_cache::rotated(&image, true));
-                }
-                image
-            }
-        }
+    pub fn turn(&self, image: Arc<DecodedImage>) -> Arc<DecodedImage> {
+        self.transform.apply_decoded(image)
     }
 
     pub fn decode(&self, page: u32, cancelled: &dyn Fn() -> bool) -> Option<Arc<DecodedImage>> {

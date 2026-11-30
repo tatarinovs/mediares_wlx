@@ -763,6 +763,67 @@ pub fn is_animated_png(path: &Path) -> bool {
     png_is_animated(BufReader::new(file))
 }
 
+/// Returns `true` when `path` is an animated WebP containing at least two `ANMF` frame chunks.
+pub fn is_animated_webp(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    webp_is_animated(BufReader::new(file))
+}
+
+/// Returns `true` when `path` is a multi-frame animated GIF, APNG, or WebP.
+pub fn is_animated_image(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    if n >= 6 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
+        let _ = file.seek(SeekFrom::Start(0));
+        gif_has_multiple_frames(BufReader::new(file))
+    } else if n >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        let _ = file.seek(SeekFrom::Start(0));
+        png_is_animated(BufReader::new(file))
+    } else if n >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        let _ = file.seek(SeekFrom::Start(0));
+        webp_is_animated(BufReader::new(file))
+    } else {
+        false
+    }
+}
+
+fn webp_is_animated<R: std::io::Read + Seek>(mut r: R) -> bool {
+    const MAX_CHUNKS: usize = 128;
+
+    let mut head = [0u8; 12];
+    if r.read_exact(&mut head).is_err() || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+        return false;
+    }
+
+    let mut anmf_count = 0u32;
+    for _ in 0..MAX_CHUNKS {
+        let mut hdr = [0u8; 8];
+        if r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let fourcc = &hdr[0..4];
+        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if fourcc == b"ANMF" {
+            anmf_count += 1;
+            if anmf_count >= 2 {
+                return true;
+            }
+        }
+        let padded = i64::from(size) + i64::from(size & 1);
+        if r.seek(SeekFrom::Current(padded)).is_err() {
+            break;
+        }
+    }
+    false
+}
+
 fn png_is_animated<R: std::io::Read + Seek>(mut r: R) -> bool {
     const MAX_CHUNKS: usize = 1024;
 
@@ -802,7 +863,9 @@ fn png_is_animated<R: std::io::Read + Seek>(mut r: R) -> bool {
 
 #[cfg(test)]
 mod gif_tests {
-    use super::{decode_file, gif_has_multiple_frames, header_dimensions, png_is_animated};
+    use super::{
+        decode_file, gif_has_multiple_frames, header_dimensions, png_is_animated, webp_is_animated,
+    };
     use crate::probe::MediaType;
     use std::io::Cursor;
 
@@ -904,5 +967,43 @@ mod gif_tests {
         assert_eq!((decoded.width(), decoded.height()), (3, 2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn webp_chunk(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len() + (body.len() & 1));
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn wrap_webp(chunks: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + chunks.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(chunks);
+        out
+    }
+
+    #[test]
+    fn static_and_animated_webp_detection() {
+        let static_webp = wrap_webp(&webp_chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]));
+        assert!(!webp_is_animated(Cursor::new(&static_webp)));
+
+        // Odd-sized chunk before ANMF verifies RIFF 2-byte padding handling.
+        let mut one_frame = webp_chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        one_frame.extend_from_slice(&webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        one_frame.extend_from_slice(&webp_chunk(b"ANMF", &[0; 17]));
+        assert!(!webp_is_animated(Cursor::new(&wrap_webp(&one_frame))));
+
+        let mut two_frames = one_frame.clone();
+        two_frames.extend_from_slice(&webp_chunk(b"ANMF", &[0; 16]));
+        assert!(webp_is_animated(Cursor::new(&wrap_webp(&two_frames))));
+
+        assert!(!webp_is_animated(Cursor::new(b"not a webp")));
     }
 }

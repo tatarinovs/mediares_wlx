@@ -91,6 +91,7 @@ const IDC_CONTACT_COLUMNS: i32 = 142;
 const IDC_CONTACT_ROWS: i32 = 143;
 const IDC_SEPARATE_MEDIA_TYPES: i32 = 144;
 const IDC_UPDATE_DETECT: i32 = 145;
+const IDC_CHECKERBOARD: i32 = 146;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -533,6 +534,7 @@ unsafe fn accept(dlg: HWND, ctx: &Context) {
     cfg.slideshow_seconds = selected(dlg, pages, IDC_SLIDESHOW, &ctx.slideshow_seconds)
         .unwrap_or(cfg.slideshow_seconds);
     cfg.photo_background = ctx.background.get();
+    cfg.checkerboard = is_checked(dlg, pages, IDC_CHECKERBOARD);
     cfg.no_upscale = is_checked(dlg, pages, IDC_NO_UPSCALE);
     cfg.smooth_zoom = is_checked(dlg, pages, IDC_SMOOTH_ZOOM);
     cfg.keep_zoom = is_checked(dlg, pages, IDC_KEEP_ZOOM);

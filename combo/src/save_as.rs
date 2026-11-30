@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::file_actions::show_error;
 use crate::i18n::tr;
+use crate::image_cache::ViewTransform;
 use crate::snapshot::{unique_path, PictureFormat as Format, JPEG_QUALITY};
 use crate::state::same_path;
 
@@ -36,33 +37,24 @@ use crate::state::same_path;
 static LAST_PNG: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a target and saves the photo `source` (`page`: the page shown of a multi-page file),
-/// turned by `quarter_turns` clockwise like on screen (`auto_rotate`: EXIF orientation applied,
-/// as in the viewer).
+/// transformed by `transform` like on screen (`auto_rotate`: EXIF orientation applied, as in the
+/// viewer). Returns the saved path on success.
 pub unsafe fn save_as(
     owner: HWND,
     source: &Path,
     page: Option<u32>,
-    quarter_turns: u8,
+    transform: ViewTransform,
     auto_rotate: bool,
-) {
-    let Some((target, format)) = ask_target(owner, source, page) else {
-        return;
-    };
+) -> Option<PathBuf> {
+    let (target, format) = ask_target(owner, source, page)?;
     LAST_PNG.store(format == Format::Png, Ordering::Relaxed);
     if same_path(&target, source) {
         show_error(owner, tr("Cannot save over the open file."));
-        return;
+        return None;
     }
     let previous = LoadCursorW(None, IDC_WAIT).map(|c| SetCursor(Some(c)));
     let page = page.unwrap_or(0);
-    let ok = write(
-        source,
-        page,
-        &target,
-        format,
-        quarter_turns % 4,
-        auto_rotate,
-    );
+    let ok = write(source, page, &target, format, transform, auto_rotate);
     if let Ok(previous) = previous {
         SetCursor(Some(previous));
     }
@@ -71,7 +63,52 @@ pub unsafe fn save_as(
             owner,
             &format!("{}:\n{}", tr("Could not save"), target.display()),
         );
+        return None;
     }
+    Some(target)
+}
+
+/// Asks for a target and saves the album cover (`cover_bytes` if embedded, else `cover_image`).
+/// Writes embedded bytes losslessly when the target format matches.
+pub unsafe fn save_cover(
+    owner: HWND,
+    track: &Path,
+    cover_bytes: Option<&[u8]>,
+    cover_image: &crate::image_cache::DecodedImage,
+) -> Option<PathBuf> {
+    let cover_source = track.with_file_name(format!(
+        "{}_cover",
+        track.file_stem().unwrap_or_default().to_string_lossy()
+    ));
+    let (target, format) = ask_target(owner, &cover_source, None)?;
+    LAST_PNG.store(format == Format::Png, Ordering::Relaxed);
+    let previous = LoadCursorW(None, IDC_WAIT).map(|c| SetCursor(Some(c)));
+    let ok = mediares_core::file_write::replace(&target, |out| {
+        if let Some(bytes) = cover_bytes {
+            let same = match format {
+                Format::Jpeg => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                Format::Png => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            };
+            if same {
+                return out.write_all(bytes);
+            }
+        }
+        let img = crate::image_cache::to_dynamic(cover_image)
+            .ok_or_else(|| io::Error::other("could not read cover image"))?;
+        encode(img, None, out, format)
+    })
+    .is_ok();
+    if let Ok(previous) = previous {
+        SetCursor(Some(previous));
+    }
+    if !ok {
+        show_error(
+            owner,
+            &format!("{}:\n{}", tr("Could not save"), target.display()),
+        );
+        return None;
+    }
+    Some(target)
 }
 
 /// Writes into a temporary file next to `target` and only then replaces it: a failure leaves an
@@ -81,11 +118,11 @@ fn write(
     page: u32,
     target: &Path,
     format: Format,
-    quarter_turns: u8,
+    transform: ViewTransform,
     auto_rotate: bool,
 ) -> bool {
     mediares_core::file_write::replace(target, |out| {
-        write_to(source, page, out, format, quarter_turns, auto_rotate)
+        write_to(source, page, out, format, transform, auto_rotate)
     })
     .is_ok()
 }
@@ -95,11 +132,11 @@ fn write_to(
     page: u32,
     out: &mut dyn Write,
     format: Format,
-    quarter_turns: u8,
+    transform: ViewTransform,
     auto_rotate: bool,
 ) -> io::Result<()> {
     let kind = probe_file(source);
-    if quarter_turns == 0 {
+    if transform.is_identity() {
         if kind == MediaType::StandardImage && copy_matching(source, format, out)? {
             return Ok(());
         }
@@ -107,12 +144,10 @@ fn write_to(
             return out.write_all(&bytes);
         }
     }
-    let Some((mut img, exif)) = decode_oriented(source, kind, auto_rotate, page) else {
+    let Some((img, exif)) = decode_oriented(source, kind, auto_rotate, page) else {
         return Err(io::Error::other("could not decode the source image"));
     };
-    for _ in 0..quarter_turns {
-        img = img.rotate90();
-    }
+    let img = transform.apply_dynamic(img);
     encode(img, exif.as_ref(), out, format)
 }
 
@@ -352,7 +387,11 @@ mod tests {
 
         // Turned: re-encoded; the JPEG gets the pixels turned and no alpha.
         let jpg = dir.join("b.jpg");
-        assert!(write(&png, 0, &jpg, Format::Jpeg, 1, true));
+        let rot90 = ViewTransform {
+            quarter_turns: 1,
+            flip_h: false,
+        };
+        assert!(write(&png, 0, &jpg, Format::Jpeg, rot90, true));
         let back = mediares_core::image::open(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (1, 2));
         assert!(!back.color().has_alpha());
@@ -368,7 +407,11 @@ mod tests {
         std::fs::write(&broken, [0xFF, 0xD8, 0xFF, 0x00, 0x13, 0x37]).unwrap();
         std::fs::write(&target, b"precious").unwrap();
 
-        assert!(!write(&broken, 0, &target, Format::Png, 1, true));
+        let rot90 = ViewTransform {
+            quarter_turns: 1,
+            flip_h: false,
+        };
+        assert!(!write(&broken, 0, &target, Format::Png, rot90, true));
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 2, "no temporary file left behind");
@@ -378,7 +421,7 @@ mod tests {
         RgbaImage::from_pixel(2, 1, mediares_core::image::Rgba([1, 2, 3, 255]))
             .save(&png)
             .unwrap();
-        assert!(write(&png, 0, &target, Format::Png, 1, true));
+        assert!(write(&png, 0, &target, Format::Png, rot90, true));
         assert_eq!(mediares_core::image::open(&target).unwrap().width(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }

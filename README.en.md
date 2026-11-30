@@ -63,8 +63,10 @@ The viewer (**F3** / **Ctrl+Q**) also provides thumbnails for Total Commander (p
 
 Features:
 
-- Zoom, magnifier, rotation, two-photo comparison and slideshow.
-- EXIF display and shooting location on a map.
+- Zoom, magnifier, rotation, horizontal/vertical flip, two-photo comparison and slideshow.
+- Animated GIF, APNG and animated WebP with pause, frame stepping and checkerboard transparency.
+- RGB / luminance histogram overlay and pixel color picker (click copies HEX).
+- File info dialog (EXIF, DPI, AI parameters, plus video and audio streams) with clipboard copy and shooting location on a map.
 - Save as JPEG/PNG, copy, print and open in an external editor.
 - Print multipage TIFFs: all pages or selected numbers and ranges (e.g. `1-3, 5`), with page navigation in the preview.
 - Lossless JPEG rotation and metadata removal.
@@ -78,15 +80,15 @@ Features:
 
 **Video:** MP4, MKV, AVI, MOV, WMV, WebM, M4V, 3GP, FLV, TS, MTS, MPEG, VOB and other formats when codecs are available.
 
-**Audio:** MP3, MP2, FLAC, WAV, OGG, M4A/M4B, AAC, AIFF, CAF, MKA, WMA, Opus and AC3. Displays tags, cover art and lyrics when present in the file.
+**Audio:** MP3, MP2, FLAC, WAV, OGG, M4A/M4B, AAC, AIFF, CAF, MKA, WMA, Opus and AC3. Displays tags, cover art (can be saved) and lyrics (embedded or sidecar `.lrc`/`.txt` with synced highlight).
 
 ![Audio playback](docs/screenshots/audio.png)
 
 Features:
 
-- Playlist from the current folder or an M3U/M3U8 file, repeat and shuffle.
-- Seeking, frame stepping, video playback speed and audio track selection.
-- Subtitle track selection and deinterlace mode in the video context menu when using libmpv.
+- Playlist from the current folder or an M3U/M3U8 file, Repeat submenu and shuffle.
+- Seeking, chapter navigation, frame stepping, video playback speed, video rotation (libmpv), audio track and subtitle selection.
+- Subtitle track selection, chapters submenu and deinterlace mode in the video context menu when using libmpv.
 - Video timeline previews, chapters and A–B repeat.
 - Save a frame or create a contact sheet.
 - Resume video from the last position.
@@ -110,6 +112,8 @@ Download the compact x64 version for Mediares from the [releases page](https://g
 |---|---|
 | Next file | `PgDn`, `N`, `Space` (photos) |
 | Previous file | `PgUp`, `P`, `Backspace` |
+| First / last file | `Home` / `End` |
+| File info | `E` |
 | Fullscreen | `Enter`, `F`, `F11` or double-click; `Esc` — exit |
 | On-screen information (OSD) | `O` or `I` |
 | Settings | `S` |
@@ -128,12 +132,16 @@ Download the compact x64 version for Mediares from the [releases page](https://g
 | Pan a zoomed photo | Arrow keys or drag |
 | Magnifier in fit mode | Hold the left mouse button |
 | TIFF pages | `←` / `→`; when zoomed — `Ctrl+PgUp` / `Ctrl+PgDn` |
+| Animation pause / frames | `K` / `,` / `.` (GIF, APNG, WebP) |
 | Rotate left / right | `L` / `R` |
+| Flip horizontally / vertically | `H` / `V` |
 | Save JPEG rotation losslessly | `Ctrl+R` |
 | Keep zoom when browsing | `Z` |
+| Checkerboard transparency | `T` |
+| Histogram / pixel color picker | `Shift+H` / `X` (`Esc` to exit) |
 | Compare two photos | `C`; press again to exit |
 | Slideshow | `F5` |
-| EXIF / shooting location on map | `E` / `G` |
+| Shooting location on map | `G` |
 | Save as JPEG or PNG | `Ctrl+S` |
 
 By default, the mouse wheel browses photos and `Ctrl+wheel` zooms. You can swap this behavior in settings. In multipage TIFF files, the wheel browses pages first.
@@ -143,15 +151,18 @@ By default, the mouse wheel browses photos and `Ctrl+wheel` zooms. You can swap 
 | Action | Keys / mouse |
 |---|---|
 | Pause / play | `Space`, `K`, click video or cover art |
-| Seek | `←` / `→` or playback timeline |
+| Seek / jump to start (0:00) | `←` / `→` or timeline / `Home` |
 | Total / remaining time | Click time counter on transport bar |
 | Next / previous keyframe (±1 s in audio) | `↑` / `↓` |
+| Previous / next chapter | `Shift+←` / `Shift+→` |
 | Previous / next frame | `,` / `.` (forward only for MPG/MPEG/VOB) |
 | Video speed / reset | `[` / `]` / `\` |
+| Rotate video (libmpv) | `L` / `R` |
 | Volume / mute | `+` / `−`, `Ctrl+wheel` / `M` |
 | Save frame / create contact sheet | `Shift+S` / `Ctrl+Shift+S` |
+| Save audio cover art | `Ctrl+S` |
 | A–B repeat: start, end, disable | Press `A` in sequence |
-| Next audio track | `B` |
+| Next audio track / subtitles (libmpv) | `B` / `V` |
 | Lyrics / cover art | `Y` |
 
 ## Metadata and columns
