@@ -136,7 +136,7 @@ impl Command {
             n("Checkerboard transparency\tT"),
         )),
         Some((Command::ToggleHistogram, n("Histogram\tShift+H"))),
-        Some((Command::ToggleColorPicker, n("Color picker\tX"))),
+        Some((Command::ToggleColorPicker, n("Color picker\tI"))),
         None,
         Some((Command::Slower, n("Slower\t["))),
         Some((Command::Faster, n("Faster\t]"))),
@@ -277,28 +277,29 @@ impl Command {
         }
         if media && !ctrl {
             let player = match vk {
-                0x20 | 0x4B => Some(TogglePlay), // Space, K
-                0x24 => Some(SeekStart),         // Home
+                0x20 | 0x4B => Some(TogglePlay),  // Space, K
+                0x30 | 0x60 => Some(SeekStart),   // 0 / numpad 0
+                0x24 if shift => Some(SeekStart), // Shift+Home
                 0x25 if shift => Some(PrevChapter),
                 0x27 if shift => Some(NextChapter),
-                0x25 => Some(SeekBack),          // Left: -step (5 s by default)
-                0x27 => Some(SeekForward),       // Right: +step
-                0x26 => Some(KeyframeForward),   // Up: next key frame (audio: +1 s)
-                0x28 => Some(KeyframeBack),      // Down: previous key frame (audio: -1 s)
-                0xBB | 0x6B => Some(VolumeUp),   // '+' / numpad +
+                0x25 => Some(SeekBack),        // Left: -step (5 s by default)
+                0x27 => Some(SeekForward),     // Right: +step
+                0x26 => Some(KeyframeForward), // Up: next key frame (audio: +1 s)
+                0x28 => Some(KeyframeBack),    // Down: previous key frame (audio: -1 s)
+                0xBB | 0x6B => Some(VolumeUp), // '+' / numpad +
                 0xBD | 0x6D => Some(VolumeDown), // '-' / numpad -
-                0x4D => Some(ToggleMute),        // M
-                0xDB => Some(Slower),            // [
-                0xDD => Some(Faster),            // ]
-                0xDC => Some(NormalSpeed),       // \
-                0xBC => Some(FrameBack),         // ,
-                0xBE => Some(FrameForward),      // .
-                0x41 => Some(AbLoop),            // A
-                0x59 => Some(ShowLyrics),        // Y
-                0x42 => Some(NextAudioTrack),    // B
+                0x4D => Some(ToggleMute),      // M
+                0xDB => Some(Slower),          // [
+                0xDD => Some(Faster),          // ]
+                0xDC => Some(NormalSpeed),     // \
+                0xBC => Some(FrameBack),       // ,
+                0xBE => Some(FrameForward),    // .
+                0x41 => Some(AbLoop),          // A
+                0x59 => Some(ShowLyrics),      // Y
+                0x42 => Some(NextAudioTrack),  // B
                 0x56 => Some(NextSubtitleTrack), // V
-                0x4C => Some(RotateLeft),        // L
-                0x52 => Some(RotateRight),       // R
+                0x4C => Some(RotateLeft),      // L
+                0x52 => Some(RotateRight),     // R
                 _ => None,
             };
             if player.is_some() {
@@ -337,7 +338,8 @@ impl Command {
         }
         zoom.or(match vk {
             0x0D | 0x46 | 0x7A => Some(ToggleFullscreen), // Enter, F, F11
-            0x4F | 0x49 => Some(ToggleOsd),               // O, I
+            0x4F => Some(ToggleOsd),                      // O
+            0x49 => Some(ToggleColorPicker),              // I
             0x74 => Some(ToggleSlideshow),                // F5
             0x45 => Some(ShowExif),                       // E
             0x47 => Some(OpenMap),                        // G
@@ -348,7 +350,6 @@ impl Command {
             0x48 => Some(FlipHorizontal),                 // H
             0x56 => Some(FlipVertical),                   // V
             0x54 => Some(ToggleCheckerboard),             // T
-            0x58 => Some(ToggleColorPicker),              // X
             0x4B => Some(ToggleAnimPause),                // K
             0xBC => Some(AnimFrameBack),                  // ,
             0xBE => Some(AnimFrameForward),               // .

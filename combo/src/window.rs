@@ -25,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_PARENTCLOSING, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TRACK_POPUP_MENU_FLAGS, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD,
-    WS_CLIPCHILDREN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
+    WS_CHILD, WS_CLIPCHILDREN,
 };
 
 use mediares_core::tc_api::{
@@ -222,7 +222,11 @@ unsafe fn get_live_state<'a>(hwnd: HWND) -> Option<&'a mut ViewerState> {
     let mut class = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut class) as usize;
     let ours = HSTRING::from_wide(&class[..len]) == CLASS_NAME.to_hstring();
-    if ours { get_state(hwnd) } else { None }
+    if ours {
+        get_state(hwnd)
+    } else {
+        None
+    }
 }
 
 unsafe fn redraw(hwnd: HWND) {
@@ -586,7 +590,8 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             }
         }
         Command::AnimFrameBack | Command::AnimFrameForward => {
-            if let Some((idx, total)) = state.step_anim_frame(command == Command::AnimFrameForward) {
+            if let Some((idx, total)) = state.step_anim_frame(command == Command::AnimFrameForward)
+            {
                 let label = if total > 0 {
                     format!("{} {}/{}", tr("Frame"), idx, total)
                 } else {
@@ -790,9 +795,13 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 let (path, transform) = (state.file_path.clone(), state.transform);
                 let page = state.shown_page();
                 let auto_rotate = state.config.auto_rotate_exif;
-                if let Some(target) =
-                    save_as::save_as(dialog::modal_owner(hwnd), &path, page, transform, auto_rotate)
-                {
+                if let Some(target) = save_as::save_as(
+                    dialog::modal_owner(hwnd),
+                    &path,
+                    page,
+                    transform,
+                    auto_rotate,
+                ) {
                     if let Some(state) = get_live_state(hwnd) {
                         state.show_toast(format!(
                             "{}: {}",
@@ -808,12 +817,9 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 .and_then(|a| a.cover_for_save())
             {
                 let path = state.file_path.clone();
-                if let Some(target) = save_as::save_cover(
-                    dialog::modal_owner(hwnd),
-                    &path,
-                    bytes,
-                    &img,
-                ) {
+                if let Some(target) =
+                    save_as::save_cover(dialog::modal_owner(hwnd), &path, bytes, &img)
+                {
                     if let Some(media) = get_live_state(hwnd).and_then(|s| s.media.as_mut()) {
                         media.show_status(format!(
                             "{}: {}",
@@ -1412,7 +1418,8 @@ unsafe extern "system" fn wnd_proc(
             | WM_SEEK_PREVIEW | WM_DIR_SCANNED | WM_IMAGE_READY | WM_GIF_FRAME
             | WM_PLAYLIST_READY | WM_TIMER | WM_SHOWWINDOW | WM_APPCOMMAND | WM_SIZE
             | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
-            | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN => {}
+            | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN
+            | WM_SYSKEYDOWN => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         if let Some(result) = access::nested(hwnd, msg, wparam, lparam) {
@@ -1882,6 +1889,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 forward_to_lister(state, wparam, lparam);
             }
         }
+        WM_SYSKEYDOWN if (wparam.0 as u16) == 0x0D && (lparam.0 & (1 << 29)) != 0 => {
+            execute(hwnd, Command::ShowExif);
+        }
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
@@ -2116,9 +2126,9 @@ mod tests {
             Some(Command::ToggleCheckerboard)
         ); // T
         assert_eq!(
-            Command::from_key(0x58, false, false, false, false),
+            Command::from_key(0x49, false, false, false, false),
             Some(Command::ToggleColorPicker)
-        ); // X
+        ); // I
         assert_eq!(
             Command::from_key(0x24, false, false, false, false),
             Some(Command::FirstFile)
@@ -2129,8 +2139,20 @@ mod tests {
         ); // End
         assert_eq!(
             Command::from_key(0x24, false, false, true, false),
-            Some(Command::SeekStart)
+            Some(Command::FirstFile)
         ); // Home on media
+        assert_eq!(
+            Command::from_key(0x23, false, false, true, false),
+            Some(Command::LastFile)
+        ); // End on media
+        assert_eq!(
+            Command::from_key(0x30, false, false, true, false),
+            Some(Command::SeekStart)
+        ); // 0 on media
+        assert_eq!(
+            Command::from_key(0x24, false, true, true, false),
+            Some(Command::SeekStart)
+        ); // Shift+Home on media
         assert_eq!(
             Command::from_key(0x56, false, false, true, false),
             Some(Command::NextSubtitleTrack)
@@ -2178,7 +2200,7 @@ mod tests {
         assert_eq!(key(0x28), Some(Command::Next)); // Down
         assert_eq!(key(0x26), Some(Command::Previous)); // Up
         assert_eq!(key(0x22), Some(Command::Next)); // PgDn
-        // Pages are a photo's: on audio/video the arrows seek.
+                                                    // Pages are a photo's: on audio/video the arrows seek.
         assert!(!Command::NextPage.available(true, false));
     }
 
@@ -2218,15 +2240,19 @@ mod tests {
 
     #[test]
     fn photo_keys_do_not_apply_to_media() {
-        // Z, H, T, X: their commands exist for photos only (`execute` ignores them elsewhere).
-        for vk in [0x5A, 0x48, 0x54, 0x58] {
+        // Z, H, T, I: their commands exist for photos only (`execute` ignores them elsewhere).
+        for vk in [0x5A, 0x48, 0x54, 0x49] {
             let cmd = Command::from_key(vk, false, false, true, false).expect("mapped");
             assert!(cmd.available(false, false), "{cmd:?} on a photo");
             assert!(!cmd.available(true, true), "{cmd:?} on a video");
         }
         // E is available on photos, videos, and audio.
         let info = Command::from_key(0x45, false, false, true, false).expect("mapped");
-        assert!(info.available(false, false) && info.available(true, true) && info.available(true, false));
+        assert!(
+            info.available(false, false)
+                && info.available(true, true)
+                && info.available(true, false)
+        );
         // Player keys of video only don't act on audio either.
         let faster = Command::from_key(0xDD, false, false, true, false).expect("mapped");
         assert!(faster.available(true, true) && !faster.available(true, false));

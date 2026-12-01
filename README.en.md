@@ -113,9 +113,9 @@ Download the compact x64 version for Mediares from the [releases page](https://g
 | Next file | `PgDn`, `N`, `Space` (photos) |
 | Previous file | `PgUp`, `P`, `Backspace` |
 | First / last file | `Home` / `End` |
-| File info | `E` |
+| File info | `E`, `Alt+Enter` |
 | Fullscreen | `Enter`, `F`, `F11` or double-click; `Esc` — exit |
-| On-screen information (OSD) | `O` or `I` |
+| On-screen information (OSD) | `O` |
 | Settings | `S` |
 | Copy image, frame or cover art | `Ctrl+C` |
 | Print preview and printing | `Ctrl+P` |
@@ -138,7 +138,7 @@ Download the compact x64 version for Mediares from the [releases page](https://g
 | Save JPEG rotation losslessly | `Ctrl+R` |
 | Keep zoom when browsing | `Z` |
 | Checkerboard transparency | `T` |
-| Histogram / pixel color picker | `Shift+H` / `X` (`Esc` to exit) |
+| Histogram / pixel color picker | `Shift+H` / `I` (`Esc` to exit) |
 | Compare two photos | `C`; press again to exit |
 | Slideshow | `F5` |
 | Shooting location on map | `G` |
@@ -151,7 +151,7 @@ By default, the mouse wheel browses photos and `Ctrl+wheel` zooms. You can swap 
 | Action | Keys / mouse |
 |---|---|
 | Pause / play | `Space`, `K`, click video or cover art |
-| Seek / jump to start (0:00) | `←` / `→` or timeline / `Home` |
+| Seek / jump to start (0:00) | `←` / `→` or timeline / `0`, `Shift+Home` |
 | Total / remaining time | Click time counter on transport bar |
 | Next / previous keyframe (±1 s in audio) | `↑` / `↓` |
 | Previous / next chapter | `Shift+←` / `Shift+→` |

@@ -76,12 +76,12 @@ Neighbouring photos are loaded in advance, so paging is instant.
   Keep the zoom ............ Z (the next photo at the same zoom and spot)
   Checkerboard background .. T (for transparent areas)
   Histogram ................ Shift+H (RGB + luminance overlay)
-  Color picker ............. X (click copies #RRGGBB, Esc to exit)
+  Color picker ............. I (click copies #RRGGBB, Esc to exit)
   Compare with this photo .. C (two photos side by side, shared zoom)
   Full screen .............. Enter, F, F11, double click; Esc to leave
-  Info line (OSD) .......... O or I
+  Info line (OSD) .......... O
   Slideshow ................ F5
-  File info ................ E (EXIF/DPI/AI for photos, video & audio specs)
+  File info ................ E, Alt+Enter (EXIF/DPI/AI for photos, video & audio specs)
   Where it was taken ....... G (OpenStreetMap; photos with GPS)
   Copy image ............... Ctrl+C
   Save as .................. Ctrl+S
@@ -174,7 +174,7 @@ subtitle track selection, chapters and deinterlace mode (Auto / On / Off).
   Play / pause ............. Space, K, click on the video
   Loupe while paused ....... hold the left mouse button on the video
   Seek ±5 seconds .......... ← / →, click on the progress bar
-  Seek to start (0:00) ..... Home (last file — End)
+  Seek to start (0:00) ..... 0, Shift+Home (first / last file — Home / End)
   Total / remaining time ... click on the time counter on the bar
   Next / previous key frame  ↑ / ↓ (audio: ±1 second)
   Previous / next chapter .. Shift+← / Shift+→
@@ -194,7 +194,7 @@ subtitle track selection, chapters and deinterlace mode (Auto / On / Off).
   Subtitles (libmpv) ....... V (next subtitle track)
   Lyrics ................... Y (embedded or sidecar .lrc/.txt, synced LRC)
   Save cover as ............ Ctrl+S (audio, when cover art is present)
-  File info ................ E (video, audio streams and tags)
+  File info ................ E, Alt+Enter (video, audio streams and tags)
   Copy frame / album art ... Ctrl+C
   Open in editor ........... F4
   Show in folder ........... Ctrl+Enter
