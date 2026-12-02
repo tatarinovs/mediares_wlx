@@ -168,8 +168,10 @@ Haswell / AMD Excavator; if unsure, take x86_64.
 
 The files of the folder (or of an opened .m3u playlist) play one after
 another. The Repeat submenu and shuffle are in the right-click menu and
-in the settings. When using libmpv, the video context menu also offers
-subtitle track selection, chapters and deinterlace mode (Auto / On / Off).
+in the settings. Choose a subtitle track using CC on the transport bar or
+Subtitles in the context menu. On Windows 10 and later, Media Foundation
+reads MKV text tracks and same-named .srt and .vtt files next to the video.
+The context menu also offers chapters and libmpv deinterlacing.
 
   Play / pause ............. Space, K, click on the video
   Loupe while paused ....... hold the left mouse button on the video
@@ -191,7 +193,7 @@ subtitle track selection, chapters and deinterlace mode (Auto / On / Off).
                              picture; 4x4, set in the settings)
   A-B loop ................. A (start, end, off)
   Audio track .............. B (next one)
-  Subtitles (libmpv) ....... V (next subtitle track)
+  Subtitles ................ CC or V (next subtitle track)
   Lyrics ................... Y (embedded or sidecar .lrc/.txt, synced LRC)
   Save cover as ............ Ctrl+S (audio, when cover art is present)
   File info ................ E, Alt+Enter (video, audio streams and tags)

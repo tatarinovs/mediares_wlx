@@ -6,6 +6,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_MEDIA_EVENT: u32 = WM_APP + 0x10;
+/// Internal notification used by both backends.
+pub const SUBTITLE_TRACKS_CHANGED: i32 = -1;
 
 pub fn next_token() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);

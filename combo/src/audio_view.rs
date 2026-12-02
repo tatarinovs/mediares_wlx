@@ -81,7 +81,7 @@ impl Backend {
         // Validate the current source; a disk-cache hit can outlive access or codec changes.
         let duration = mediares_core::mf_audio::probe_audio_meta(path)?.duration_sec;
         let surface = Surface::new(viewer, false)?;
-        let player = VideoPlayer::new(surface.0, viewer).ok()?;
+        let player = VideoPlayer::new(surface.0, viewer, false).ok()?;
         transport_bar::restore_audio_level(&player);
         player.open(path, false).ok()?;
         Some(Backend::Engine {

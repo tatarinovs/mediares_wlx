@@ -74,6 +74,7 @@ commands! {
     NextAudioTrack,
     ChooseAudioTrack,
     NextSubtitleTrack,
+    ChooseSubtitleTrack,
     PrevChapter,
     NextChapter,
     SaveContactSheet,
@@ -174,8 +175,9 @@ impl Command {
         use Command::*;
         match self {
             SaveFrame | Slower | Faster | NormalSpeed | FrameBack | FrameForward
-            | NextAudioTrack | ChooseAudioTrack | NextSubtitleTrack | PrevChapter | NextChapter
-            | SaveContactSheet | DeinterlaceAuto | DeinterlaceOn | DeinterlaceOff => video,
+            | NextAudioTrack | ChooseAudioTrack | NextSubtitleTrack | ChooseSubtitleTrack
+            | PrevChapter | NextChapter | SaveContactSheet | DeinterlaceAuto | DeinterlaceOn
+            | DeinterlaceOff => video,
             RotateLeft | RotateRight => !media || video,
             TogglePlay | ToggleMute | ToggleAutoAdvance | RepeatOff | RepeatAll | RepeatOne
             | ToggleShuffle | AbLoop | SeekStart => media,

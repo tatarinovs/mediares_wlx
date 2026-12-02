@@ -10,6 +10,8 @@
 //! threads and are forwarded to the viewer as [`WM_MEDIA_EVENT`] (`wparam` = event, `lparam` =
 //! param 1).
 
+mod subtitles;
+
 use mediares_core::mf_api;
 use std::cell::Cell;
 use std::path::Path;
@@ -57,6 +59,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::i18n::tr;
 use crate::transport_bar::{clamp_to_duration, Transport};
+use subtitles::{Cues, Subtitles};
 
 use crate::media_events::{Event, Events};
 
@@ -84,6 +87,9 @@ struct Output {
     dirty: bool,
     /// OSD text on the last presented frame.
     last_osd: Option<String>,
+    last_subtitle: Option<Arc<str>>,
+    subtitle_font: Option<(i32, crate::gdi::Font)>,
+    subtitle_inset: i32,
 }
 
 /// Info line drawn into the video frame (GDI on the swap chain's back buffer).
@@ -147,18 +153,93 @@ impl Output {
             last_pts: None,
             dirty: true,
             last_osd: None,
+            last_subtitle: None,
+            subtitle_font: None,
+            subtitle_inset: 0,
         })
     }
 }
 
-unsafe fn draw_osd(swap_chain: &IDXGISwapChain1, osd: &Osd<'_>) {
-    let Ok(surface) = swap_chain.GetBuffer::<IDXGISurface1>(0) else {
+unsafe fn draw_text(out: &mut Output, osd: Option<Osd<'_>>, subtitle: Option<&str>) {
+    let Ok(surface) = out.swap_chain.GetBuffer::<IDXGISurface1>(0) else {
         return;
     };
     // `false`: keep the frame that was just transferred.
     let Ok(dc) = surface.GetDC(false) else { return };
-    crate::image_view::draw_osd_text(dc, osd.text, osd.font, osd.color);
+    if let Some(osd) = osd {
+        crate::image_view::draw_osd_text(dc, osd.text, osd.font, osd.color);
+    }
+    if let Some(subtitle) = subtitle {
+        draw_subtitle(out, dc, subtitle);
+    }
     let _ = surface.ReleaseDC(None);
+}
+
+unsafe fn draw_subtitle(out: &mut Output, dc: windows::Win32::Graphics::Gdi::HDC, text: &str) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        DrawTextW, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_NOPREFIX,
+        DT_WORDBREAK, TRANSPARENT,
+    };
+
+    let (width, height) = (out.size.0 as i32, out.size.1 as i32);
+    let font_height = (height / 23).clamp(16, 64);
+    let margin = font_height / 2;
+    let bottom = height - out.subtitle_inset - margin;
+    if width <= 2 * margin || bottom <= margin {
+        return;
+    }
+    if out
+        .subtitle_font
+        .as_ref()
+        .is_none_or(|(size, _)| *size != font_height)
+    {
+        out.subtitle_font = Some((
+            font_height,
+            crate::gdi::create_font("Segoe UI", -font_height, true),
+        ));
+    }
+    let (_, font) = out.subtitle_font.as_ref().unwrap();
+    let old = SelectObject(dc, font.0.into());
+    let area_width = width - 2 * margin;
+    let mut bounds = crate::gdi::rect(area_width, 0);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+    let text_height = DrawTextW(dc, &mut wide, &mut bounds, flags | DT_CALCRECT);
+    if text_height > 0 {
+        let top = (bottom - text_height).max(margin);
+        let mut area = RECT {
+            left: margin,
+            right: width - margin,
+            top,
+            bottom,
+        };
+        let outline = (font_height / 20).max(1);
+        let diagonal = (outline * 3 + 1) / 4;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0));
+        for (dx, dy) in [
+            (-outline, 0),
+            (outline, 0),
+            (0, -outline),
+            (0, outline),
+            (-diagonal, -diagonal),
+            (-diagonal, diagonal),
+            (diagonal, -diagonal),
+            (diagonal, diagonal),
+        ] {
+            let mut shifted = RECT {
+                left: area.left + dx,
+                top: area.top + dy,
+                right: area.right + dx,
+                bottom: area.bottom + dy,
+            };
+            DrawTextW(dc, &mut wide, &mut shifted, flags);
+        }
+        SetTextColor(dc, COLORREF(0xFFFFFF));
+        DrawTextW(dc, &mut wide, &mut area, flags);
+    }
+    SelectObject(dc, old);
 }
 
 /// Draws `picture` letterboxed in its shown shape (as the engine does its frames), with the OSD.
@@ -205,6 +286,7 @@ unsafe fn present_picture(out: &mut Output, picture: &KeyPicture, osd: Option<Os
     let _ = out.swap_chain.Present(0, DXGI_PRESENT(0));
     out.dirty = false;
     out.last_osd = osd.map(|o| o.text.to_string());
+    out.last_subtitle = None;
 }
 
 unsafe fn create_device() -> windows::core::Result<ID3D11Device> {
@@ -288,6 +370,7 @@ struct Screen {
 struct Shared {
     engine: IMFMediaEngine,
     screen: Mutex<Screen>,
+    cues: Option<Arc<Mutex<Cues>>>,
     stop: AtomicBool,
 }
 
@@ -326,16 +409,21 @@ fn render_loop(shared: Arc<Shared>) {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
+        let subtitle = shared
+            .cues
+            .as_ref()
+            .and_then(|cues| cues.lock().unwrap_or_else(|e| e.into_inner()).picture());
         let mut screen = shared.lock();
-        unsafe { screen.tick(&shared.engine) };
+        unsafe { screen.tick(&shared.engine, subtitle) };
     }
 }
 
 impl Screen {
-    /// Presents the engine's frame if there is a new one (or a redraw is pending, or the OSD text
-    /// changed). A preview stands in while there is none to show.
-    unsafe fn tick(&mut self, engine: &IMFMediaEngine) {
+    /// Presents the engine's frame when it changes or needs to be redrawn with updated text.
+    /// A preview stands in while there is no engine frame to show.
+    unsafe fn tick(&mut self, engine: &IMFMediaEngine, subtitle: Option<Arc<str>>) {
         let osd_changed = self.out.last_osd.as_deref() != self.osd.as_ref().map(|o| &*o.text);
+        let subtitle_changed = self.out.last_subtitle != subtitle;
         let (previewing, ending) = match &self.preview {
             Some(p) => (!p.ending, p.ending),
             None => (false, false),
@@ -344,19 +432,34 @@ impl Screen {
         // through (one may be under way to where an earlier preview settled).
         let frame = self
             .presentable_frame(engine, self.out.dirty && !previewing && !ending)
-            .filter(|_| !previewing);
+            .filter(|_| !previewing)
+            .or_else(|| {
+                // A track switch can change the text while the paused engine has no new frame.
+                if subtitle_changed
+                    && self.preview.is_none()
+                    && self.hold.is_none()
+                    && !engine.IsSeeking().as_bool()
+                {
+                    self.out.last_pts
+                } else {
+                    None
+                }
+            });
         let osd = self.osd.as_ref().map(OwnedOsd::borrowed);
         match frame {
             Some(pts) => {
-                if (self.out.last_pts != Some(pts) || self.out.dirty || osd_changed)
-                    && present_frame(engine, &mut self.out, pts, osd)
+                if (self.out.last_pts != Some(pts)
+                    || self.out.dirty
+                    || osd_changed
+                    || subtitle_changed)
+                    && present_frame(engine, &mut self.out, pts, osd, subtitle)
                 {
                     self.preview = None;
                 }
             }
             None => {
                 if let Some(preview) = &self.preview {
-                    if self.out.dirty || osd_changed {
+                    if self.out.dirty || osd_changed || self.out.last_subtitle.is_some() {
                         present_picture(&mut self.out, &preview.picture, osd);
                     }
                 }
@@ -394,6 +497,7 @@ unsafe fn present_frame(
     out: &mut Output,
     pts: i64,
     osd: Option<Osd<'_>>,
+    subtitle: Option<Arc<str>>,
 ) -> bool {
     let Ok(back_buffer) = out.swap_chain.GetBuffer::<ID3D11Texture2D>(0) else {
         return false;
@@ -417,19 +521,21 @@ unsafe fn present_frame(
         return false;
     }
     drop(back_buffer);
-    if let Some(osd) = &osd {
-        draw_osd(&out.swap_chain, osd);
+    if osd.is_some() || subtitle.is_some() {
+        draw_text(out, osd, subtitle.as_deref());
     }
     let _ = out.swap_chain.Present(0, DXGI_PRESENT(0));
     out.last_pts = Some(pts);
     out.dirty = false;
     out.last_osd = osd.map(|o| o.text.to_string());
+    out.last_subtitle = subtitle;
     true
 }
 
 /// Field order matters: the engine is released before the device manager and COM.
 pub struct VideoPlayer {
     events: Events,
+    subtitles: Option<Subtitles>,
     engine: IMFMediaEngine,
     engine_ex: Option<IMFMediaEngineEx>,
     /// Frame length of the current file (see [`Self::set_frame_rate`]).
@@ -442,7 +548,7 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     /// Creates an engine rendering into `surface` and notifying `events_to`.
-    pub unsafe fn new(surface: HWND, events_to: HWND) -> windows::core::Result<Self> {
+    pub unsafe fn new(surface: HWND, events_to: HWND, video: bool) -> windows::core::Result<Self> {
         let com = mf_scope().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         let output = Output::new(surface)?;
 
@@ -468,8 +574,10 @@ impl VideoPlayer {
 
         let engine = factory.CreateInstance(0, &attributes)?;
         let engine_ex = engine.cast::<IMFMediaEngineEx>().ok();
+        let subtitles = video.then(|| Subtitles::new(&engine, &events)).flatten();
         let shared = Arc::new(Shared {
             engine: engine.clone(),
+            cues: subtitles.as_ref().map(|subtitles| subtitles.cues.clone()),
             screen: Mutex::new(Screen {
                 out: output,
                 hold: None,
@@ -487,6 +595,7 @@ impl VideoPlayer {
         };
         Ok(Self {
             events,
+            subtitles,
             engine,
             engine_ex,
             frame: Cell::new(FALLBACK_FRAME_SEC),
@@ -520,7 +629,31 @@ impl VideoPlayer {
         } else {
             self.engine.SetSource(&source)?;
         }
+        if let Some(subtitles) = &self.subtitles {
+            subtitles.add_sidecars(path);
+        }
         self.engine.Play()
+    }
+
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        self.subtitles
+            .as_ref()
+            .map(|s| unsafe { s.tracks() })
+            .unwrap_or_default()
+    }
+
+    pub fn select_subtitle_track(&self, id: Option<i64>) {
+        if let Some(subtitles) = &self.subtitles {
+            unsafe { subtitles.select(id) };
+        }
+    }
+
+    pub fn set_subtitle_inset(&self, inset: i32) {
+        let mut screen = self.screen();
+        if screen.out.subtitle_inset != inset {
+            screen.out.subtitle_inset = inset;
+            screen.out.dirty = true;
+        }
     }
 
     pub fn take_events(&self, token: usize) -> Vec<Event> {
@@ -789,6 +922,37 @@ pub struct AudioTrack {
     pub selected: bool,
 }
 
+pub struct SubtitleTrack {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
+impl SubtitleTrack {
+    pub fn new(
+        index: usize,
+        id: i64,
+        title: Option<&str>,
+        language: Option<&str>,
+        selected: bool,
+    ) -> Self {
+        let title = title.filter(|title| !title.trim().is_empty());
+        let language =
+            language.filter(|lang| !lang.trim().is_empty() && !lang.eq_ignore_ascii_case("und"));
+        let number = index + 1;
+        let label = match (title, language) {
+            (Some(title), Some(lang)) => format!("{number}. {title} ({lang})"),
+            (Some(name), None) | (None, Some(name)) => format!("{number}. {name}"),
+            (None, None) => format!("{} {number}", crate::i18n::tr("Subtitle track")),
+        };
+        Self {
+            id,
+            label,
+            selected,
+        }
+    }
+}
+
 impl AudioTrack {
     /// Label for menus: `1. Title (rus, AC-3, 5.1)` / `1. rus (AAC, стерео)` / `Аудиодорожка 1`.
     pub fn menu_label(&self) -> String {
@@ -977,6 +1141,7 @@ impl Drop for VideoPlayer {
         if let Some(renderer) = self.renderer.take() {
             let _ = renderer.join();
         }
+        drop(self.subtitles.take());
         // Breaks the engine's internal reference cycles and stops events.
         unsafe {
             let _ = self.engine.Shutdown();

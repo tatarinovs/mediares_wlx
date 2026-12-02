@@ -43,6 +43,7 @@ use crate::image_view::{self, point_from_lparam, view_size};
 use crate::media_events::WM_MEDIA_EVENT;
 use crate::media_view::{Content, EventEffect};
 use crate::overlay::{self, PanelKind, PhotoButton, OVERLAY_TIMER_ID};
+use crate::playback_video::SubtitleTrack;
 use crate::seek_preview::WM_SEEK_PREVIEW;
 use crate::state::{
     Arrived, Drag, ViewerState, ZoomMode, IMAGE_LOADING_TIMER_ID, TOAST_TIMER_ID, WM_DIR_SCANNED,
@@ -429,11 +430,16 @@ pub unsafe fn overlay_message(
                             LPARAM(0),
                         );
                     }
-                    Click::AudioTrack => {
+                    media_click @ (Click::AudioTrack | Click::SubtitleTrack) => {
+                        let cmd = if matches!(media_click, Click::AudioTrack) {
+                            Command::ChooseAudioTrack
+                        } else {
+                            Command::ChooseSubtitleTrack
+                        };
                         let _ = PostMessageW(
                             Some(viewer),
                             WM_OVERLAY_COMMAND,
-                            WPARAM(Command::ChooseAudioTrack as usize),
+                            WPARAM(cmd as usize),
                             LPARAM(0),
                         );
                     }
@@ -917,6 +923,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             }
         }
         Command::ChooseAudioTrack => show_audio_track_menu(hwnd),
+        Command::ChooseSubtitleTrack => show_subtitle_track_menu(hwnd),
         Command::FrameBack | Command::FrameForward => {
             if let Some(media) = state.media.as_mut() {
                 media.frame_step(command == Command::FrameForward);
@@ -1150,7 +1157,21 @@ unsafe fn show_audio_track_menu(hwnd: HWND) {
             track.selected,
         );
     }
-    let (at, flags) = match anchor {
+    let (at, flags) = track_menu_position(anchor);
+    let id = menu.track(hwnd, at, flags);
+
+    if let Some(track) = id
+        .checked_sub(AUDIO_TRACK_CMD_BASE)
+        .and_then(|i| tracks.get(i as usize))
+    {
+        if let Some(state) = get_live_state(hwnd) {
+            select_video_audio_track(state, track.id);
+        }
+    }
+}
+
+unsafe fn track_menu_position(anchor: Option<(HWND, RECT)>) -> (POINT, TRACK_POPUP_MENU_FLAGS) {
+    match anchor {
         Some((host, rect)) => {
             let mut pt = POINT {
                 x: rect.left,
@@ -1167,16 +1188,78 @@ unsafe fn show_audio_track_menu(hwnd: HWND) {
             let _ = GetCursorPos(&mut pt);
             (pt, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD)
         }
-    };
-    let id = menu.track(hwnd, at, flags);
+    }
+}
 
-    if let Some(track) = id
-        .checked_sub(AUDIO_TRACK_CMD_BASE)
-        .and_then(|i| tracks.get(i as usize))
-    {
-        if let Some(state) = get_live_state(hwnd) {
-            select_video_audio_track(state, track.id);
+unsafe fn subtitle_track_menu(tracks: &[SubtitleTrack], base: u32) -> Option<PopupMenu> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let menu = PopupMenu::new()?;
+    menu.item(
+        base,
+        tr("Turn off subtitles"),
+        tracks.iter().all(|track| !track.selected),
+    );
+    for (i, track) in tracks.iter().enumerate() {
+        menu.item(
+            base + 1 + i as u32,
+            &track.label.replace('&', "&&"),
+            track.selected,
+        );
+    }
+    menu.separator();
+    menu.item(
+        Command::NextSubtitleTrack as u32,
+        tr("Next subtitle track\tV"),
+        false,
+    );
+    Some(menu)
+}
+
+unsafe fn select_subtitle_from_menu(
+    hwnd: HWND,
+    path: &Path,
+    tracks: &[SubtitleTrack],
+    base: u32,
+    id: u32,
+) -> bool {
+    let Some(index) = id.checked_sub(base).filter(|&i| i as usize <= tracks.len()) else {
+        return false;
+    };
+    let track = index.checked_sub(1).map(|i| tracks[i as usize].id);
+    if let Some(state) = get_live_state(hwnd).filter(|state| state.file_path == path) {
+        if let Some(Content::Video(v)) = state.media.as_ref().map(|m| &m.content) {
+            v.select_subtitle_track(track);
         }
+    }
+    true
+}
+
+unsafe fn show_subtitle_track_menu(hwnd: HWND) {
+    let Some(state) = get_state(hwnd) else { return };
+    let Some(media) = state.media.as_ref() else {
+        return;
+    };
+    let Content::Video(video) = &media.content else {
+        return;
+    };
+    let tracks = video.subtitle_tracks();
+    let Some(menu) = subtitle_track_menu(&tracks, AUDIO_TRACK_CMD_BASE) else {
+        return;
+    };
+    let path = state.file_path.clone();
+    let (at, flags) = track_menu_position(media.subtitle_track_button_rect());
+    if let Some(fs) = state.overlay.as_mut() {
+        fs.reveal_cursor(hwnd);
+    }
+    let id = menu.track(hwnd, at, flags);
+    if id == Command::NextSubtitleTrack as u32 {
+        if get_live_state(hwnd).is_some_and(|state| state.file_path == path) {
+            execute(hwnd, Command::NextSubtitleTrack);
+        }
+    } else {
+        select_subtitle_from_menu(hwnd, &path, &tracks, AUDIO_TRACK_CMD_BASE, id);
     }
 }
 
@@ -1255,26 +1338,8 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         previous_was_separator = item.is_none();
         match item {
             Some((cmd, label)) => {
-                if *cmd == Command::NextAudioTrack && !subtitle_tracks.is_empty() {
-                    if let Some(sub) = PopupMenu::new() {
-                        sub.item(
-                            subtitle_cmd_base,
-                            tr("Turn off subtitles"),
-                            subtitle_tracks.iter().all(|track| !track.selected),
-                        );
-                        for (i, track) in subtitle_tracks.iter().enumerate() {
-                            sub.item(
-                                subtitle_cmd_base + 1 + i as u32,
-                                &track.label,
-                                track.selected,
-                            );
-                        }
-                        sub.separator();
-                        sub.item(
-                            Command::NextSubtitleTrack as u32,
-                            tr("Next subtitle track\tV"),
-                            false,
-                        );
+                if *cmd == Command::NextAudioTrack {
+                    if let Some(sub) = subtitle_track_menu(&subtitle_tracks, subtitle_cmd_base) {
                         menu.submenu(tr("Subtitles"), sub);
                     }
                 }
@@ -1374,16 +1439,9 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
     );
 
-    let subtitle_index = id
-        .checked_sub(subtitle_cmd_base)
-        .filter(|&index| index as usize <= subtitle_tracks.len());
-    if let (Some(path), Some(index)) = (subtitle_path, subtitle_index) {
-        let track = index.checked_sub(1).map(|i| subtitle_tracks[i as usize].id);
-        if let Some(state) = get_live_state(hwnd).filter(|state| state.file_path == path) {
-            if let Some(Content::Video(v)) = state.media.as_ref().map(|m| &m.content) {
-                v.select_subtitle_track(track);
-            }
-        }
+    if subtitle_path.is_some_and(|path| {
+        select_subtitle_from_menu(hwnd, &path, &subtitle_tracks, subtitle_cmd_base, id)
+    }) {
         return;
     }
 
@@ -1669,6 +1727,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     Click::Bar => {}
                     Click::Skip(forward) => execute(hwnd, Command::track(forward)),
                     Click::AudioTrack => execute(hwnd, Command::ChooseAudioTrack),
+                    Click::SubtitleTrack => execute(hwnd, Command::ChooseSubtitleTrack),
                 }
                 return LRESULT(0);
             }
@@ -1780,6 +1839,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     Click::Bar => {}
                     Click::Skip(forward) => execute(hwnd, Command::track(forward)),
                     Click::AudioTrack => execute(hwnd, Command::ChooseAudioTrack),
+                    Click::SubtitleTrack => execute(hwnd, Command::ChooseSubtitleTrack),
                 }
                 return LRESULT(0);
             }

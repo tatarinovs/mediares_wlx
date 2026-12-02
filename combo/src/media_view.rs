@@ -301,6 +301,13 @@ impl MediaView {
         }
     }
 
+    fn subtitle_button(&self) -> Option<bool> {
+        match &self.content {
+            Content::Video(v) => v.subtitle_button(),
+            Content::Audio(_) => None,
+        }
+    }
+
     /// The bar in the coordinates of the window that shows it.
     unsafe fn bar_layout(&self) -> Layout {
         let mut rc = RECT::default();
@@ -311,6 +318,7 @@ impl MediaView {
             self.dpi_scale(),
             self.skip,
             self.audio_track_badge().is_some(),
+            self.subtitle_button().is_some(),
         )
     }
 
@@ -319,6 +327,11 @@ impl MediaView {
         let layout = self.bar_layout();
         (layout.audio_track.right > layout.audio_track.left)
             .then_some((self.bar_host.unwrap_or(self.viewer), layout.audio_track))
+    }
+
+    pub unsafe fn subtitle_track_button_rect(&self) -> Option<(HWND, RECT)> {
+        let rect = self.bar_layout().subtitle_track;
+        (rect.right > rect.left).then_some((self.bar_host.unwrap_or(self.viewer), rect))
     }
 
     /// The viewer area for the picture: above the bar, or all of it when the bar is an overlay.
@@ -397,7 +410,15 @@ impl MediaView {
         }
         let font = self.font.as_ref().map(|(_, f)| f.0).unwrap_or_default();
         let badge = self.audio_track_badge();
-        let layout = transport_bar::layout(width, height, scale, self.skip, badge.is_some());
+        let subtitles = self.subtitle_button();
+        let layout = transport_bar::layout(
+            width,
+            height,
+            scale,
+            self.skip,
+            badge.is_some(),
+            subtitles.is_some(),
+        );
         let name = self.display_title();
         let message = match (&error, &status) {
             (Some(e), _) => Message::Error(e),
@@ -420,6 +441,7 @@ impl MediaView {
             font,
             message,
             badge.as_deref(),
+            subtitles,
             scale,
         );
     }

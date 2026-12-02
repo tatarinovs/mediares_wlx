@@ -37,7 +37,7 @@ use crate::image_view::FrameLoupe;
 use crate::media_view::EventEffect;
 use crate::module;
 use crate::playback_mpv::{self, MpvPlayer};
-use crate::playback_video::{frame_sec, AudioTrack, Osd, VideoPlayer};
+use crate::playback_video::{frame_sec, AudioTrack, Osd, SubtitleTrack, VideoPlayer};
 use crate::resume;
 use crate::transport_bar::{self, format_time, Transport, SEEK_END_MARGIN_SEC};
 
@@ -142,7 +142,7 @@ impl Player {
                 return Some(Self::Mpv(p));
             }
         }
-        VideoPlayer::new(surface, viewer).ok().map(Self::Mf)
+        VideoPlayer::new(surface, viewer, true).ok().map(Self::Mf)
     }
 
     unsafe fn open(&self, path: &Path, write_sharing: bool) -> bool {
@@ -321,6 +321,7 @@ pub struct VideoView {
     pub info: VideoMeta,
     /// Audio tracks of the current file (updated on metadata load / track switch).
     audio_tracks: Vec<AudioTrack>,
+    subtitle_button: Option<bool>,
     /// Chapter starts (seconds) and titles.
     chapters: Vec<(f64, String)>,
     error: Option<String>,
@@ -522,6 +523,7 @@ impl VideoView {
             chapters: Vec::new(),
             info,
             audio_tracks: Vec::new(),
+            subtitle_button: None,
             error: None,
             osd: None,
             rate: 1.0,
@@ -594,6 +596,7 @@ impl VideoView {
         self.resumed_to = None;
         self.info = info;
         self.audio_tracks.clear();
+        self.subtitle_button = None;
         self.chapter_probe = ChapterProbe::start(path);
         self.path = path.to_path_buf();
         self.keyframes = OnceCell::new();
@@ -747,17 +750,27 @@ impl VideoView {
         &self.audio_tracks
     }
 
-    pub fn subtitle_tracks(&self) -> Vec<playback_mpv::SubtitleTrack> {
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
         match &self.player {
             Player::Mpv(player) => player.subtitle_tracks(),
-            Player::Mf(_) => Vec::new(),
+            Player::Mf(player) => player.subtitle_tracks(),
         }
     }
 
     pub fn select_subtitle_track(&self, id: Option<i64>) {
-        if let Player::Mpv(player) = &self.player {
-            player.select_subtitle_track(id);
+        match &self.player {
+            Player::Mpv(player) => player.select_subtitle_track(id),
+            Player::Mf(player) => player.select_subtitle_track(id),
         }
+    }
+
+    pub fn subtitle_button(&self) -> Option<bool> {
+        self.subtitle_button
+    }
+
+    fn refresh_subtitle_button(&mut self) {
+        let tracks = self.subtitle_tracks();
+        self.subtitle_button = (!tracks.is_empty()).then(|| tracks.iter().any(|t| t.selected));
     }
 
     pub fn uses_mpv(&self) -> bool {
@@ -977,6 +990,14 @@ impl VideoView {
         );
         let _ = MoveWindow(self.surface.0, area.left, area.top, w, h, true);
         self.player.resize(w, h);
+        if let Some(player) = self.player.mf() {
+            let inset = if floating_bar {
+                transport_bar::height(gdi::dpi_scale(self.viewer))
+            } else {
+                0
+            };
+            player.set_subtitle_inset(inset);
+        }
     }
 
     /// Cuts a frame step short, paused as it would have ended, and forgets its step-back check:
@@ -1338,6 +1359,7 @@ impl VideoView {
                     self.error = None;
                     self.loaded = true;
                     self.audio_tracks = self.player.audio_tracks();
+                    self.refresh_subtitle_button();
                     if self.chapters.is_empty() {
                         self.chapters = self.player.chapters();
                     }
@@ -1352,6 +1374,10 @@ impl VideoView {
                     self.audio_tracks = self.player.audio_tracks();
                 }
                 EventEffect::Relayout
+            }
+            crate::media_events::SUBTITLE_TRACKS_CHANGED => {
+                self.refresh_subtitle_button();
+                EventEffect::RepaintBar
             }
             e if e == MF_MEDIA_ENGINE_EVENT_ENDED.0 && self.player.is_ended() => EventEffect::Ended,
             e if e == MF_MEDIA_ENGINE_EVENT_ERROR.0 => {

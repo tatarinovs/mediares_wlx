@@ -221,6 +221,8 @@ pub struct Layout {
     pub timeline: RECT,
     /// Empty unless the current video has multiple audio tracks.
     pub audio_track: RECT,
+    /// Empty when there are no subtitle tracks or the window is too narrow.
+    pub subtitle_track: RECT,
     pub speaker: RECT,
     pub volume: RECT,
 }
@@ -234,6 +236,7 @@ pub enum Hit {
     /// Fraction of the duration under the cursor (0..=1).
     Timeline(f64),
     AudioTrack,
+    SubtitleTrack,
     Speaker,
     /// Volume under the cursor (0..=1).
     Volume(f64),
@@ -246,13 +249,14 @@ pub fn height(dpi_scale: f32) -> i32 {
 }
 
 /// Bar along the bottom of a `width` x `height` client area; `skip` adds previous/next buttons;
-/// `audio_track` reserves a compact track-selector pill next to the speaker button.
+/// Track selectors sit next to the speaker button.
 pub fn layout(
     width: i32,
     height_px: i32,
     dpi_scale: f32,
     skip: bool,
     audio_track: bool,
+    subtitle_track: bool,
 ) -> Layout {
     let s = |v: f32| (v * dpi_scale).round() as i32;
     let bar_h = height(dpi_scale);
@@ -283,30 +287,41 @@ pub fn layout(
     let time = row(next.right + s(4.0), next.right + s(4.0) + s(120.0));
     let volume_right = (width - s(12.0)).max(time.right);
     let track_w = s(56.0);
+    let subtitle_w = s(26.0);
     let track_gap = s(6.0);
-    let track_slot = if audio_track { track_w + track_gap } else { 0 };
+    let track_slots = if audio_track { track_w + track_gap } else { 0 }
+        + if subtitle_track {
+            subtitle_w + track_gap
+        } else {
+            0
+        };
     // In a narrow window the timeline keeps its room and the volume slider goes (mute stays).
     let fixed = volume_right - time.right - s(8.0 + 12.0 + 8.0) - bar_h;
-    let volume_w = if fixed - track_slot - s(80.0) >= s(120.0) {
+    let volume_w = if fixed - track_slots - s(80.0) >= s(120.0) {
         s(80.0)
     } else {
         0
     };
     let volume = row((volume_right - volume_w).max(time.right), volume_right);
     let speaker = row(volume.left - s(8.0) - bar_h, volume.left - s(8.0));
-    let (audio_track_rect, timeline_right) =
-        if audio_track && speaker.left - time.right - s(8.0 + 10.0) - track_w >= s(60.0) {
-            let right = speaker.left - track_gap;
-            let rect = row(right - track_w, right);
-            let tl_right = (rect.left - s(10.0)).max(time.right + s(8.0));
-            (rect, tl_right)
+    let mut right = speaker.left;
+    let mut track_button = |enabled, width| {
+        if enabled && right - width - time.right >= s(8.0 + 10.0 + 60.0) {
+            let rect = row(right - track_gap - width, right - track_gap);
+            right = rect.left;
+            rect
         } else {
-            (
-                row(speaker.left, speaker.left),
-                (speaker.left - s(12.0)).max(time.right + s(8.0)),
-            )
-        };
-    let timeline = row(time.right + s(8.0), timeline_right);
+            row(right, right)
+        }
+    };
+    let audio_track = track_button(audio_track, track_w);
+    let subtitle_track = track_button(subtitle_track, subtitle_w);
+    let gap = if right == speaker.left {
+        s(12.0)
+    } else {
+        s(10.0)
+    };
+    let timeline = row(time.right + s(8.0), (right - gap).max(time.right + s(8.0)));
     Layout {
         bar,
         prev,
@@ -314,7 +329,8 @@ pub fn layout(
         next,
         time,
         timeline,
-        audio_track: audio_track_rect,
+        audio_track,
+        subtitle_track,
         speaker,
         volume,
     }
@@ -338,6 +354,8 @@ pub fn hit(l: &Layout, x: i32, y: i32) -> Hit {
         Hit::Timeline(fraction(&l.timeline, x))
     } else if contains(&l.audio_track, x, y) {
         Hit::AudioTrack
+    } else if contains(&l.subtitle_track, x, y) {
+        Hit::SubtitleTrack
     } else if contains(&l.speaker, x, y) {
         Hit::Speaker
     } else if contains(&l.volume, x, y) {
@@ -374,6 +392,7 @@ pub enum Click {
     Skip(bool),
     /// Audio track selector button: the caller opens the track menu.
     AudioTrack,
+    SubtitleTrack,
 }
 
 /// Mouse handling of the bar: button clicks and slider dragging.
@@ -396,6 +415,7 @@ impl BarControl {
             Hit::Prev => return Click::Skip(false),
             Hit::Next => return Click::Skip(true),
             Hit::AudioTrack => return Click::AudioTrack,
+            Hit::SubtitleTrack => return Click::SubtitleTrack,
             Hit::Play => t.toggle_play(),
             Hit::Time => {
                 toggle_time_remaining();
@@ -649,6 +669,7 @@ pub unsafe fn paint(
     font: HFONT,
     message: Message<'_>,
     audio_track: Option<&str>,
+    subtitle_track: Option<bool>,
     dpi_scale: f32,
 ) {
     let s = |v: f32| (v * dpi_scale).round() as i32;
@@ -716,6 +737,25 @@ pub unsafe fn paint(
                 DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
         }
+    }
+
+    if let Some(selected) =
+        subtitle_track.filter(|_| l.subtitle_track.right > l.subtitle_track.left)
+    {
+        let h = s(STRIP_HEIGHT);
+        let mid = (l.subtitle_track.top + l.subtitle_track.bottom) / 2;
+        let button = RECT {
+            top: mid - h / 2,
+            bottom: mid - h / 2 + h,
+            ..l.subtitle_track
+        };
+        let (bg, fg) = if selected {
+            (FILL, TEXT_ON_FILL)
+        } else {
+            (TRACK, ICON)
+        };
+        fill(dc, button, bg);
+        text(dc, button, "CC", fg, DT_CENTER);
     }
 
     // Speaker: box + cone; a red bar when muted.
@@ -800,7 +840,7 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let l = layout(1000, 600, 1.0, false, false);
+        let l = layout(1000, 600, 1.0, false, false, false);
         assert_eq!(l.bar.top, 560);
         assert_eq!(hit(&l, l.play.left - 1, 580), Hit::Bar);
         assert_eq!(hit(&l, 10, 100), Hit::Outside);
@@ -817,12 +857,14 @@ mod tests {
         assert!(l.timeline.right <= l.speaker.left);
         assert_eq!(l.audio_track.left, l.audio_track.right);
 
-        let l = layout(1000, 600, 1.0, true, true);
+        let l = layout(1000, 600, 1.0, true, true, true);
         assert_eq!(hit(&l, l.prev.left + 1, 580), Hit::Prev);
         assert_eq!(hit(&l, l.next.right - 1, 580), Hit::Next);
         assert!(l.play.left >= l.prev.right && l.time.left >= l.next.right);
         assert!(l.audio_track.right > l.audio_track.left);
-        assert!(l.timeline.right <= l.audio_track.left);
+        assert!(l.timeline.right <= l.subtitle_track.left);
+        assert!(l.subtitle_track.right <= l.audio_track.left);
+        assert_eq!(hit(&l, l.subtitle_track.left + 1, 580), Hit::SubtitleTrack);
         assert!(l.audio_track.right <= l.speaker.left);
         assert_eq!(
             hit(&l, (l.audio_track.left + l.audio_track.right) / 2, 580),
@@ -833,10 +875,11 @@ mod tests {
     #[test]
     fn narrow_window_does_not_invert_rects() {
         for audio_track in [false, true] {
-            let l = layout(150, 100, 1.0, true, audio_track);
+            let l = layout(150, 100, 1.0, true, audio_track, true);
             assert!(l.timeline.right >= l.timeline.left);
             assert!(l.volume.right >= l.volume.left);
             assert!(l.audio_track.right >= l.audio_track.left);
+            assert_eq!(l.subtitle_track.right, l.subtitle_track.left);
         }
     }
 

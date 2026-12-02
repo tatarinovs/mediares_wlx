@@ -37,7 +37,7 @@ use mediares_core::mf_audio::AudioStreamMeta;
 use mediares_core::video_frame::VideoMeta;
 
 use crate::media_events::{Event as MediaEvent, Events};
-use crate::playback_video::{AudioTrack, Osd};
+use crate::playback_video::{AudioTrack, Osd, SubtitleTrack};
 use crate::transport_bar::Transport;
 
 const DLL_NAME: &str = "libmpv-2.dll";
@@ -770,6 +770,8 @@ const OBSERVED: &[(u64, &str, c_int)] = &[
     (5, "mute", FORMAT_NONE),
     (6, "eof-reached", FORMAT_FLAG),
     (7, "hwdec-current", FORMAT_STRING),
+    (8, "track-list", FORMAT_NONE),
+    (9, "sid", FORMAT_NONE),
 ];
 
 /// A frame step that shows nothing (the end of the file) stops holding back the next one.
@@ -809,12 +811,6 @@ pub struct MpvPlayer {
     osd_font: std::cell::RefCell<Option<(LOGFONTW, i32)>>,
     /// When the pending frame step was sent.
     step_sent: std::cell::Cell<Option<Instant>>,
-}
-
-pub struct SubtitleTrack {
-    pub id: i64,
-    pub label: String,
-    pub selected: bool,
 }
 
 /// Both kinds of players.
@@ -1124,23 +1120,15 @@ impl MpvPlayer {
         self.tracks_of_type("sub")
             .enumerate()
             .map(|(index, (prefix, id))| {
-                let title = self
-                    .get_string(&format!("{prefix}title"))
-                    .filter(|title| !title.trim().is_empty());
-                let language = self
-                    .get_string(&format!("{prefix}lang"))
-                    .filter(|lang| !lang.trim().is_empty() && !lang.eq_ignore_ascii_case("und"));
-                let number = index + 1;
-                let label = match (title, language) {
-                    (Some(title), Some(lang)) => format!("{number}. {title} ({lang})"),
-                    (Some(name), None) | (None, Some(name)) => format!("{number}. {name}"),
-                    (None, None) => format!("{} {number}", crate::i18n::tr("Subtitle track")),
-                };
-                SubtitleTrack {
+                let title = self.get_string(&format!("{prefix}title"));
+                let language = self.get_string(&format!("{prefix}lang"));
+                SubtitleTrack::new(
+                    index,
                     id,
-                    label,
-                    selected: current_sid == Some(id),
-                }
+                    title.as_deref(),
+                    language.as_deref(),
+                    current_sid == Some(id),
+                )
             })
             .collect()
     }
@@ -1424,6 +1412,9 @@ fn event_loop(api: &'static Api, handle: Handle, shared: &Shared) {
                     };
                     *shared.hwdec.lock().unwrap() = mode;
                 }
+                8 | 9 => shared
+                    .events
+                    .post(token, crate::media_events::SUBTITLE_TRACKS_CHANGED, 0),
                 _ => {}
             },
             _ => {}

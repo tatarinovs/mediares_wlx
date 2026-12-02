@@ -88,7 +88,7 @@ Features:
 
 - Playlist from the current folder or an M3U/M3U8 file, Repeat submenu and shuffle.
 - Seeking, chapter navigation, frame stepping, video playback speed, video rotation (libmpv), audio track and subtitle selection.
-- Subtitle track selection, chapters submenu and deinterlace mode in the video context menu when using libmpv.
+- Select subtitles with **CC** on the transport bar or in the context menu. On Windows 10 and later, Media Foundation reads MKV text tracks and same-named `.srt` and `.vtt` files next to the video. The context menu also lists chapters and offers deinterlacing with libmpv.
 - Video timeline previews, chapters and A–B repeat.
 - Save a frame or create a contact sheet.
 - Resume video from the last position.
@@ -162,7 +162,7 @@ By default, the mouse wheel browses photos and `Ctrl+wheel` zooms. You can swap 
 | Save frame / create contact sheet | `Shift+S` / `Ctrl+Shift+S` |
 | Save audio cover art | `Ctrl+S` |
 | A–B repeat: start, end, disable | Press `A` in sequence |
-| Next audio track / subtitles (libmpv) | `B` / `V` |
+| Next audio track / subtitle track | `B` / `V` |
 | Lyrics / cover art | `Y` |
 
 ## Metadata and columns
