@@ -68,6 +68,8 @@ pub(crate) use access::fullscreen as pin_fullscreen;
 use file_commands::{delete_current, leave_fullscreen, save_rotation, set_wallpaper};
 mod commands;
 use commands::Command;
+mod navigation_keys;
+use navigation_keys::WM_NAVIGATION_KEY;
 
 const VK_ESCAPE: u16 = 0x1B;
 /// Track selection commands start here. Subtitle commands follow the audio track IDs.
@@ -117,6 +119,7 @@ pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Optio
     snapshot::cleanup_on_start(&state.file_path);
     state.show_flags = show_flags;
     crate::set_window_long_ptr(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+    navigation_keys::attach(hwnd);
     let opened = access::run(hwnd, None, || {
         let state = get_state(hwnd)?;
         if start_fullscreen {
@@ -1466,6 +1469,9 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     mediares_core::ffi::guard(LRESULT(0), || unsafe {
+        if msg == WM_NCDESTROY {
+            navigation_keys::detach(hwnd);
+        }
         // Only viewer handlers need exclusive access. Let Windows process its own
         // messages even during TrackPopupMenu, a modal dialog, or a fullscreen transition.
         match msg {
@@ -1477,7 +1483,7 @@ unsafe extern "system" fn wnd_proc(
             | WM_PLAYLIST_READY | WM_TIMER | WM_SHOWWINDOW | WM_APPCOMMAND | WM_SIZE
             | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
             | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN
-            | WM_SYSKEYDOWN => {}
+            | WM_SYSKEYDOWN | WM_NAVIGATION_KEY => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         if let Some(result) = access::nested(hwnd, msg, wparam, lparam) {
@@ -1922,6 +1928,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 _ => {}
             }
             return LRESULT(1);
+        }
+        WM_NAVIGATION_KEY => {
+            execute(
+                hwnd,
+                if wparam.0 == 0x4E {
+                    Command::Next
+                } else {
+                    Command::Previous
+                },
+            );
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
