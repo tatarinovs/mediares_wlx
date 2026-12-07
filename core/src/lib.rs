@@ -16,6 +16,7 @@ pub mod file_write;
 pub mod hashing;
 pub mod heif;
 pub mod image_decode;
+pub mod icons;
 pub mod image_meta;
 pub mod jpeg;
 pub mod keyframes;

@@ -544,6 +544,9 @@ pub(crate) fn decode(
     options: DecodeOptions,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<DecodedImage> {
+    if mediares_core::icons::handles(path) {
+        return crate::icon_sheet::decode(path, options, cancelled);
+    }
     let (img, full, exif) = decode_oriented_cancellable(
         path,
         kind,

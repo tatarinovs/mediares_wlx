@@ -1,6 +1,6 @@
 //! Photo view: zoom/pan/loupe geometry and GDI double-buffered rendering with the OSD overlay.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -69,10 +69,11 @@ fn size(img: &DecodedImage) -> (f32, f32) {
     (img.full.0 as f32, img.full.1 as f32)
 }
 
-fn fit_scale(state: &ViewerState, img: &DecodedImage, (w, h): (f32, f32)) -> f32 {
+fn fit_scale(state: &ViewerState, img: &DecodedImage, (w, h): (f32, f32), path: &Path) -> f32 {
     let (iw, ih) = size(img);
     let s = (w / iw).min(h / ih);
-    if state.config.no_upscale || state.is_animated() {
+    // The ICO sheet already draws each entry at its native pixel size.
+    if state.config.no_upscale || state.is_animated() || mediares_core::icons::handles(path) {
         s.min(1.0)
     } else {
         s
@@ -82,7 +83,7 @@ fn fit_scale(state: &ViewerState, img: &DecodedImage, (w, h): (f32, f32)) -> f32
 /// Current display scale (1.0 = 100%).
 pub fn scale(state: &ViewerState, img: &DecodedImage, view: (f32, f32)) -> f32 {
     match state.zoom {
-        ZoomMode::Fit => fit_scale(state, img, view),
+        ZoomMode::Fit => fit_scale(state, img, view, &state.file_path),
         ZoomMode::Custom(s) => s,
     }
 }
@@ -91,7 +92,7 @@ pub fn scale(state: &ViewerState, img: &DecodedImage, view: (f32, f32)) -> f32 {
 fn origin(state: &ViewerState, img: &DecodedImage, view: (f32, f32)) -> (f32, f32) {
     match state.zoom {
         ZoomMode::Fit => {
-            let s = fit_scale(state, img, view);
+            let s = fit_scale(state, img, view, &state.file_path);
             let (iw, ih) = size(img);
             (
                 ((view.0 - iw * s) / 2.0).round(),
@@ -146,7 +147,7 @@ pub fn zoom_step(
     anchor: (f32, f32),
 ) {
     let new_scale = step_scale(scale(state, img, view), zoom_in);
-    let fit = fit_scale(state, img, view);
+    let fit = fit_scale(state, img, view, &state.file_path);
     if !zoom_in && ((new_scale - fit).abs() / fit < FIT_SNAP) {
         state.loupe = None;
         state.zoom = ZoomMode::Fit;
@@ -675,7 +676,7 @@ unsafe fn draw_reference(
             (s, origin)
         }
         None => {
-            let s = fit_scale(state, img, view);
+            let s = fit_scale(state, img, view, &reference.path);
             let origin = (
                 ((view.0 - iw * s) / 2.0).round(),
                 ((view.1 - ih * s) / 2.0).round(),

@@ -9,6 +9,8 @@ mod contact_sheet;
 mod dialog;
 mod exif_dialog;
 mod file_actions;
+mod fp_env;
+mod icon_sheet;
 mod fullscreen;
 mod gdi;
 mod gif_anim;
@@ -321,6 +323,7 @@ pub unsafe extern "system" fn ListGetPreviewBitmap(
 }
 
 unsafe fn preview_bitmap(path: Option<PathBuf>, width: c_int, height: c_int) -> HBITMAP {
+    let _fp = fp_env::Scope::new();
     init_formats();
     let (Some(path), Ok(w), Ok(h)) = (
         path.and_then(shortcut::MediaEntry::resolve),

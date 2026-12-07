@@ -202,6 +202,15 @@ fn within_wic_limits(path: &Path) -> bool {
 /// A standard image by whichever decoder owns its format; files the `image` crate cannot read
 /// (unusual BMP variants, ...) get a second chance through WIC.
 fn decode_standard(path: &Path, fit: Option<ImageSize>) -> Option<(DynamicImage, ImageSize)> {
+    if crate::icons::handles(path) {
+        let img = crate::icons::IconFile::open(path)?.largest()?;
+        let full = (img.width(), img.height());
+        let img = match fit {
+            Some(fit) => shrunk(img, fit),
+            None => img,
+        };
+        return Some((img, full));
+    }
     let (img, full) = if crate::wic_decode::handles(path) {
         if let Some(external) = preferred_for(path) {
             if !within_wic_limits(path) {
@@ -517,6 +526,11 @@ pub fn header_needs_codec(path: &Path) -> bool {
 /// Width and height of a standard image from its header, without decoding (EXIF rotation not
 /// applied — the same sizes the analysis reports).
 pub fn header_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::icons::handles(path) {
+        let icons = crate::icons::IconFile::open(path)?;
+        let entry = icons.entries.iter().max_by_key(|e| (e.width * e.height, e.bits))?;
+        return Some((entry.width, entry.height));
+    }
     if crate::svg::handles(path) {
         return crate::svg::dimensions(path);
     }

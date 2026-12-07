@@ -20,6 +20,7 @@
 //!        print-pdf-check[:pages[|copies]] print through the preview and PDF Save As dialog
 //!        print-pdf-cancel-check cancel the PDF filename dialog and return to the preview
 //!        thumb:<w>,<h>,<name>[,<file>]  ListGetPreviewBitmapW saved as <name>.png
+//!        thumb-fp:<w>,<h>,<name>[,<file>]  same with TC's SSE exception masks, checks restoration
 //!        dialog:<name>[,<pages>]  put before the step that opens a modal dialog: waits for it,
 //!                        saves <name>_0.png, then Ctrl+Tab and <name>_<i>.png for each further
 //!                        page, and closes it (Cancel: nothing is saved)
@@ -861,7 +862,7 @@ fn main() {
                         worker.join().unwrap();
                     }
                 }
-                "thumb" => {
+                "thumb" | "thumb-fp" => {
                     let parts: Vec<&str> = arg.splitn(4, ',').collect();
                     let (w, h) = (parts[0].parse().expect("w"), parts[1].parse().expect("h"));
                     let target = parts
@@ -869,8 +870,22 @@ fn main() {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| file.clone());
                     let started = Instant::now();
-                    let bitmap =
-                        ListGetPreviewBitmapW(wide(&target).as_ptr(), w, h, std::ptr::null(), 0);
+                    let filename = wide(&target);
+                    let mut saved = 0u32;
+                    let host = 0x1900u32;
+                    if cmd == "thumb-fp" {
+                        std::arch::asm!("stmxcsr [{}]", in(reg) &mut saved, options(nostack));
+                        std::arch::asm!("ldmxcsr [{}]", in(reg) &host, options(nostack));
+                    }
+                    let bitmap = ListGetPreviewBitmapW(filename.as_ptr(), w, h, std::ptr::null(), 0);
+                    if cmd == "thumb-fp" {
+                        let mut after = 0u32;
+                        std::arch::asm!("stmxcsr [{}]", in(reg) &mut after, options(nostack));
+                        std::arch::asm!("ldmxcsr [{}]", in(reg) &saved, options(nostack));
+                        assert_eq!(after, host, "thumbnail must restore MXCSR");
+                        assert!(!bitmap.is_invalid(), "thumbnail must decode");
+                        println!("MXCSR restored to {after:#06x}");
+                    }
                     println!(
                         "ListGetPreviewBitmapW({}) in {} ms",
                         target.display(),

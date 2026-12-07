@@ -238,6 +238,7 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
 
 /// An initialized handle with [`BASE_OPTIONS`] and `options`.
 unsafe fn create_handle(api: &Api, options: &[(&str, &str)]) -> Option<Handle> {
+    let _fp = crate::fp_env::Scope::new();
     let handle = (api.create)();
     if handle.is_null() {
         return None;
@@ -334,6 +335,7 @@ fn grab_frame(
     fit: Option<(u32, u32)>,
     extra_options: &[(&str, &str)],
 ) -> Option<GrabbedFrame> {
+    let _fp = crate::fp_env::Scope::new();
     let api = api()?;
     let ((w, h, mut pixels), source_size) = unsafe {
         let filter = fit.map(|(w, h)| {
