@@ -11,12 +11,12 @@ use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, E_FAIL};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSourceReader,
-    MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_ROTATION, MF_OBJECT_INVALID, MF_PD_DURATION, MF_RESOLUTION_MEDIASOURCE,
-    MF_RESOLUTION_READ, MF_SD_LANGUAGE, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Subtitle, MFMediaType_Video,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION, MF_OBJECT_INVALID, MF_PD_DURATION,
+    MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ, MF_SD_LANGUAGE, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE,
@@ -262,7 +262,6 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
         let mut first_audio_idx = None;
         let mut subtitle_streams = 0u32;
         let mut first_sub_idx = None;
-        const MF_MEDIA_TYPE_SUBTITLE: GUID = GUID::from_u128(0xa6d13581_ed50_4e65_ae08_26065576aabc);
         for idx in 0u32..64 {
             let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
                 break;
@@ -274,7 +273,7 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
                     }
                     audio_streams += 1;
                 }
-                Some(g) if g == MF_MEDIA_TYPE_SUBTITLE => {
+                Some(g) if g == MFMediaType_Subtitle => {
                     if first_sub_idx.is_none() {
                         first_sub_idx = Some(idx);
                     }

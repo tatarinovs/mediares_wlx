@@ -1,7 +1,7 @@
 //! Pictures out of the viewer: Ctrl+C (clipboard), Shift+S (the video frame saved next to the
 //! video) and TC's thumbnail view (`ListGetPreviewBitmap`).
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
@@ -97,6 +97,19 @@ fn temp_dir() -> PathBuf {
 }
 
 const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const CLIPBOARD_PNG_MARKER: &[u8] = b"Mediares\0Clipboard export";
+
+fn is_clipboard_png(mut file: impl Read) -> bool {
+    // The encoder writes this tEXt chunk immediately after the 33-byte PNG signature and IHDR.
+    let mut header = [0; 33 + 8];
+    let mut marker = [0; CLIPBOARD_PNG_MARKER.len()];
+    file.read_exact(&mut header).is_ok()
+        && header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+        && header[33..37] == (CLIPBOARD_PNG_MARKER.len() as u32).to_be_bytes()
+        && &header[37..] == b"tEXt"
+        && file.read_exact(&mut marker).is_ok()
+        && marker == CLIPBOARD_PNG_MARKER
+}
 
 /// Reclaim old exports periodically without delaying the viewer's first paint.
 pub fn cleanup_on_start(source: &Path) {
@@ -175,7 +188,7 @@ fn cleanup_exports(dir: &Path, current: Option<&Path>, now: SystemTime, clipboar
         // handle until deletion is marked: checking for a reader and then unlinking by name
         // would leave a race. OPEN_REPARSE_POINT prevents following a replaced symlink.
         let Ok(file) = std::fs::OpenOptions::new()
-            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&path)
@@ -186,6 +199,7 @@ fn cleanup_exports(dir: &Path, current: Option<&Path>, now: SystemTime, clipboar
         if !meta.is_file()
             || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
             || !expired(&meta)
+            || !is_clipboard_png(&file)
         {
             continue;
         }
@@ -218,12 +232,23 @@ pub fn save_temp_png(img: &DecodedImage, source: &Path, suffix: &str) -> Option<
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let stem = source.file_stem()?.to_string_lossy();
-    save_unique_picture(
-        img,
+    write_unique_picture(
         &dir.join("clipboard.png"),
         &format!("{stem}_{suffix}"),
         PictureFormat::Png,
+        |out| encode_clipboard_png(img, out),
     )
+}
+
+fn encode_clipboard_png(img: &DecodedImage, out: &mut dyn Write) -> io::Result<()> {
+    let mut encoder = png::Encoder::new(out, img.width, img.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut writer = encoder.write_header()?;
+    writer.write_chunk(png::chunk::tEXt, CLIPBOARD_PNG_MARKER)?;
+    writer.write_image_data(&rgb_pixels(img))?;
+    Ok(writer.finish()?)
 }
 
 /// Puts the picture on the clipboard as `CF_DIB` (bottom-up: top-down DIBs confuse many apps),
@@ -376,6 +401,17 @@ pub fn save_unique_picture(
     stem: &str,
     format: PictureFormat,
 ) -> Option<PathBuf> {
+    write_unique_picture(neighbour, stem, format, |out| {
+        encode_picture(img, out, format)
+    })
+}
+
+fn write_unique_picture(
+    neighbour: &Path,
+    stem: &str,
+    format: PictureFormat,
+    encode: impl Fn(&mut dyn Write) -> io::Result<()>,
+) -> Option<PathBuf> {
     for n in 1..=10000 {
         let name = if n == 1 {
             stem.to_string()
@@ -383,7 +419,7 @@ pub fn save_unique_picture(
             format!("{stem} ({n})")
         };
         let path = neighbour.with_file_name(format!("{name}.{}", format.extension()));
-        match mediares_core::file_write::write_new(&path, |out| encode_picture(img, out, format)) {
+        match mediares_core::file_write::write_new(&path, &encode) {
             Ok(()) => return Some(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -397,13 +433,7 @@ fn encode_picture(
     out: &mut dyn Write,
     format: PictureFormat,
 ) -> io::Result<()> {
-    let rgb: Vec<u8> = img
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|px| [px[2], px[1], px[0]])
-        .collect();
+    let rgb = rgb_pixels(img);
     let (w, h, color) = (img.width, img.height, ExtendedColorType::Rgb8);
     match format {
         PictureFormat::Png => PngEncoder::new(out).write_image(&rgb, w, h, color),
@@ -412,6 +442,15 @@ fn encode_picture(
         }
     }
     .map_err(io::Error::other)
+}
+
+fn rgb_pixels(img: &DecodedImage) -> Vec<u8> {
+    img.bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[2], px[1], px[0]])
+        .collect()
 }
 
 /// Picture representing the file: the photo (decoded no larger than needed for a square of
@@ -470,9 +509,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleanup_removes_only_expired_unreferenced_pngs_without_open_readers() {
-        use std::io::Read;
-
+    fn cleanup_removes_only_expired_clipboard_exports_without_open_readers() {
         let now = SystemTime::now();
         let dir = std::env::temp_dir().join(format!(
             "mediares-cleanup-{}-{}",
@@ -482,15 +519,33 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
+        let image = image_cache::to_bgra(
+            mediares_core::image::RgbImage::from_pixel(
+                2,
+                2,
+                mediares_core::image::Rgb([20, 30, 40]),
+            )
+            .into(),
+            0,
+            false,
+        );
+        let mut export = Vec::new();
+        encode_clipboard_png(&image, &mut export).unwrap();
+        assert_eq!(decode_bytes(&export).unwrap().width(), 2);
         for name in [
             "old.png",
             "busy.png",
             "Текущий.png",
             "recent.png",
+            "unrelated.png",
             "other.txt",
         ] {
             let path = dir.join(name);
-            std::fs::write(&path, b"export").unwrap();
+            if name == "unrelated.png" {
+                assert!(save_png(&image, &path));
+            } else {
+                std::fs::write(&path, &export).unwrap();
+            }
             if name != "recent.png" {
                 std::fs::File::options()
                     .write(true)
@@ -513,6 +568,7 @@ mod tests {
             "busy.png",
             "Текущий.png",
             "recent.png",
+            "unrelated.png",
             "other.txt",
             "directory.png",
         ] {
@@ -520,12 +576,13 @@ mod tests {
         }
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"export");
+        assert_eq!(bytes, export);
         drop(reader);
         cleanup_exports(&dir, None, now, None);
         assert!(!dir.join("busy.png").exists());
         assert!(!dir.join("Текущий.png").exists());
         std::fs::remove_file(dir.join("recent.png")).unwrap();
+        std::fs::remove_file(dir.join("unrelated.png")).unwrap();
         std::fs::remove_file(dir.join("other.txt")).unwrap();
         std::fs::remove_dir(dir.join("directory.png")).unwrap();
         std::fs::remove_dir(dir).unwrap();

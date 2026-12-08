@@ -1,10 +1,11 @@
 //! Background frame decoding and timer-driven playback for animated GIF and APNG.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,9 +36,11 @@ const HIDDEN_POLL_MS: u32 = 250;
 
 static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
 
-pub struct AnimFrame {
-    pub image: Arc<DecodedImage>,
-    pub delay_ms: u32,
+#[derive(Clone)]
+struct AnimFrame {
+    index: usize,
+    image: Arc<DecodedImage>,
+    delay_ms: u32,
 }
 
 pub enum AnimAction {
@@ -58,6 +61,12 @@ enum WorkerMsg {
     Streaming,
     Complete,
     Error,
+}
+
+#[derive(Clone, Copy)]
+enum StreamStart {
+    Frame(usize),
+    Last,
 }
 
 /// Normalizes a GIF frame delay numerator/denominator (in milliseconds) to browser conventions.
@@ -87,6 +96,11 @@ pub struct GifAnimation {
     timer_armed: bool,
     paused: bool,
     mode: Mode,
+    stream_step_pending: bool,
+    stream_history: VecDeque<AnimFrame>,
+    stream_position: usize,
+    path: PathBuf,
+    params: DecodeParams,
 }
 
 #[derive(Clone)]
@@ -121,13 +135,42 @@ impl GifAnimation {
     }
 
     fn start_with_budget(hwnd: HWND, path: &Path, params: DecodeParams) -> Self {
+        let mut animation = Self {
+            hwnd,
+            session: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            waiting: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            frames: Vec::new(),
+            current: 0,
+            started_at: Instant::now(),
+            first_frame_scheduled: false,
+            timer_armed: false,
+            paused: false,
+            mode: Mode::Caching,
+            stream_step_pending: false,
+            stream_history: VecDeque::with_capacity(2),
+            stream_position: 0,
+            path: path.to_path_buf(),
+            params,
+        };
+        animation.start_worker(None);
+        animation
+    }
+
+    fn start_worker(&mut self, start: Option<StreamStart>) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Disconnect the old worker before starting another decode. Its posted messages
+        // carry the old session and cannot advance the newly positioned stream.
+        self.rx = None;
         let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let waiting = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::sync_channel(STREAM_BUFFER_FRAMES);
 
-        let path = path.to_path_buf();
-        let hwnd_raw = hwnd.0 as isize;
+        let path = self.path.clone();
+        let params = self.params.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
         let stop_w = stop.clone();
         let waiting_w = waiting.clone();
         let tx_w = tx.clone();
@@ -135,15 +178,11 @@ impl GifAnimation {
             .name("mediares-anim".into())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_worker(
-                        &path,
-                        &params,
-                        hwnd_raw,
-                        session,
-                        &stop_w,
-                        &waiting_w,
-                        &tx_w,
-                    );
+                    decode_worker(&path, &params, start, &stop_w, |msg| {
+                        let sent = tx_w.send(msg).is_ok();
+                        wake_ui(hwnd_raw, session, &waiting_w);
+                        sent
+                    });
                 }));
                 if res.is_err() {
                     let _ = tx_w.try_send(WorkerMsg::Error);
@@ -156,20 +195,10 @@ impl GifAnimation {
             wake_ui(hwnd_raw, session, &waiting);
         }
 
-        Self {
-            hwnd,
-            session,
-            stop,
-            waiting,
-            rx: Some(rx),
-            frames: Vec::new(),
-            current: 0,
-            started_at: Instant::now(),
-            first_frame_scheduled: false,
-            timer_armed: false,
-            paused: false,
-            mode: Mode::Caching,
-        }
+        self.session = session;
+        self.stop = stop;
+        self.waiting = waiting;
+        self.rx = Some(rx);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -190,10 +219,11 @@ impl GifAnimation {
         self.paused = !self.paused;
         if self.paused {
             self.kill_timer();
-        } else if self.first_frame_scheduled {
+        } else if self.first_frame_scheduled && !self.stream_step_pending {
             let delay = self
                 .frames
                 .get(self.current)
+                .or_else(|| self.stream_history.get(self.stream_position))
                 .map_or(20, |f| f.delay_ms);
             self.arm_timer(delay);
         }
@@ -218,14 +248,22 @@ impl GifAnimation {
             self.first_frame_scheduled = true;
             return AnimAction::Frame(self.frames[self.current].image.clone());
         }
-        if self.mode == Mode::Streaming && forward {
-            if let Some(rx) = &self.rx {
-                if let Ok(WorkerMsg::Frame(frame)) = rx.try_recv() {
-                    self.current += 1;
-                    self.first_frame_scheduled = true;
-                    return AnimAction::Frame(frame.image);
-                }
+        if self.mode == Mode::Streaming && !self.stream_step_pending {
+            self.stream_step_pending = true;
+            if forward {
+                return self.advance_stream();
             }
+            if self.stream_position > 0 {
+                self.stream_position -= 1;
+                return self.present_stream(self.stream_history[self.stream_position].clone());
+            }
+            self.frames.clear();
+            self.stream_history.clear();
+            let start = self
+                .current
+                .checked_sub(1)
+                .map_or(StreamStart::Last, StreamStart::Frame);
+            self.start_worker(Some(start));
         }
         AnimAction::None
     }
@@ -268,7 +306,6 @@ impl GifAnimation {
                 }
                 Ok(WorkerMsg::Streaming) => {
                     self.mode = Mode::Streaming;
-                    self.frames.clear();
                     break;
                 }
                 Ok(WorkerMsg::Error) | Err(TryRecvError::Disconnected) => {
@@ -291,25 +328,29 @@ impl GifAnimation {
         }
         self.waiting.store(false, Ordering::Release);
 
+        if self.stream_step_pending {
+            return self.advance_stream();
+        }
         if !self.first_frame_scheduled {
             if let Some(stop) = self.drain_caching() {
                 return stop;
             }
-            if matches!(self.mode, Mode::Caching | Mode::Cached) && !self.frames.is_empty() {
+            if self.mode == Mode::Streaming {
+                return self.advance_stream();
+            }
+            if !self.frames.is_empty() {
                 self.first_frame_scheduled = true;
                 self.current = 0;
                 let elapsed = self.started_at.elapsed().as_millis() as u32;
                 let remaining = self.frames[0].delay_ms.saturating_sub(elapsed);
-                if remaining == 0 {
+                if remaining == 0 && !self.paused {
                     return self.advance();
                 }
                 let img = self.frames[0].image.clone();
-                self.arm_timer(remaining);
+                if !self.paused {
+                    self.arm_timer(remaining);
+                }
                 return AnimAction::Frame(img);
-            }
-            if self.mode == Mode::Streaming {
-                self.first_frame_scheduled = true;
-                return self.advance();
             }
             // No frame decoded yet: arm `waiting` and re-check once to prevent lost wakeups.
             self.waiting.store(true, Ordering::Release);
@@ -382,47 +423,60 @@ impl GifAnimation {
                     }
                     return AnimAction::None;
                 }
-                Mode::Streaming => {
-                    loop {
-                        let Some(rx) = &self.rx else {
-                            return AnimAction::Stop;
-                        };
-                        match rx.try_recv() {
-                            Ok(WorkerMsg::Frame(frame)) => {
-                                self.arm_timer(frame.delay_ms);
-                                return AnimAction::Frame(frame.image);
-                            }
-                            Ok(WorkerMsg::Streaming | WorkerMsg::Complete) => continue,
-                            Ok(WorkerMsg::Error) | Err(TryRecvError::Disconnected) => {
-                                self.rx = None;
-                                return AnimAction::Stop;
-                            }
-                            Err(TryRecvError::Empty) => {
-                                self.waiting.store(true, Ordering::Release);
-                                match rx.try_recv() {
-                                    Ok(WorkerMsg::Frame(frame)) => {
-                                        self.waiting.store(false, Ordering::Release);
-                                        self.arm_timer(frame.delay_ms);
-                                        return AnimAction::Frame(frame.image);
-                                    }
-                                    Ok(WorkerMsg::Streaming | WorkerMsg::Complete) => {
-                                        self.waiting.store(false, Ordering::Release);
-                                        continue;
-                                    }
-                                    Ok(WorkerMsg::Error) | Err(TryRecvError::Disconnected) => {
-                                        self.waiting.store(false, Ordering::Release);
-                                        self.rx = None;
-                                        return AnimAction::Stop;
-                                    }
-                                    Err(TryRecvError::Empty) => return AnimAction::None,
-                                }
-                            }
-                        }
-                    }
-                }
+                Mode::Streaming => return self.advance_stream(),
             }
         }
         AnimAction::None
+    }
+
+    fn advance_stream(&mut self) -> AnimAction {
+        if let Some(frame) = self.stream_history.get(self.stream_position + 1).cloned() {
+            self.stream_position += 1;
+            return self.present_stream(frame);
+        }
+        let next = if self.first_frame_scheduled {
+            self.current + 1
+        } else {
+            0
+        };
+        let frame = if let Some(frame) = self.frames.get(next) {
+            frame.clone()
+        } else {
+            self.frames.clear();
+            let Some(rx) = &self.rx else {
+                return AnimAction::Stop;
+            };
+            // Publish the wait before polling to avoid missing the worker's notification.
+            self.waiting.store(true, Ordering::Release);
+            let result = rx.try_recv();
+            if matches!(result, Err(TryRecvError::Empty)) {
+                return AnimAction::None;
+            }
+            self.waiting.store(false, Ordering::Release);
+            let Ok(WorkerMsg::Frame(frame)) = result else {
+                self.rx = None;
+                return AnimAction::Stop;
+            };
+            frame
+        };
+        // Keep one preceding frame for an immediate reverse step after playback.
+        // Each frame is limited to half the animation cache budget.
+        if self.stream_history.len() == 2 {
+            self.stream_history.pop_front();
+        }
+        self.stream_history.push_back(frame.clone());
+        self.stream_position = self.stream_history.len() - 1;
+        self.present_stream(frame)
+    }
+
+    fn present_stream(&mut self, frame: AnimFrame) -> AnimAction {
+        self.current = frame.index;
+        self.first_frame_scheduled = true;
+        self.stream_step_pending = false;
+        if !self.paused {
+            self.arm_timer(frame.delay_ms);
+        }
+        AnimAction::Frame(frame.image)
     }
 }
 
@@ -514,93 +568,76 @@ fn finish_frame(rgba: RgbaImage, params: &DecodeParams) -> Arc<DecodedImage> {
 fn decode_worker(
     path: &Path,
     params: &DecodeParams,
-    hwnd_raw: isize,
-    session: usize,
+    start: Option<StreamStart>,
     stop: &AtomicBool,
-    waiting: &AtomicBool,
-    tx: &SyncSender<WorkerMsg>,
+    send: impl Fn(WorkerMsg) -> bool,
 ) {
-    let Some(frames) = open_anim_frames(path) else {
-        let _ = tx.send(WorkerMsg::Error);
-        wake_ui(hwnd_raw, session, waiting);
-        return;
-    };
-
-    let mut frame_count = 0usize;
+    let mut streaming = start.is_some();
+    let mut start = start;
     let mut cached_bytes = 0usize;
-    let mut streaming = false;
-
-    for frame in frames {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(frame) = frame else {
-            break;
-        };
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = normalize_delay_ms(num, den);
-        let image = finish_frame(frame.into_buffer(), params);
-        cached_bytes = cached_bytes.saturating_add(image.bgra.len());
-        if !streaming && cached_bytes > params.max_cached_bytes {
-            streaming = true;
-            if tx.send(WorkerMsg::Streaming).is_err() {
-                return;
-            }
-            wake_ui(hwnd_raw, session, waiting);
-        }
-        frame_count += 1;
-        if tx.send(WorkerMsg::Frame(AnimFrame { image, delay_ms })).is_err() {
-            return;
-        }
-        wake_ui(hwnd_raw, session, waiting);
-    }
-
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    if frame_count <= 1 {
-        let _ = tx.send(WorkerMsg::Error);
-        wake_ui(hwnd_raw, session, waiting);
-        return;
-    }
-    if !streaming {
-        let _ = tx.send(WorkerMsg::Complete);
-        wake_ui(hwnd_raw, session, waiting);
-        return;
-    }
-
-    // Over-budget animation: stream frames sequentially forever from reopened decoders.
     while !stop.load(Ordering::Relaxed) {
         let Some(frames) = open_anim_frames(path) else {
-            let _ = tx.send(WorkerMsg::Error);
-            wake_ui(hwnd_raw, session, waiting);
+            send(WorkerMsg::Error);
             return;
         };
-        let mut produced = 0usize;
+        let start = start.take();
+        let mut count = 0;
+        let mut last = None;
         for frame in frames {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(frame) = frame else {
-                break;
-            };
-            let (num, den) = frame.delay().numer_denom_ms();
-            let delay_ms = normalize_delay_ms(num, den);
-            let image = finish_frame(frame.into_buffer(), params);
-            produced += 1;
-            if tx.send(WorkerMsg::Frame(AnimFrame { image, delay_ms })).is_err() {
+            let Ok(frame) = frame else { break };
+            let index = count;
+            count += 1;
+            match start {
+                Some(StreamStart::Frame(first)) if index < first => continue,
+                Some(StreamStart::Last) => {
+                    last = Some((index, frame));
+                    continue;
+                }
+                _ => {}
+            }
+            let frame = prepare_frame(index, frame, params);
+            if !streaming {
+                cached_bytes += frame.image.bgra.len();
+                if cached_bytes > params.max_cached_bytes {
+                    streaming = true;
+                    if !send(WorkerMsg::Streaming) {
+                        return;
+                    }
+                }
+            }
+            if !send(WorkerMsg::Frame(frame)) {
                 return;
             }
-            wake_ui(hwnd_raw, session, waiting);
         }
-        if produced == 0 {
-            let _ = tx.send(WorkerMsg::Error);
-            wake_ui(hwnd_raw, session, waiting);
+        if count < 2 || matches!(start, Some(StreamStart::Frame(first)) if first >= count) {
+            send(WorkerMsg::Error);
             return;
         }
+        if let Some((index, frame)) = last {
+            if !send(WorkerMsg::Frame(prepare_frame(index, frame, params))) {
+                return;
+            }
+        }
+        if !streaming {
+            send(WorkerMsg::Complete);
+            return;
+        }
+    }
+}
+
+fn prepare_frame(
+    index: usize,
+    frame: mediares_core::image::Frame,
+    params: &DecodeParams,
+) -> AnimFrame {
+    let (num, den) = frame.delay().numer_denom_ms();
+    AnimFrame {
+        index,
+        image: finish_frame(frame.into_buffer(), params),
+        delay_ms: normalize_delay_ms(num, den),
     }
 }
 
@@ -610,7 +647,6 @@ mod tests {
     use mediares_core::image::codecs::gif::GifEncoder;
     use mediares_core::image::codecs::png::PngEncoder;
     use mediares_core::image::{Delay, ExtendedColorType, Frame, ImageEncoder, Rgba, RgbaImage};
-    use std::path::PathBuf;
     use std::time::Duration;
 
     fn write_test_gif(name: &str, colors: &[[u8; 4]], delay_ms: u32) -> PathBuf {
@@ -806,7 +842,7 @@ mod tests {
             [0, 255, 0, 255],
             [0, 0, 255, 255],
         ];
-        let path = write_test_gif("streaming.gif", &colors, 40);
+        let path = write_test_gif("streaming.gif", &colors, 500);
         // Each 4x4 frame is 64 bytes; a budget of 96 bytes forces Mode::Streaming on frame 2.
         let mut anim = GifAnimation::start_with_budget(
             HWND(std::ptr::null_mut()),
@@ -830,9 +866,40 @@ mod tests {
 
         assert_eq!(anim.mode, Mode::Streaming);
         assert!(anim.frames.is_empty());
-        assert!(seen.iter().any(|px| px == &[0, 0, 255, 255]));
-        assert!(seen.iter().any(|px| px == &[0, 255, 0, 255]));
-        assert!(seen.iter().any(|px| px == &[255, 0, 0, 255]));
+        let red = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [255, 0, 0, 255];
+        assert_eq!(seen, [red, green, blue, red, green, blue]);
+        assert_eq!(anim.frame_info(), Some((3, 0)));
+
+        for expected in [green, red, blue] {
+            let old_session = anim.session;
+            let action = anim.step_frame(false);
+            assert!(anim.is_paused());
+            let frame = if expected == green {
+                let AnimAction::Frame(frame) = action else {
+                    panic!("previous frame should be available immediately");
+                };
+                frame
+            } else {
+                assert!(matches!(action, AnimAction::None));
+                assert!(matches!(anim.on_frame_ready(old_session), AnimAction::None));
+                let new_session = anim.session;
+                wait_for_frame(|| anim.on_frame_ready(new_session))
+            };
+            assert_eq!(&frame.bgra[..4], &expected);
+            assert!(matches!(anim.on_timer(), AnimAction::None));
+        }
+        let session = anim.session;
+        let frame = match anim.step_frame(true) {
+            AnimAction::Frame(frame) => frame,
+            AnimAction::None => wait_for_frame(|| anim.on_frame_ready(session)),
+            AnimAction::Stop => panic!("unexpected Stop when stepping forward"),
+        };
+        assert_eq!(&frame.bgra[..4], &red);
+        assert_eq!(anim.frame_info(), Some((1, 0)));
+        assert!(!anim.toggle_pause());
+        assert_eq!(&wait_for_frame(|| anim.on_timer()).bgra[..4], &green);
 
         drop(anim);
         let _ = std::fs::remove_file(path);

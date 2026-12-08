@@ -212,6 +212,7 @@ name = "mediares_combo"
 version = "0.5.1"
 dependencies = [
  "mediares_core",
+ "png",
  "windows",
  "windows-core",
 ]

@@ -613,9 +613,9 @@ macro_rules! metadata {
 metadata!(crate::exif::ExifInfo, 2, 2);
 #[cfg(feature = "tags")]
 metadata!(crate::audio_tags::AudioTags, 3, 2);
-metadata!(crate::video_frame::VideoMeta, 4, 4);
+metadata!(crate::video_frame::VideoMeta, 4, 5);
 metadata!(crate::mf_audio::AudioStreamMeta, 5, 1);
-metadata!(crate::video_tags::VideoTags, 6, 3);
+metadata!(crate::video_tags::VideoTags, 6, 4);
 metadata!((u32, u32), 7, 1);
 metadata!(crate::image_decode::PixelFormat, 8, 1);
 metadata!(Vec<crate::wic_decode::TiffPage>, 9, 1);
@@ -1286,6 +1286,8 @@ impl JsonCodec for crate::video_tags::VideoTags {
         w.u64_opt("transfer", self.transfer);
         w.u32_opt("audio_streams", self.audio_streams);
         w.str_opt("audio_lang", self.audio_lang.as_deref());
+        w.u32_opt("sub_streams", self.subtitle_streams);
+        w.str_opt("sub_lang", self.subtitle_lang.as_deref());
         w.key("chapters");
         w.buf.push('[');
         for (i, (time, name)) in self.chapters.iter().enumerate() {
@@ -1317,6 +1319,8 @@ impl JsonCodec for crate::video_tags::VideoTags {
                 "transfer" => v.transfer = p.parse_opt(JsonParser::parse_u64)?,
                 "audio_streams" => v.audio_streams = p.parse_opt(JsonParser::parse_u32)?,
                 "audio_lang" => v.audio_lang = p.parse_opt(JsonParser::parse_str)?,
+                "sub_streams" => v.subtitle_streams = p.parse_opt(JsonParser::parse_u32)?,
+                "sub_lang" => v.subtitle_lang = p.parse_opt(JsonParser::parse_str)?,
                 "chapters" => {
                     let mut chapters = Vec::new();
                     p.parse_arr(|p| {
@@ -1586,6 +1590,8 @@ mod tests {
                 chapters: vec![(0.0, "Старт".into()), (60.125, "".into())],
                 audio_streams: Some(2),
                 audio_lang: Some("rus".into()),
+                subtitle_streams: Some(1),
+                subtitle_lang: Some("pt-BR".into()),
             },
         );
         roundtrip(&fixture, &(6000u32, 4000u32));

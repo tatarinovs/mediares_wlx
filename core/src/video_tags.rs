@@ -21,6 +21,8 @@ pub struct VideoTags {
     pub chapters: Vec<(f64, String)>,
     pub audio_streams: Option<u32>,
     pub audio_lang: Option<String>,
+    pub subtitle_streams: Option<u32>,
+    pub subtitle_lang: Option<String>,
 }
 
 impl VideoTags {
@@ -177,16 +179,15 @@ fn read_mp4<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
         let Some(mdia_boxes) = mp4_boxes(r, mdia_start, mdia_end) else {
             continue;
         };
-        let mut is_audio = false;
+        let mut handler = None;
         let mut mdhd_lang = None;
         for (kind, s, e) in mdia_boxes {
             if kind == *b"hdlr" && e - s <= 4096 {
                 let mut hdlr = vec![0u8; (e - s) as usize];
-                if r.seek(SeekFrom::Start(s)).is_ok()
-                    && r.read_exact(&mut hdlr).is_ok()
-                    && hdlr.get(8..12) == Some(b"soun")
-                {
-                    is_audio = true;
+                if r.seek(SeekFrom::Start(s)).is_ok() && r.read_exact(&mut hdlr).is_ok() {
+                    handler = hdlr
+                        .get(8..12)
+                        .and_then(|code| <[u8; 4]>::try_from(code).ok());
                 }
             } else if kind == *b"mdhd" && e - s <= 256 {
                 let mut mdhd = vec![0u8; (e - s) as usize];
@@ -195,11 +196,17 @@ fn read_mp4<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
                 }
             }
         }
-        if is_audio {
-            audio_streams += 1;
-            if audio_streams == 1 {
-                audio_lang = mdhd_lang;
+        match handler.as_ref() {
+            Some(b"soun") => {
+                audio_streams += 1;
+                if audio_streams == 1 {
+                    audio_lang = mdhd_lang;
+                }
             }
+            Some(b"sbtl" | b"subt") => {
+                add_subtitle(&mut tags, || mdhd_lang);
+            }
+            _ => {}
         }
     }
     tags.audio_streams = (audio_streams > 0).then_some(audio_streams);
@@ -372,6 +379,7 @@ const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_TYPE: u32 = 0x83;
 const VIDEO_TRACK: u64 = 1;
 const AUDIO_TRACK: u64 = 2;
+const SUBTITLE_TRACK: u64 = 0x11;
 const MKV_LANGUAGE: u32 = 0x22_B59C;
 const MKV_LANGUAGE_IETF: u32 = 0x22_B59D;
 const VIDEO: u32 = 0xE0;
@@ -538,7 +546,15 @@ fn parse_element(id: u32, data: &[u8], tags: &mut VideoTags) {
     }
 }
 
-/// The transfer characteristics of the first video track, plus audio track count and language.
+fn add_subtitle(tags: &mut VideoTags, language: impl FnOnce() -> Option<String>) {
+    let count = tags.subtitle_streams.get_or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        tags.subtitle_lang = language();
+    }
+}
+
+/// Transfer characteristics, and counts and first languages of audio and subtitle tracks.
 fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
     let video = children(data)
         .filter(|(id, _)| *id == TRACK_ENTRY)
@@ -557,12 +573,13 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
 
     let mut audio_streams = 0u32;
     let mut audio_lang = None;
+    tags.subtitle_streams = None;
+    tags.subtitle_lang = None;
     for (_, entry) in children(data).filter(|(id, _)| *id == TRACK_ENTRY) {
-        if !children(entry).any(|(id, v)| id == TRACK_TYPE && uint(v) == AUDIO_TRACK) {
-            continue;
-        }
-        audio_streams += 1;
-        if audio_streams == 1 {
+        let track_type = children(entry)
+            .find(|(id, _)| *id == TRACK_TYPE)
+            .map(|(_, v)| uint(v));
+        let language = || {
             let lang = children(entry)
                 .find(|(id, _)| *id == MKV_LANGUAGE_IETF)
                 .and_then(|(_, d)| utf8(d))
@@ -571,7 +588,17 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
                         .find(|(id, _)| *id == MKV_LANGUAGE)
                         .and_then(|(_, d)| utf8(d))
                 });
-            audio_lang = lang.filter(|l| !l.eq_ignore_ascii_case("und"));
+            lang.filter(|l| !l.eq_ignore_ascii_case("und"))
+        };
+        match track_type {
+            Some(AUDIO_TRACK) => {
+                audio_streams += 1;
+                if audio_streams == 1 {
+                    audio_lang = language();
+                }
+            }
+            Some(SUBTITLE_TRACK) => add_subtitle(tags, language),
+            _ => {}
         }
     }
     tags.audio_streams = (audio_streams > 0).then_some(audio_streams);
@@ -960,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn matroska_and_mp4_audio_streams_and_language() {
+    fn matroska_and_mp4_track_counts_and_languages() {
         let mkv = |first_lang: &[u8]| {
             file(&cat(&[
                 el(
@@ -975,6 +1002,15 @@ mod tests {
                             TRACK_ENTRY,
                             &cat(&[el(TRACK_TYPE, &[2]), el(MKV_LANGUAGE, b"eng")]),
                         ),
+                        el(
+                            TRACK_ENTRY,
+                            &cat(&[
+                                el(TRACK_TYPE, &[0x11]),
+                                el(MKV_LANGUAGE, b"eng"),
+                                el(MKV_LANGUAGE_IETF, b"pt-BR"),
+                            ]),
+                        ),
+                        el(TRACK_ENTRY, &el(TRACK_TYPE, &[0x11])),
                     ]),
                 ),
                 el(CLUSTER, &[0; 8]),
@@ -983,16 +1019,18 @@ mod tests {
         let mkv_tags = read_matroska(&mut Cursor::new(mkv(b"rus"))).unwrap();
         assert_eq!(mkv_tags.audio_streams, Some(2));
         assert_eq!(mkv_tags.audio_lang.as_deref(), Some("rus"));
+        assert_eq!(mkv_tags.subtitle_streams, Some(2));
+        assert_eq!(mkv_tags.subtitle_lang.as_deref(), Some("pt-BR"));
         let mkv_tags = read_matroska(&mut Cursor::new(mkv(b"und"))).unwrap();
         assert_eq!(mkv_tags.audio_streams, Some(2));
         assert_eq!(mkv_tags.audio_lang, None);
 
         // MP4 with two audio tracks: first "eng" (0x15c7), second "jpn"
-        let audio_trak = |lang_bits: u16| {
+        let track = |handler: &[u8; 4], lang_bits: u16| {
             let mut mdhd = vec![0u8; 24];
             mdhd[20..22].copy_from_slice(&lang_bits.to_be_bytes());
             let mut hdlr = vec![0u8; 12];
-            hdlr[8..12].copy_from_slice(b"soun");
+            hdlr[8..12].copy_from_slice(handler);
             mp4_box(
                 b"trak",
                 &mp4_box(
@@ -1010,13 +1048,21 @@ mod tests {
                 mp4_box(b"ftyp", b"isom"),
                 mp4_box(
                     b"moov",
-                    &cat(&[audio_trak(first_lang), audio_trak(jpn_bits)]),
+                    &cat(&[
+                        track(b"soun", first_lang),
+                        track(b"soun", jpn_bits),
+                        track(b"text", eng_bits),
+                        track(b"sbtl", jpn_bits),
+                        track(b"subt", eng_bits),
+                    ]),
                 ),
             ])
         };
         let mp4_tags = read_mp4(&mut Cursor::new(mp4(eng_bits))).unwrap();
         assert_eq!(mp4_tags.audio_streams, Some(2));
         assert_eq!(mp4_tags.audio_lang.as_deref(), Some("eng"));
+        assert_eq!(mp4_tags.subtitle_streams, Some(2));
+        assert_eq!(mp4_tags.subtitle_lang.as_deref(), Some("jpn"));
         let mp4_tags = read_mp4(&mut Cursor::new(mp4(0))).unwrap();
         assert_eq!(mp4_tags.audio_streams, Some(2));
         assert_eq!(mp4_tags.audio_lang, None);

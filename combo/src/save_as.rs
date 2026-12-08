@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::file_actions::show_error;
 use crate::i18n::tr;
-use crate::image_cache::ViewTransform;
+use crate::image_cache::{DecodedImage, ViewTransform};
 use crate::snapshot::{unique_path, PictureFormat as Format, JPEG_QUALITY};
 use crate::state::same_path;
 
@@ -38,13 +38,15 @@ static LAST_PNG: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a target and saves the photo `source` (`page`: the page shown of a multi-page file),
 /// transformed by `transform` like on screen (`auto_rotate`: EXIF orientation applied, as in the
-/// viewer). Returns the saved path on success.
+/// viewer). An ICO sheet already contains the displayed transform and is saved as shown.
+/// Returns the saved path on success.
 pub unsafe fn save_as(
     owner: HWND,
     source: &Path,
     page: Option<u32>,
     transform: ViewTransform,
     auto_rotate: bool,
+    icon_sheet: Option<&DecodedImage>,
 ) -> Option<PathBuf> {
     let (target, format) = ask_target(owner, source, page)?;
     LAST_PNG.store(format == Format::Png, Ordering::Relaxed);
@@ -54,7 +56,11 @@ pub unsafe fn save_as(
     }
     let previous = LoadCursorW(None, IDC_WAIT).map(|c| SetCursor(Some(c)));
     let page = page.unwrap_or(0);
-    let ok = write(source, page, &target, format, transform, auto_rotate);
+    let ok = if let Some(sheet) = icon_sheet {
+        crate::snapshot::save_picture(sheet, &target, format)
+    } else {
+        write(source, page, &target, format, transform, auto_rotate)
+    };
     if let Ok(previous) = previous {
         SetCursor(Some(previous));
     }

@@ -431,10 +431,21 @@ fn is_slow(path: &Path, field: Field, kind: MediaType) -> bool {
         Source::VideoMeta if field == Field::VideoContainer => {
             !crate::cache::is_video_container_cached(path)
         }
-        Source::VideoMeta if matches!(field, Field::VideoAudioLang | Field::VideoAudioStreams) => {
-            let tags = crate::cache::cached_video_tags(path);
-            if let Some(tags) = tags.as_ref() {
-                if tags.audio_streams.is_some() {
+        Source::VideoMeta
+            if matches!(
+                field,
+                Field::VideoAudioLang
+                    | Field::VideoAudioStreams
+                    | Field::VideoSubtitleLang
+                    | Field::VideoSubtitleStreams
+            ) =>
+        {
+            if let Some(tags) = crate::cache::cached_video_tags(path) {
+                let streams = match field {
+                    Field::VideoAudioLang | Field::VideoAudioStreams => tags.audio_streams,
+                    _ => tags.subtitle_streams,
+                };
+                if streams.is_some() {
                     return false;
                 }
             } else if crate::video_tags::has_tag_reader(path) {
@@ -800,9 +811,17 @@ fn video_meta_value(
                 .map(Value::Text);
         }
         VideoSubtitleStreams => {
-            return crate::cache::get_video_meta(path)?.subtitle_streams.map(int);
+            return crate::cache::get_video_tags(path)
+                .and_then(|tags| tags.subtitle_streams)
+                .or_else(|| crate::cache::get_video_meta(path)?.subtitle_streams)
+                .map(int);
         }
         VideoSubtitleLang => {
+            if let Some(tags) = crate::cache::get_video_tags(path) {
+                if tags.subtitle_streams.is_some() {
+                    return tags.subtitle_lang.clone().map(Value::Text);
+                }
+            }
             return crate::cache::get_video_meta(path)?
                 .subtitle_lang
                 .clone()
