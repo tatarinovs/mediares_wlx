@@ -1,7 +1,7 @@
 //! Viewer actions, menus and keyboard mappings.
 
 use crate::i18n::n;
-use crate::playlist::Repeat;
+use crate::playlist::PlaybackMode;
 
 /// The commands, numbered from 1 in this order (menu ids, posted messages); `ALL` lists them.
 macro_rules! commands {
@@ -42,10 +42,10 @@ commands! {
     VolumeDown,
     PreviousTrack,
     NextTrack,
-    ToggleAutoAdvance,
-    RepeatOff,
-    RepeatAll,
-    RepeatOne,
+    PlaybackStop,
+    PlaybackOnce,
+    PlaybackRepeatList,
+    PlaybackRepeatFile,
     ToggleShuffle,
     Copy,
     SaveFrame,
@@ -96,14 +96,29 @@ commands! {
     DeinterlaceOn,
     DeinterlaceOff,
     Close,
+    ToggleFolderPlaylist,
+    RemoveFromAudioQueue,
+    MoveAudioQueueUp,
+    MoveAudioQueueDown,
 }
 
 impl Command {
+    pub(super) const PLAYBACK_MODES: [(Self, PlaybackMode); 4] = [
+        (Self::PlaybackStop, PlaybackMode::StopAfterFile),
+        (Self::PlaybackOnce, PlaybackMode::PlayListOnce),
+        (Self::PlaybackRepeatList, PlaybackMode::RepeatList),
+        (Self::PlaybackRepeatFile, PlaybackMode::RepeatFile),
+    ];
+
     /// Menu items with their (English) labels; shown through [`tr`].
     pub(super) const MENU: &[Option<(Command, &'static str)>] = &[
         Some((Command::TogglePlay, n("Play / pause\tSpace"))),
         Some((Command::ToggleMute, n("Mute\tM"))),
         Some((Command::ToggleFullscreen, n("Full screen\tEnter / F"))),
+        Some((Command::ToggleFolderPlaylist, n("Folder playlist\tCtrl+L"))),
+        Some((Command::RemoveFromAudioQueue, n("Remove from playlist\tDel"))),
+        Some((Command::MoveAudioQueueUp, n("Move track up\tCtrl+Up"))),
+        Some((Command::MoveAudioQueueDown, n("Move track down\tCtrl+Down"))),
         Some((Command::Copy, n("Copy image\tCtrl+C"))),
         Some((Command::SaveAs, n("Save as...\tCtrl+S"))),
         Some((
@@ -147,10 +162,7 @@ impl Command {
         Some((Command::AbLoop, n("A-B loop\tA"))),
         Some((Command::NextAudioTrack, n("Next audio track\tB"))),
         None,
-        Some((
-            Command::ToggleAutoAdvance,
-            n("Auto-advance to the next file"),
-        )),
+        Some((Command::PlaybackStop, n("Playback mode"))),
         Some((Command::ToggleShuffle, n("Shuffle"))),
         None,
         Some((Command::ShowExif, n("File info...\tE"))),
@@ -179,8 +191,8 @@ impl Command {
             | PrevChapter | NextChapter | SaveContactSheet | DeinterlaceAuto | DeinterlaceOn
             | DeinterlaceOff => video,
             RotateLeft | RotateRight => !media || video,
-            TogglePlay | ToggleMute | ToggleAutoAdvance | RepeatOff | RepeatAll | RepeatOne
-            | ToggleShuffle | AbLoop | SeekStart => media,
+            TogglePlay | ToggleMute | PlaybackStop | PlaybackOnce | PlaybackRepeatList
+            | PlaybackRepeatFile | ToggleShuffle | AbLoop | SeekStart => media,
             ShowLyrics => media && !video,
             SaveAs => !media || !video,
             ToggleSlideshow | SaveRotation | SetWallpaper | OpenMap | ToggleKeepZoom
@@ -201,13 +213,10 @@ impl Command {
         }
     }
 
-    pub(super) fn repeat_mode(self) -> Option<Repeat> {
-        match self {
-            Command::RepeatOff => Some(Repeat::Off),
-            Command::RepeatAll => Some(Repeat::All),
-            Command::RepeatOne => Some(Repeat::One),
-            _ => None,
-        }
+    pub(super) fn playback_mode(self) -> Option<PlaybackMode> {
+        Self::PLAYBACK_MODES
+            .into_iter()
+            .find_map(|(command, mode)| (self == command).then_some(mode))
     }
 
     pub(super) fn deinterlace_mode(self) -> Option<crate::config::Deinterlace> {
@@ -233,10 +242,8 @@ impl Command {
         }
     }
 
-    /// Hotkeys. With Ctrl held only zoom keys are ours; everything else goes to the Lister
-    /// (Ctrl+P print, Ctrl+C copy, ...). For audio/video, player keys take precedence; for a
-    /// zoomed-in photo (`zoomed`, never set together with `media`), the arrows pan it instead of
-    /// paging to another file.
+    /// Hotkeys. For audio/video, player keys take precedence. For a zoomed-in photo
+    /// (`zoomed`, never set together with `media`), the arrows pan instead of paging.
     pub(super) fn from_key(
         vk: u16,
         ctrl: bool,
@@ -245,6 +252,9 @@ impl Command {
         zoomed: bool,
     ) -> Option<Command> {
         use Command::*;
+        if ctrl && !shift && vk == 0x4C {
+            return Some(ToggleFolderPlaylist); // Ctrl+L
+        }
         if ctrl && !shift && vk == 0x43 {
             return Some(Copy); // Ctrl+C: the picture, not the file (TC copies files in its panels)
         }

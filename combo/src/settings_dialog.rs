@@ -40,7 +40,7 @@ use crate::dialog::{self, ES_AUTOHSCROLL, SS_LEFT};
 use crate::file_actions::{show_error, split_command};
 use crate::gdi::{self, Brush};
 use crate::i18n::{LangSetting, n, tr};
-use crate::playlist::Repeat;
+use crate::playlist::PlaybackMode;
 use crate::snapshot::PictureFormat;
 use crate::tc_register::{DetectSync, Registration};
 use crate::{module, osd_template, osd_template_dialog};
@@ -54,8 +54,7 @@ const IDC_SHOW_OSD: i32 = 104;
 const IDC_FONT_SIZE: i32 = 105;
 const IDC_CHOOSE_COLOR: i32 = 106;
 const IDC_COLOR_PREVIEW: i32 = 107;
-const IDC_AUTO_ADVANCE: i32 = 108;
-const IDC_REPEAT: i32 = 109;
+const IDC_PLAYBACK_MODE: i32 = 109;
 const IDC_SHUFFLE: i32 = 110;
 const IDC_OVERLAY_PHOTO: i32 = 111;
 const IDC_OVERLAY_VIDEO: i32 = 112;
@@ -92,6 +91,8 @@ const IDC_CONTACT_ROWS: i32 = 143;
 const IDC_SEPARATE_MEDIA_TYPES: i32 = 144;
 const IDC_UPDATE_DETECT: i32 = 145;
 const IDC_CHECKERBOARD: i32 = 146;
+const IDC_AUDIO_PLAYLIST: i32 = 147;
+const IDC_AUDIO_COVER_PLACEHOLDER: i32 = 148;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -525,8 +526,10 @@ unsafe fn accept(dlg: HWND, ctx: &Context) {
     cfg.osd_font_size =
         selected(dlg, pages, IDC_FONT_SIZE, &ctx.font_sizes).unwrap_or(cfg.osd_font_size);
     cfg.osd_font_color = ctx.color.get();
-    cfg.queue.auto_advance = is_checked(dlg, pages, IDC_AUTO_ADVANCE);
-    cfg.queue.repeat = selected(dlg, pages, IDC_REPEAT, &Repeat::ALL).unwrap_or(cfg.queue.repeat);
+    cfg.audio_playlist = is_checked(dlg, pages, IDC_AUDIO_PLAYLIST);
+    cfg.audio_cover_placeholder = is_checked(dlg, pages, IDC_AUDIO_COVER_PLACEHOLDER);
+    cfg.queue.mode =
+        selected(dlg, pages, IDC_PLAYBACK_MODE, &PlaybackMode::ALL).unwrap_or(cfg.queue.mode);
     cfg.queue.shuffle = is_checked(dlg, pages, IDC_SHUFFLE);
     cfg.overlay_photo = is_checked(dlg, pages, IDC_OVERLAY_PHOTO);
     cfg.overlay_video = is_checked(dlg, pages, IDC_OVERLAY_VIDEO);

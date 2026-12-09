@@ -257,35 +257,30 @@ pub(super) unsafe fn build_controls(
     // Video and audio: what plays, then seeking and saved frames.
     page.set(1);
     let playback = PAGE_TOP;
-    group(tr("Playback"), playback, 5);
-    checkbox(
-        GROUPED,
-        row(playback, 0),
-        GROUPED_W,
-        tr("Auto-advance to the next file"),
-        IDC_AUTO_ADVANCE,
-        cfg.queue.auto_advance,
-    );
-    let repeat_labels = Repeat::ALL.iter().map(|r| r.label().to_string()).collect();
+    group(tr("Playback"), playback, 6);
+    let mode_labels = PlaybackMode::ALL
+        .iter()
+        .map(|mode| mode.label().to_string())
+        .collect();
     field(
         GROUPED,
-        row(playback, 1),
-        tr("Repeat:"),
-        IDC_REPEAT,
-        repeat_labels,
-        cfg.queue.repeat.index() as usize,
-        190,
+        row(playback, 0),
+        tr("Playback mode"),
+        IDC_PLAYBACK_MODE,
+        mode_labels,
+        cfg.queue.mode.index() as usize,
+        235,
     );
     checkbox(
         GROUPED,
-        row(playback, 2),
+        row(playback, 1),
         GROUPED_W,
         tr("Shuffle"),
         IDC_SHUFFLE,
         cfg.queue.shuffle,
     );
     // One sentence-like row: the box, the length, and "where they stopped" stay on one line.
-    let resume = row(playback, 3);
+    let resume = row(playback, 2);
     checkbox(
         GROUPED,
         resume,
@@ -323,14 +318,32 @@ pub(super) unsafe fn build_controls(
     );
     checkbox(
         GROUPED,
-        row(playback, 4),
+        row(playback, 3),
         GROUPED_W,
         tr("Play audio at its ReplayGain loudness"),
         IDC_REPLAY_GAIN,
         cfg.replay_gain,
     );
 
-    let seeking = below(playback, 5);
+    checkbox(
+        GROUPED,
+        row(playback, 4),
+        GROUPED_W,
+        tr("Show folder playlist when opening audio (F3)"),
+        IDC_AUDIO_PLAYLIST,
+        cfg.audio_playlist,
+    );
+
+    checkbox(
+        GROUPED,
+        row(playback, 5),
+        GROUPED_W,
+        tr("Show a placeholder when there is no album cover"),
+        IDC_AUDIO_COVER_PLACEHOLDER,
+        cfg.audio_cover_placeholder,
+    );
+
+    let seeking = below(playback, 6);
     group(tr("Seeking and snapshots"), seeking, 4);
     checkbox(
         GROUPED,

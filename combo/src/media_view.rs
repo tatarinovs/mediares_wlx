@@ -72,6 +72,7 @@ struct Press {
 pub struct MediaView {
     pub content: Content,
     viewer: HWND,
+    playlist_width: i32,
     bar: BarControl,
     /// Show previous / next buttons (there are other playable files around).
     skip: bool,
@@ -209,6 +210,7 @@ impl MediaView {
             status: None,
             file_name: file_name(path),
             bar_host: None,
+            playlist_width: 0,
             last_seek_step: None,
             seek_preview: None,
             contact_sheet: None,
@@ -344,8 +346,19 @@ impl MediaView {
         RECT {
             left: 0,
             top: 0,
-            right: rc.right.max(1),
+            right: (rc.right - self.playlist_width).max(1),
             bottom: rc.bottom.max(1),
+        }
+    }
+
+    pub(crate) fn playlist_bottom(&self, height: i32) -> i32 {
+        height - transport_bar::height(self.dpi_scale())
+    }
+
+    pub(crate) unsafe fn set_playlist_width(&mut self, width: i32) {
+        if self.playlist_width != width {
+            self.playlist_width = width;
+            self.layout();
         }
     }
 
@@ -376,7 +389,8 @@ impl MediaView {
 
     /// Paints the part of the client area in `dirty` (a video surface is clipped out by the viewer);
     /// `smooth`: enlarge album art and the loupe's frame with bicubic filtering.
-    pub unsafe fn paint(&mut self, hdc: HDC, width: i32, height: i32, dirty: RECT, smooth: bool) {
+    pub unsafe fn paint(&mut self, hdc: HDC, width: i32, height: i32, dirty: RECT, config: &crate::config::ViewerConfig) {
+        let smooth = config.smooth_zoom;
         let scale = self.dpi_scale();
         let area = self.content_area();
         // Progress updates repaint only the bar: the cover isn't redrawn then (clipped out).
@@ -388,7 +402,7 @@ impl MediaView {
                         loupe.draw(dc, area, smooth);
                     }
                 }
-                Content::Audio(a) => a.paint(dc, area, scale, smooth),
+                Content::Audio(a) => a.paint(dc, area, scale, smooth, config.audio_cover_placeholder),
             }
             if self.bar_host.is_none() {
                 self.paint_bar(dc, width, height, scale);

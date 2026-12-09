@@ -24,10 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
     SW_PARENTCLOSING, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TRACK_POPUP_MENU_FLAGS, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
-    WS_CHILD, WS_CLIPCHILDREN,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
 };
 
 use mediares_core::tc_api::{
@@ -64,12 +64,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 mod file_commands;
 use file_commands::print;
 mod access;
+pub(crate) mod folder_playlist;
 pub(crate) use access::fullscreen as pin_fullscreen;
 use file_commands::{delete_current, leave_fullscreen, save_rotation, set_wallpaper};
+use folder_playlist::{WM_FOLDER_MOUSEMOVE, WM_FOLDER_PREVIEWS};
 mod commands;
 use commands::Command;
 mod navigation_keys;
-use navigation_keys::WM_NAVIGATION_KEY;
+use navigation_keys::{WM_NAVIGATION_KEY, WM_PLAYLIST_KEY};
 
 const VK_ESCAPE: u16 = 0x1B;
 /// Track selection commands start here. Subtitle commands follow the audio track IDs.
@@ -109,9 +111,10 @@ pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Optio
     // The window exists before loading: a video needs it to host its rendering surface.
     let config = ViewerConfig::load();
     // Only the standalone Lister (F3) starts fullscreen, not the Quick View panel (Ctrl+Q).
-    let start_fullscreen = config.start_fullscreen && !is_quick_view(lister);
+    let standalone = !is_quick_view(lister);
+    let start_fullscreen = config.start_fullscreen && standalone;
     let Some(mut state) =
-        ViewerState::new(hwnd, lister, path, config, start_fullscreen).map(Box::new)
+        ViewerState::new(hwnd, lister, path, config, start_fullscreen, standalone).map(Box::new)
     else {
         let _ = DestroyWindow(hwnd);
         return None;
@@ -131,11 +134,13 @@ pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Optio
                     return None;
                 }
             }
+        }
+        folder_playlist::Panel::sync(state);
+        if state.fullscreen.is_some() {
             // Paint the popup before returning: TC shows its (white) Lister window right after
             // `ListLoad`, and an unpainted popup would let it show through until the first WM_PAINT.
             redraw(hwnd);
-        }
-        if state.fullscreen.is_none() {
+        } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         update_title(state);
@@ -241,6 +246,7 @@ unsafe fn redraw(hwnd: HWND) {
 /// Repaints synchronously and updates the Lister caption (and the fullscreen panel).
 unsafe fn refresh(state: &mut ViewerState) {
     fullscreen::sync_overlay(state);
+    folder_playlist::Panel::sync(state);
     sync_video_osd(state);
     update_title(state);
     redraw(state.hwnd);
@@ -944,17 +950,38 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 refresh(state);
             }
         }
-        Command::ToggleAutoAdvance
-        | Command::RepeatOff
-        | Command::RepeatAll
-        | Command::RepeatOne
+        Command::ToggleFolderPlaylist => {
+            state.drag = None;
+            image_view::loupe_end(state);
+            state.toggle_folder_playlist();
+            refresh(state);
+        }
+        Command::RemoveFromAudioQueue | Command::MoveAudioQueueUp | Command::MoveAudioQueueDown => {
+            let Some(index) = state.folder_playlist.selected_entry() else {
+                return;
+            };
+            let direction = match command {
+                Command::MoveAudioQueueUp => Some(false),
+                Command::MoveAudioQueueDown => Some(true),
+                _ => None,
+            };
+            let selected = state.edit_audio_queue(index, direction);
+            refresh(state);
+            if let Some(selected) = selected {
+                state.folder_playlist.select_entry(selected);
+            }
+        }
+        Command::PlaybackStop
+        | Command::PlaybackOnce
+        | Command::PlaybackRepeatList
+        | Command::PlaybackRepeatFile
         | Command::ToggleShuffle => {
             let before = state.config.clone();
             let mut queue = state.config.queue;
-            match command {
-                Command::ToggleAutoAdvance => queue.auto_advance = !queue.auto_advance,
-                Command::ToggleShuffle => queue.shuffle = !queue.shuffle,
-                _ => queue.repeat = command.repeat_mode().unwrap_or_default(),
+            if let Some(mode) = command.playback_mode() {
+                queue.mode = mode;
+            } else {
+                queue.shuffle = !queue.shuffle;
             }
             state.set_queue(queue);
             state.config.save(&before);
@@ -1327,6 +1354,15 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         item.is_none_or(|(cmd, _)| {
             cmd.available(media, video)
                 && (cmd != Command::OpenMap || gps)
+                && (cmd != Command::ToggleFolderPlaylist || state.folder_playlist_group().is_some())
+                && (!matches!(
+                    cmd,
+                    Command::RemoveFromAudioQueue
+                        | Command::MoveAudioQueueUp
+                        | Command::MoveAudioQueueDown
+                ) || (state.enabled_folder_playlist_group()
+                    == Some(mediares_core::probe::MediaGroup::Audio)
+                    && state.folder_playlist.selected_entry().is_some()))
                 && (!matches!(cmd, Command::NextPage | Command::PreviousPage) || pages)
                 && (!matches!(
                     cmd,
@@ -1380,11 +1416,20 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                         sub.item(Command::NextAudioTrack as u32, tr(label), false);
                         menu.submenu(tr("Audio track"), sub);
                     }
+                } else if *cmd == Command::PlaybackStop {
+                    if let Some(sub) = PopupMenu::new() {
+                        for (command, mode) in Command::PLAYBACK_MODES {
+                            sub.item(command as u32, mode.label(), mode == queue.mode);
+                        }
+                        menu.submenu(tr(label), sub);
+                    }
                 } else {
                     let checked = match cmd {
                         Command::ToggleFullscreen => fullscreen,
                         Command::ToggleOsd => osd,
-                        Command::ToggleAutoAdvance => queue.auto_advance,
+                        Command::ToggleFolderPlaylist => {
+                            state.enabled_folder_playlist_group().is_some()
+                        }
                         Command::ToggleShuffle => queue.shuffle,
                         Command::ToggleKeepZoom => state.config.keep_zoom,
                         Command::ToggleCompare => state.compare.is_some(),
@@ -1392,7 +1437,7 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                         Command::ToggleHistogram => state.show_histogram,
                         Command::ToggleColorPicker => state.color_picker,
                         Command::ToggleAnimPause => state.is_anim_paused(),
-                        cmd => cmd.repeat_mode().is_some_and(|r| r == queue.repeat),
+                        _ => false,
                     };
                     let label = if *cmd == Command::SaveAs && media {
                         n("Save cover as...\tCtrl+S")
@@ -1400,22 +1445,6 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                         cmd.media_label(media).unwrap_or(*label)
                     };
                     menu.item(*cmd as u32, tr(label), checked);
-                }
-                if *cmd == Command::ToggleAutoAdvance {
-                    if let Some(sub) = PopupMenu::new() {
-                        for (repeat_cmd, repeat_label) in [
-                            (Command::RepeatOff, n("No repeat")),
-                            (Command::RepeatAll, n("Repeat list")),
-                            (Command::RepeatOne, n("Repeat file")),
-                        ] {
-                            sub.item(
-                                repeat_cmd as u32,
-                                tr(repeat_label),
-                                repeat_cmd.repeat_mode() == Some(queue.repeat),
-                            );
-                        }
-                        menu.submenu(tr("Repeat"), sub);
-                    }
                 }
                 if *cmd == Command::NextAudioTrack && uses_mpv {
                     if let Some(sub) = PopupMenu::new() {
@@ -1489,7 +1518,8 @@ unsafe extern "system" fn wnd_proc(
             | WM_PLAYLIST_READY | WM_TIMER | WM_SHOWWINDOW | WM_APPCOMMAND | WM_SIZE
             | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
             | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN
-            | WM_SYSKEYDOWN | WM_NAVIGATION_KEY => {}
+            | WM_SYSKEYDOWN | WM_NAVIGATION_KEY | WM_PLAYLIST_KEY | WM_COMMAND | WM_CONTEXTMENU
+            | WM_FOLDER_PREVIEWS | WM_FOLDER_MOUSEMOVE => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         if let Some(result) = access::nested(hwnd, msg, wparam, lparam) {
@@ -1519,7 +1549,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         media: Some(media),
                         config,
                         ..
-                    }) => media.paint(hdc, w, h, ps.rcPaint, config.smooth_zoom),
+                    }) => media.paint(hdc, w, h, ps.rcPaint, config),
                     state => image_view::paint(hdc, state, w, h, ps.rcPaint),
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -1597,9 +1627,13 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         // The folder's files arrived: the position in the caption, the neighbours to prefetch.
         WM_DIR_SCANNED => {
             if state.dir_scanned() {
-                fullscreen::sync_overlay(state);
-                sync_video_osd(state);
-                update_title(state);
+                if state.enabled_folder_playlist_group().is_some() {
+                    refresh(state);
+                } else {
+                    fullscreen::sync_overlay(state);
+                    sync_video_osd(state);
+                    update_title(state);
+                }
             }
         }
         WM_PLAYLIST_READY => {
@@ -1634,7 +1668,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_TIMER if wparam.0 == IMAGE_LOADING_TIMER_ID => {
             if state.on_loading_timer() {
-                image_view::invalidate_loading(hwnd);
+                image_view::invalidate_loading(state);
             }
         }
         WM_TIMER if wparam.0 == TOAST_TIMER_ID => {
@@ -1708,6 +1742,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         WM_SIZE => {
+            folder_playlist::Panel::sync(state);
             if let Some(media) = &state.media {
                 media.layout();
             }
@@ -1716,6 +1751,28 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             update_title(state);
+        }
+        WM_COMMAND => {
+            if let Some(idx) = state.folder_playlist.activated(wparam, lparam) {
+                let _ = SetFocus(Some(hwnd));
+                state.go_to(idx);
+                refresh(state);
+            }
+        }
+        WM_CONTEXTMENU if state.folder_playlist.owns(HWND(wparam.0 as *mut _)) => {
+            let mut pt = point_from_lparam(lparam.0);
+            if lparam.0 == -1 {
+                let _ = GetCursorPos(&mut pt);
+            }
+            show_context_menu(hwnd, pt);
+        }
+        WM_FOLDER_PREVIEWS => {
+            folder_playlist::Panel::preview_ready(state, HWND(wparam.0 as *mut _));
+        }
+        WM_FOLDER_MOUSEMOVE if state.folder_playlist.owns(HWND(wparam.0 as *mut _)) => {
+            if let Some(overlay) = &mut state.overlay {
+                overlay.mouse_moved(hwnd);
+            }
         }
         WM_RBUTTONUP => {
             let mut pt = point_from_lparam(lparam.0);
@@ -1883,6 +1940,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let mut pt = point_from_lparam(lparam.0);
             let _ = ScreenToClient(hwnd, &mut pt);
+            if state.folder_playlist.scroll_at(pt.x, pt.y, wparam, lparam) {
+                return LRESULT(0);
+            }
             // Over the picture the wheel pages through the files (and the pages of a photo), and
             // Ctrl+wheel zooms photos (or the other way round, a setting); volume is the wheel over
             // the transport bar, or Ctrl+wheel there.
@@ -1945,6 +2005,23 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 },
             );
         }
+        WM_PLAYLIST_KEY | WM_KEYDOWN
+            if wparam.0 == 0x09 && (msg == WM_PLAYLIST_KEY || !ctrl_down()) =>
+        {
+            if !state
+                .folder_playlist
+                .toggle_focus(hwnd, lparam.0 & (1 << 30) != 0)
+            {
+                forward_to_lister(state, wparam, lparam);
+            }
+        }
+        WM_PLAYLIST_KEY => {
+            if state.folder_playlist_group().is_none() {
+                forward_to_lister(state, wparam, lparam);
+            } else if lparam.0 & (1 << 30) == 0 {
+                execute(hwnd, Command::ToggleFolderPlaylist);
+            }
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let zoomed = state.media.is_none() && state.zoom != ZoomMode::Fit;
@@ -1957,6 +2034,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             } else if let Some(cmd) =
                 Command::from_key(vk, ctrl_down(), shift_down(), state.media.is_some(), zoomed)
             {
+                if cmd == Command::ToggleFolderPlaylist {
+                    if state.folder_playlist_group().is_none() {
+                        forward_to_lister(state, wparam, lparam);
+                    } else if lparam.0 & (1 << 30) == 0 {
+                        execute(hwnd, cmd);
+                    }
+                    return LRESULT(0);
+                }
                 execute(hwnd, cmd);
                 if matches!(
                     cmd,

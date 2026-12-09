@@ -84,9 +84,15 @@ Features:
 
 ![Audio playback](docs/screenshots/audio.png)
 
+In the **F3** viewer, press **Ctrl+L** or select **Folder playlist** in the context menu to show or hide the side panel. The list shows files of the current type (audio, video or photos) and includes photo thumbnails. Double-click a row or press **Enter** on a selected row to open the file. The panel also works in full screen.
+
+The panel opens automatically for audio. You can change this in the video and audio settings.
+
+Select an audio track and press **Ctrl+↑** or **Ctrl+↓** to move it, or **Del** to remove it from the queue. Edits apply to the current viewer window and leave the files on disk. The video and audio settings also let you hide the placeholder for tracks without a cover.
+
 Features:
 
-- Playlist from the current folder or an M3U/M3U8 file, Repeat submenu and shuffle.
+- Playlist from the current folder or an M3U/M3U8 file. Choose Playback mode to stop after the current file, play the list once, repeat the list, or repeat the current file. Shuffle is a separate option.
 - Seeking, chapter navigation, frame stepping, video playback speed, video rotation (libmpv), audio track and subtitle selection.
 - Select subtitles with **CC** on the transport bar or in the context menu. On Windows 10 and later, Media Foundation reads MKV text tracks and same-named `.srt` and `.vtt` files next to the video. The context menu also lists chapters and offers deinterlacing with libmpv.
 - Video timeline previews, chapters and A–B repeat.

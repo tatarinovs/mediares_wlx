@@ -46,6 +46,7 @@ const DIVIDER: i32 = 2;
 /// (see [`crate::state::Compare`]). Zoom, pan and the loupe work in it.
 pub unsafe fn view_size(state: &ViewerState) -> Option<(f32, f32)> {
     let (w, h) = client_size(state.hwnd)?;
+    let w = (w - state.folder_playlist.width() as f32).max(1.0);
     if state.compare.is_none() {
         return Some((w, h));
     }
@@ -409,6 +410,9 @@ pub unsafe fn paint(
         .as_ref()
         .map_or(BACKGROUND, |s| s.config.photo_background);
     gdi::with_buffer(hdc, win_w, win_h, dirty, |dc| unsafe {
+        let win_w = state.as_ref().map_or(win_w, |state| {
+            (win_w - state.folder_playlist.width()).max(1)
+        });
         let window = gdi::rect(win_w, win_h);
         let Some(state) = state else {
             gdi::fill(dc, window, bg);
@@ -507,9 +511,11 @@ pub unsafe fn paint(
     });
 }
 
-pub unsafe fn invalidate_loading(hwnd: HWND) {
+pub unsafe fn invalidate_loading(state: &ViewerState) {
+    let hwnd = state.hwnd;
     let mut window = RECT::default();
     if GetClientRect(hwnd, &mut window).is_ok() {
+        window.right -= state.folder_playlist.width();
         let _ = InvalidateRect(Some(hwnd), Some(&loading_rect(hwnd, window)), false);
     }
 }

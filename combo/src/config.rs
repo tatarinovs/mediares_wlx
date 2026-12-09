@@ -10,7 +10,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 
 use crate::i18n::{tr, LangSetting};
 use crate::osd_template;
-use crate::playlist::{QueueOptions, Repeat};
+use crate::playlist::{PlaybackMode, QueueOptions};
 use crate::snapshot::PictureFormat;
 use windows::Win32::System::WindowsProgramming::{
     GetPrivateProfileIntW, GetPrivateProfileSectionW, WritePrivateProfileStringW,
@@ -202,6 +202,8 @@ pub struct ViewerConfig {
     pub skip_raw_twins: bool,
     /// Browsing and playback stay within the current media type (photos, videos, or audio).
     pub separate_media_types: bool,
+    pub audio_playlist: bool,
+    pub audio_cover_placeholder: bool,
     /// Ask before Del moves the file to the Recycle Bin.
     pub confirm_delete: bool,
     /// Long videos continue where they were left.
@@ -282,6 +284,8 @@ impl Default for ViewerConfig {
             keep_zoom: false,
             skip_raw_twins: false,
             separate_media_types: false,
+            audio_playlist: true,
+            audio_cover_placeholder: true,
             confirm_delete: true,
             resume_video: true,
             replay_gain: false,
@@ -458,8 +462,8 @@ impl ViewerConfig {
                 v.clamp(LOUPE_SCALE_RANGE.0, LOUPE_SCALE_RANGE.1)
             }),
             queue: QueueOptions {
-                auto_advance: int("AutoAdvance", d.queue.auto_advance as i32) != 0,
-                repeat: Repeat::from_index(int("Repeat", d.queue.repeat.index())),
+                mode: PlaybackMode::from_index(int("PlaybackMode", d.queue.mode.index()))
+                    .unwrap_or_default(),
                 shuffle: int("Shuffle", d.queue.shuffle as i32) != 0,
             },
             overlay_photo: int("OverlayPhoto", d.overlay_photo as i32) != 0,
@@ -474,6 +478,9 @@ impl ViewerConfig {
             smooth_zoom: int("SmoothZoom", d.smooth_zoom as i32) != 0,
             keep_zoom: int("KeepZoom", d.keep_zoom as i32) != 0,
             skip_raw_twins: int("SkipRawTwins", d.skip_raw_twins as i32) != 0,
+            audio_playlist: int("AudioPlaylist", d.audio_playlist as i32) != 0,
+            audio_cover_placeholder: int("AudioCoverPlaceholder", d.audio_cover_placeholder as i32)
+                != 0,
             separate_media_types: int("SeparateMediaTypes", d.separate_media_types as i32) != 0,
             confirm_delete: int("ConfirmDelete", d.confirm_delete as i32) != 0,
             resume_video: int("ResumeVideo", d.resume_video as i32) != 0,
@@ -502,7 +509,7 @@ impl ViewerConfig {
     }
 
     /// The settings as INI key / value pairs.
-    fn entries(&self) -> [(PCWSTR, String); 38] {
+    fn entries(&self) -> [(PCWSTR, String); 39] {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
         [
             (w!("Language"), self.language.to_ini().to_string()),
@@ -513,8 +520,7 @@ impl ViewerConfig {
             (w!("OSDFontName"), self.osd_font_name.clone()),
             (w!("AutoRotateExif"), flag(self.auto_rotate_exif)),
             (w!("LoupeScale"), format!("{:.1}", self.loupe_scale)),
-            (w!("AutoAdvance"), flag(self.queue.auto_advance)),
-            (w!("Repeat"), self.queue.repeat.index().to_string()),
+            (w!("PlaybackMode"), self.queue.mode.index().to_string()),
             (w!("Shuffle"), flag(self.queue.shuffle)),
             (w!("OverlayPhoto"), flag(self.overlay_photo)),
             (w!("OverlayVideo"), flag(self.overlay_video)),
@@ -526,6 +532,11 @@ impl ViewerConfig {
             (w!("SmoothZoom"), flag(self.smooth_zoom)),
             (w!("KeepZoom"), flag(self.keep_zoom)),
             (w!("SkipRawTwins"), flag(self.skip_raw_twins)),
+            (w!("AudioPlaylist"), flag(self.audio_playlist)),
+            (
+                w!("AudioCoverPlaceholder"),
+                flag(self.audio_cover_placeholder),
+            ),
             (w!("SeparateMediaTypes"), flag(self.separate_media_types)),
             (w!("ConfirmDelete"), flag(self.confirm_delete)),
             (w!("ResumeVideo"), flag(self.resume_video)),

@@ -452,7 +452,14 @@ impl AudioView {
     }
 
     /// Paints art and tags into `area`: side by side in a wide window, stacked in a tall one.
-    pub unsafe fn paint(&mut self, dc: HDC, area: RECT, scale: f32, smooth: bool) {
+    pub unsafe fn paint(
+        &mut self,
+        dc: HDC,
+        area: RECT,
+        scale: f32,
+        smooth: bool,
+        placeholder: bool,
+    ) {
         fill(dc, area, BACKGROUND);
         let s = |v: f32| (v * scale).round() as i32;
         let m = s(24.0);
@@ -486,7 +493,19 @@ impl AudioView {
         let gap = s(24.0);
 
         let wide = w as f32 > h as f32 * 1.4;
-        let (art, text_rect, align) = if wide {
+        let show_art = cover.is_some() || self.has_shown_lyrics() || placeholder;
+        let (art, text_rect, align) = if !show_art {
+            let top = inner.top + (h - text_h).max(0) / 2;
+            (
+                RECT::default(),
+                RECT {
+                    top,
+                    bottom: top + text_h,
+                    ..inner
+                },
+                DT_CENTER,
+            )
+        } else if wide {
             let side = h.min(w * 2 / 5);
             // Lines of a song text want more width than a square gives.
             let width = if self.has_shown_lyrics() {
@@ -624,14 +643,7 @@ impl AudioView {
     }
 
     /// The text box in the art's square `art`; scrolled to the playback position (or the wheel's).
-    unsafe fn paint_lyrics(
-        &mut self,
-        dc: HDC,
-        art: RECT,
-        font: HFONT,
-        pad: i32,
-        line_gap: i32,
-    ) {
+    unsafe fn paint_lyrics(&mut self, dc: HDC, art: RECT, font: HFONT, pad: i32, line_gap: i32) {
         fill(dc, art, PLACEHOLDER);
         let inner = RECT {
             left: art.left + pad,

@@ -4,6 +4,7 @@
 //! The plugin's own switching (auto-advance, the bar's ⏮/⏭) moves within this list; TC's own
 //! navigation arrives through `ListLoadNext` and simply picks a file in it (or rescans).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,20 +15,24 @@ use crate::i18n::tr;
 use crate::shortcut::MediaEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Repeat {
+pub enum PlaybackMode {
+    StopAfterFile,
     #[default]
-    Off,
-    /// Start the list over after the last file.
-    All,
-    /// Loop the current file.
-    One,
+    PlayListOnce,
+    RepeatList,
+    RepeatFile,
 }
 
-impl Repeat {
-    pub const ALL: [Repeat; 3] = [Repeat::Off, Repeat::All, Repeat::One];
+impl PlaybackMode {
+    pub const ALL: [Self; 4] = [
+        Self::StopAfterFile,
+        Self::PlayListOnce,
+        Self::RepeatList,
+        Self::RepeatFile,
+    ];
 
-    pub fn from_index(i: i32) -> Self {
-        Self::ALL.get(i as usize).copied().unwrap_or_default()
+    pub fn from_index(i: i32) -> Option<Self> {
+        Self::ALL.get(i as usize).copied()
     }
 
     pub fn index(self) -> i32 {
@@ -36,30 +41,23 @@ impl Repeat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Repeat::Off => tr("No repeat"),
-            Repeat::All => tr("Repeat list"),
-            Repeat::One => tr("Repeat file"),
+            Self::StopAfterFile => tr("Stop after this file"),
+            Self::PlayListOnce => tr("Play list once"),
+            Self::RepeatList => tr("Repeat list"),
+            Self::RepeatFile => tr("Repeat file"),
         }
+    }
+
+    pub fn advances(self) -> bool {
+        matches!(self, Self::PlayListOnce | Self::RepeatList)
     }
 }
 
 /// Playback options of the queue (stored in the config).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueueOptions {
-    /// Go on to the next audio/video file when one ends.
-    pub auto_advance: bool,
-    pub repeat: Repeat,
+    pub mode: PlaybackMode,
     pub shuffle: bool,
-}
-
-impl Default for QueueOptions {
-    fn default() -> Self {
-        Self {
-            auto_advance: true,
-            repeat: Repeat::Off,
-            shuffle: false,
-        }
-    }
 }
 
 /// What to do when the current file played to its end.
@@ -125,10 +123,15 @@ pub fn candidates(
     indices
 }
 
-/// A random playable file other than `current`.
-pub fn random(files: &[MediaEntry], current: usize, group: Option<MediaGroup>) -> Option<usize> {
+/// A random playable file other than `current` or an entry already played in this pass.
+fn random(
+    files: &[MediaEntry],
+    current: usize,
+    group: Option<MediaGroup>,
+    played: &HashSet<usize>,
+) -> Option<usize> {
     let candidates: Vec<usize> = (0..files.len())
-        .filter(|&i| i != current && is_playable_in(&files[i], group))
+        .filter(|&i| i != current && !played.contains(&i) && is_playable_in(&files[i], group))
         .collect();
     (!candidates.is_empty()).then(|| candidates[next_random() as usize % candidates.len()])
 }
@@ -138,24 +141,23 @@ pub fn on_end(
     current: usize,
     options: &QueueOptions,
     group: Option<MediaGroup>,
+    played: &HashSet<usize>,
 ) -> EndAction {
-    if options.repeat == Repeat::One {
-        return EndAction::Replay;
+    match options.mode {
+        PlaybackMode::StopAfterFile => return EndAction::Stop,
+        PlaybackMode::RepeatFile => return EndAction::Replay,
+        PlaybackMode::PlayListOnce | PlaybackMode::RepeatList => {}
     }
-    if !options.auto_advance {
-        return EndAction::Stop;
-    }
+    let wrap = options.mode == PlaybackMode::RepeatList;
     let next = if options.shuffle {
-        random(files, current, group)
+        random(files, current, group, played)
     } else {
-        step(files, current, true, options.repeat == Repeat::All, group)
+        step(files, current, true, wrap, group)
     };
     match next {
         Some(i) => EndAction::Play(i),
         // A single file with "repeat list" loops it.
-        None if options.repeat == Repeat::All
-            && files.get(current).is_some_and(|f| is_playable_in(f, group)) =>
-        {
+        None if wrap && files.get(current).is_some_and(|f| is_playable_in(f, group)) => {
             EndAction::Replay
         }
         None => EndAction::Stop,
@@ -320,27 +322,41 @@ mod tests {
     #[test]
     fn end_of_track_actions() {
         let list = files(&["a.mp3", "b.flac"]);
+        let played = HashSet::new();
+        let end = |index, options: &QueueOptions| on_end(&list, index, options, None, &played);
         let mut o = QueueOptions::default();
-        assert_eq!(on_end(&list, 0, &o, None), EndAction::Play(1));
-        assert_eq!(on_end(&list, 1, &o, None), EndAction::Stop);
-        o.repeat = Repeat::All;
-        assert_eq!(on_end(&list, 1, &o, None), EndAction::Play(0));
+        assert_eq!(end(0, &o), EndAction::Play(1));
+        assert_eq!(end(1, &o), EndAction::Stop);
+        o.mode = PlaybackMode::RepeatList;
+        assert_eq!(end(1, &o), EndAction::Play(0));
         assert_eq!(
-            on_end(&files(&["only.mp3"]), 0, &o, None),
+            on_end(&files(&["only.mp3"]), 0, &o, None, &played),
             EndAction::Replay
         );
-        o.repeat = Repeat::One;
-        assert_eq!(on_end(&list, 0, &o, None), EndAction::Replay);
-        o = QueueOptions {
-            auto_advance: false,
-            ..Default::default()
-        };
-        assert_eq!(on_end(&list, 0, &o, None), EndAction::Stop);
-        o = QueueOptions {
+        o.mode = PlaybackMode::RepeatFile;
+        assert_eq!(end(0, &o), EndAction::Replay);
+        o.mode = PlaybackMode::StopAfterFile;
+        assert_eq!(end(0, &o), EndAction::Stop);
+    }
+
+    #[test]
+    fn shuffled_list_once_visits_each_entry_then_stops() {
+        let list = files(&["a.mp3", "photo.jpg", "b.flac", "c.wav"]);
+        let o = QueueOptions {
             shuffle: true,
             ..Default::default()
         };
-        assert_eq!(on_end(&list, 0, &o, None), EndAction::Play(1));
+        let mut played = HashSet::from([0]);
+        let EndAction::Play(second) = on_end(&list, 0, &o, None, &played) else {
+            panic!("expected a second track");
+        };
+        assert!(played.insert(second));
+        let EndAction::Play(third) = on_end(&list, second, &o, None, &played) else {
+            panic!("expected a third track");
+        };
+        assert!(played.insert(third));
+        assert_eq!(played, HashSet::from([0, 2, 3]));
+        assert_eq!(on_end(&list, third, &o, None, &played), EndAction::Stop);
     }
 
     #[test]
@@ -358,21 +374,22 @@ mod tests {
             candidates(&list, 2, true, true, false, Some(MediaGroup::Video)),
             [4]
         );
-        assert_eq!(random(&list, 0, Some(MediaGroup::Audio)), Some(3));
-        assert_eq!(random(&list, 2, Some(MediaGroup::Video)), Some(4));
+        let played = HashSet::new();
+        assert_eq!(random(&list, 0, Some(MediaGroup::Audio), &played), Some(3));
+        assert_eq!(random(&list, 2, Some(MediaGroup::Video), &played), Some(4));
 
         let single_audio = files(&["only.mp3", "clip.mp4"]);
         let mut o = QueueOptions {
-            repeat: Repeat::All,
+            mode: PlaybackMode::RepeatList,
             ..Default::default()
         };
         assert_eq!(
-            on_end(&single_audio, 0, &o, Some(MediaGroup::Audio)),
+            on_end(&single_audio, 0, &o, Some(MediaGroup::Audio), &played),
             EndAction::Replay
         );
-        o.repeat = Repeat::Off;
+        o.mode = PlaybackMode::PlayListOnce;
         assert_eq!(
-            on_end(&single_audio, 0, &o, Some(MediaGroup::Audio)),
+            on_end(&single_audio, 0, &o, Some(MediaGroup::Audio), &played),
             EndAction::Stop
         );
     }

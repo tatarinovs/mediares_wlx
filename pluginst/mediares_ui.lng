@@ -184,7 +184,9 @@ Replace the existing file?=Заменить существующий файл?
 Cancel=Отмена
 
 ; playlist.rs
-No repeat=Без повтора
+Playback mode=Режим воспроизведения
+Stop after this file=Остановиться после файла
+Play list once=Проиграть список один раз
 Repeat list=Повторять список
 Repeat file=Повторять файл
 
@@ -271,8 +273,12 @@ Loupe zoom (left click):=Масштаб лупы (ЛКМ):
 Slideshow interval (F5):=Интервал слайд-шоу (F5):
 s=с
 min=мин
-Auto-advance to the next file=Автопереход к следующему файлу
-Repeat:=Повтор:
+Folder playlist\tCtrl+L=Плей-лист папки\tCtrl+L
+Remove from playlist\tDel=Убрать из плей-листа\tDel
+Move track up\tCtrl+Up=Переместить трек вверх\tCtrl+Up
+Move track down\tCtrl+Down=Переместить трек вниз\tCtrl+Down
+Show a placeholder when there is no album cover=Показывать заглушку, если нет обложки альбома
+Show folder playlist when opening audio (F3)=Показывать плей-лист папки при открытии аудио (F3)
 Shuffle=Случайный порядок
 Resume videos longer than=Продолжать видео длиннее
 where they stopped=с места остановки
@@ -377,7 +383,6 @@ Next subtitle track\tV=Следующая дорожка субтитров\tV
 Chapters=Главы
 Previous chapter\tShift+Left=Предыдущая глава\tShift+Left
 Next chapter\tShift+Right=Следующая глава\tShift+Right
-Repeat=Повтор
 File info...\tE=Сведения о файле...\tE
 Lyrics\tY=Текст песни\tY
 Open on map\tG=Открыть на карте\tG

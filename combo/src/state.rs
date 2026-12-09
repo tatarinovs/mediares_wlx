@@ -1,5 +1,6 @@
 //! Per-HWND viewer state for a Total Commander Lister instance.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,7 +22,7 @@ use crate::i18n;
 use crate::image_cache::{self, DecodeOptions, DecodedImage, Request, Ticket, ViewTransform};
 use crate::media_view::MediaView;
 use crate::overlay::Fullscreen;
-use crate::playlist::{self, EndAction};
+use crate::playlist::{self, EndAction, PlaybackMode};
 use crate::shortcut::MediaEntry;
 
 pub const IMAGE_LOADING_TIMER_ID: usize = 0x4D58;
@@ -110,6 +111,11 @@ pub struct ViewerState {
     pub compare: Option<Compare>,
     /// The files navigated through: the folder's viewable files, or an M3U playlist's entries.
     pub dir_files: Vec<MediaEntry>,
+    pub dir_revision: usize,
+    pub folder_playlist: crate::window::folder_playlist::Panel,
+    show_visual_playlist: bool,
+    pub standalone: bool,
+    folder_playback_ended: bool,
     pub current_idx: usize,
     /// Direction of the last move through the list (prefetching looks further that way).
     forward: bool,
@@ -118,6 +124,8 @@ pub struct ViewerState {
     playlist_scan: Option<PlaylistScan>,
     /// The file decoded ahead to follow the current one (gapless), as picked by the queue.
     preloaded: Option<usize>,
+    /// Finished entries in the current shuffled pass of "Play list once".
+    shuffle_played: HashSet<usize>,
     /// The folder being listed in the background; `dir_files` holds just the file meanwhile.
     scan: Option<Arc<DirScan>>,
     /// Monitor rectangle while fullscreen; the window is pinned to it.
@@ -148,6 +156,7 @@ impl ViewerState {
         path: &Path,
         config: ViewerConfig,
         start_fullscreen: bool,
+        standalone: bool,
     ) -> Option<Self> {
         i18n::set(config.language.resolve());
         let mut state = Self {
@@ -183,11 +192,17 @@ impl ViewerState {
             kept_view: None,
             compare: None,
             dir_files: Vec::new(),
+            dir_revision: 0,
+            folder_playlist: Default::default(),
+            show_visual_playlist: false,
+            standalone,
+            folder_playback_ended: false,
             current_idx: 0,
             forward: true,
             playlist: None,
             playlist_scan: None,
             preloaded: None,
+            shuffle_played: HashSet::new(),
             scan: None,
             fullscreen: None,
             overlay: None,
@@ -211,6 +226,7 @@ impl ViewerState {
         if entry.kind == MediaType::Playlist {
             return self.open_playlist(entry);
         }
+        self.dir_revision = self.dir_revision.wrapping_add(1);
         self.playlist_scan = None;
         if self.playlist.take().is_some() {
             self.dir_files.clear();
@@ -275,7 +291,9 @@ impl ViewerState {
         if initial.is_none() && scan.is_none() {
             return false;
         }
+        self.dir_revision = self.dir_revision.wrapping_add(1);
         self.dir_files = entries;
+        self.shuffle_played.clear();
         self.playlist = Some(playlist_file.source().to_path_buf());
         self.playlist_scan = scan;
         self.scan = None;
@@ -395,7 +413,12 @@ impl ViewerState {
             })
         });
         (self.dir_files, self.current_idx) = (files, idx);
+        self.shuffle_played.clear();
+        self.dir_revision = self.dir_revision.wrapping_add(1);
         self.update_queue_neighbors();
+        if std::mem::take(&mut self.folder_playback_ended) {
+            self.playback_ended();
+        }
         true
     }
 
@@ -678,10 +701,84 @@ impl ViewerState {
         if self.compare.is_some() {
             return Some(MediaGroup::Photo);
         }
+        if let Some(group) = self.enabled_folder_playlist_group() {
+            return Some(group);
+        }
         if self.config.separate_media_types {
             return probe_file(&self.file_path).group();
         }
         None
+    }
+
+    pub fn folder_playlist_group(&self) -> Option<MediaGroup> {
+        if self.standalone && self.playlist.is_none() {
+            return self.dir_files.get(self.current_idx)?.group();
+        }
+        None
+    }
+
+    pub fn enabled_folder_playlist_group(&self) -> Option<MediaGroup> {
+        self.folder_playlist_group().filter(|group| match group {
+            MediaGroup::Audio => self.config.audio_playlist,
+            MediaGroup::Video | MediaGroup::Photo => self.show_visual_playlist,
+        })
+    }
+
+    pub fn toggle_folder_playlist(&mut self) {
+        match self.folder_playlist_group() {
+            Some(MediaGroup::Audio) => {
+                let before = self.config.clone();
+                self.cancel_preload();
+                self.config.audio_playlist = !before.audio_playlist;
+                self.config.save(&before);
+            }
+            Some(MediaGroup::Video | MediaGroup::Photo) => {
+                self.cancel_preload();
+                self.show_visual_playlist = !self.show_visual_playlist;
+            }
+            None => return,
+        }
+        self.update_queue_neighbors();
+    }
+
+    pub fn edit_audio_queue(&mut self, index: usize, move_forward: Option<bool>) -> Option<usize> {
+        let group = Some(MediaGroup::Audio);
+        if self.enabled_folder_playlist_group() != group
+            || self.scan.is_some()
+            || self.dir_files.get(index).and_then(MediaEntry::group) != group
+        {
+            return None;
+        }
+        let target = move_forward
+            .and_then(|forward| playlist::step(&self.dir_files, index, forward, false, group));
+        if move_forward.is_some() && target.is_none() {
+            return None;
+        }
+        self.cancel_preload();
+        if let Some(target) = target {
+            self.dir_files.swap(index, target);
+            self.current_idx = if self.current_idx == index {
+                target
+            } else if self.current_idx == target {
+                index
+            } else {
+                self.current_idx
+            };
+        } else {
+            if self.current_idx == index {
+                let next = playlist::step(&self.dir_files, index, true, true, group)?;
+                if !self.go_to(next) {
+                    self.go_to(index);
+                    return None;
+                }
+            }
+            self.dir_files.remove(index);
+            self.current_idx -= usize::from(index < self.current_idx);
+        }
+        self.dir_revision = self.dir_revision.wrapping_add(1);
+        self.shuffle_played.clear();
+        self.update_queue_neighbors();
+        Some(target.unwrap_or(self.current_idx))
     }
 
     /// Current `(index, count)` shown in the title and OSD, respecting [`Self::active_group`].
@@ -757,11 +854,17 @@ impl ViewerState {
     }
 
     /// Shows the file at `idx` of the list; false if it can't be displayed.
-    fn go_to(&mut self, idx: usize) -> bool {
+    pub(crate) fn go_to(&mut self, idx: usize) -> bool {
+        self.shuffle_played.clear();
+        self.show_index(idx)
+    }
+
+    fn show_index(&mut self, idx: usize) -> bool {
         let Some(path) = self.dir_files.get(idx).map(|e| e.target.clone()) else {
             return false;
         };
         self.stop_playlist_search();
+        self.folder_playback_ended = false;
         self.current_idx = idx;
         self.show(&path)
     }
@@ -789,6 +892,7 @@ impl ViewerState {
         let start = self.current_idx;
         let group = self.active_group();
         if forward && self.config.queue.shuffle {
+            self.shuffle_played.clear();
             return self.show_first(playlist::candidates(
                 &self.dir_files,
                 start,
@@ -810,7 +914,7 @@ impl ViewerState {
     fn show_first(&mut self, candidates: Vec<usize>) -> bool {
         let attempted = !candidates.is_empty();
         for idx in candidates {
-            if self.go_to(idx) {
+            if self.show_index(idx) {
                 return true;
             }
         }
@@ -827,6 +931,7 @@ impl ViewerState {
             self.current_idx,
             &self.config.queue,
             self.active_group(),
+            &self.shuffle_played,
         ) else {
             return;
         };
@@ -841,19 +946,33 @@ impl ViewerState {
 
     /// The current file played to its end. Returns whether another file is now shown.
     pub fn playback_ended(&mut self) -> bool {
-        if self.config.queue.auto_advance && self.config.queue.repeat != playlist::Repeat::One {
+        let queue = self.config.queue;
+        if queue.mode.advances() {
+            if self.enabled_folder_playlist_group().is_some() && self.scan.is_some() {
+                self.folder_playback_ended = true;
+                return false;
+            }
             if let Some(scan) = &mut self.playlist_scan {
                 // Queue order and wrapping depend on entries that are still being resolved.
                 scan.playback_ended = true;
                 return false;
             }
         }
+        if queue.shuffle && queue.mode == PlaybackMode::PlayListOnce {
+            self.shuffle_played.insert(self.current_idx);
+        }
         // Already playing on (the shuffled pick included).
         if let Some(idx) = self.preloaded.take() {
-            return self.go_to(idx);
+            return self.show_index(idx);
         }
         let group = self.active_group();
-        match playlist::on_end(&self.dir_files, self.current_idx, &self.config.queue, group) {
+        match playlist::on_end(
+            &self.dir_files,
+            self.current_idx,
+            &queue,
+            group,
+            &self.shuffle_played,
+        ) {
             EndAction::Replay => {
                 if let Some(media) = &self.media {
                     media.replay();
@@ -862,27 +981,30 @@ impl ViewerState {
             }
             EndAction::Play(first) => {
                 let start = self.current_idx;
-                if self.go_to(first) {
+                if self.show_index(first) {
                     return true;
                 }
-                let wrap = self.config.queue.repeat == playlist::Repeat::All;
+                let wrap = queue.mode == PlaybackMode::RepeatList;
                 let mut candidates = playlist::candidates(
                     &self.dir_files,
                     start,
                     true,
-                    wrap || self.config.queue.shuffle,
-                    self.config.queue.shuffle,
+                    wrap || queue.shuffle,
+                    queue.shuffle,
                     group,
                 );
                 // "Repeat list" still loops the current track when all other files fail.
-                candidates.retain(|&idx| idx != first);
+                candidates.retain(|&idx| idx != first && !self.shuffle_played.contains(&idx));
                 if wrap {
                     candidates.push(start);
                 }
                 self.show_first(candidates);
                 true
             }
-            EndAction::Stop => false,
+            EndAction::Stop => {
+                self.shuffle_played.clear();
+                false
+            }
         }
     }
 
@@ -913,6 +1035,7 @@ impl ViewerState {
                 return false;
             }
             self.forward = forward;
+            self.shuffle_played.clear();
             return self.show_first(candidates);
         }
         let Some(idx) = navigable_from(&self.dir_files, self.current_idx, forward, group).next()
@@ -960,6 +1083,7 @@ impl ViewerState {
             return;
         }
         self.cancel_preload();
+        self.shuffle_played.clear();
         self.config.queue = queue;
     }
 
@@ -973,6 +1097,7 @@ impl ViewerState {
     pub fn apply_config(&mut self, config: ViewerConfig) {
         let old = self.decode_options();
         let separate_changed = config.separate_media_types != self.config.separate_media_types;
+        let playlist_changed = config.audio_playlist != self.config.audio_playlist;
         if config.skip_raw_twins != self.config.skip_raw_twins && self.playlist.is_none() {
             self.scan = self
                 .dir_files
@@ -980,7 +1105,7 @@ impl ViewerState {
                 .map(|e| DirScan::start(e.source(), config.skip_raw_twins, self.hwnd));
         }
         self.set_queue(config.queue);
-        if config.replay_gain != self.config.replay_gain || separate_changed {
+        if config.replay_gain != self.config.replay_gain || separate_changed || playlist_changed {
             self.cancel_preload();
         }
         i18n::set(config.language.resolve());
@@ -990,18 +1115,8 @@ impl ViewerState {
         if let Some(media) = self.media.as_mut() {
             media.apply_options(&options);
         }
-        if separate_changed {
-            let can_skip = playlist::step(
-                &self.dir_files,
-                self.current_idx,
-                true,
-                true,
-                self.active_group(),
-            )
-            .is_some();
-            if let Some(media) = self.media.as_mut() {
-                media.set_skip(can_skip);
-            }
+        if separate_changed || playlist_changed {
+            self.update_queue_neighbors();
         }
         if old != self.decode_options() && self.shows_photo() {
             self.load_media();
@@ -1096,6 +1211,8 @@ impl ViewerState {
             .filter(|entry| survives(entry))
             .count();
         self.dir_files.retain(survives);
+        self.dir_revision = self.dir_revision.wrapping_add(1);
+        self.shuffle_played.clear();
         self.animation = None;
         self.image = None;
         self.whole = None;
