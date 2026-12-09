@@ -810,10 +810,10 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 let (path, transform) = (state.file_path.clone(), state.transform);
                 let page = state.shown_page();
                 let auto_rotate = state.config.auto_rotate_exif;
-                let icon_sheet = state
+                let displayed_image = state
                     .image
                     .as_ref()
-                    .filter(|_| mediares_core::icons::handles(&path))
+                    .filter(|_| state.is_animated() || mediares_core::icons::handles(&path))
                     .cloned();
                 if let Some(target) = save_as::save_as(
                     dialog::modal_owner(hwnd),
@@ -821,7 +821,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                     page,
                     transform,
                     auto_rotate,
-                    icon_sheet.as_deref(),
+                    displayed_image.as_deref(),
                 ) {
                     if let Some(state) = get_live_state(hwnd) {
                         state.show_toast(format!(

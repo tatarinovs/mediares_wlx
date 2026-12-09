@@ -38,7 +38,7 @@ static LAST_PNG: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a target and saves the photo `source` (`page`: the page shown of a multi-page file),
 /// transformed by `transform` like on screen (`auto_rotate`: EXIF orientation applied, as in the
-/// viewer). An ICO sheet already contains the displayed transform and is saved as shown.
+/// viewer). Animation frames and ICO sheets are already transformed and are saved as displayed.
 /// Returns the saved path on success.
 pub unsafe fn save_as(
     owner: HWND,
@@ -46,7 +46,7 @@ pub unsafe fn save_as(
     page: Option<u32>,
     transform: ViewTransform,
     auto_rotate: bool,
-    icon_sheet: Option<&DecodedImage>,
+    displayed_image: Option<&DecodedImage>,
 ) -> Option<PathBuf> {
     let (target, format) = ask_target(owner, source, page)?;
     LAST_PNG.store(format == Format::Png, Ordering::Relaxed);
@@ -56,8 +56,8 @@ pub unsafe fn save_as(
     }
     let previous = LoadCursorW(None, IDC_WAIT).map(|c| SetCursor(Some(c)));
     let page = page.unwrap_or(0);
-    let ok = if let Some(sheet) = icon_sheet {
-        crate::snapshot::save_picture(sheet, &target, format)
+    let ok = if let Some(image) = displayed_image {
+        crate::snapshot::save_picture(image, &target, format)
     } else {
         write(source, page, &target, format, transform, auto_rotate)
     };
