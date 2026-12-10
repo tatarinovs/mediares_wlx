@@ -3,10 +3,14 @@ name = "mediares_combo"
 version.workspace = true
 edition = "2021"
 license = "MIT"
+build = "../scripts/plugin_version.rs"
 
 [lib]
 name = "mediares_combo"
 crate-type = ["cdylib", "rlib"]
+
+[build-dependencies]
+embed-resource.workspace = true
 
 [dependencies]
 mediares_core = { path = "../core", features = ["raw-preview", "psd-preview", "audio-decode", "tags"] }
