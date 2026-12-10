@@ -123,7 +123,7 @@ mediares_core::export_content_plugin!(init = init_formats);
 pub(crate) fn init_formats() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if playback_mpv::dll_found() {
+        if playback_mpv::dll_present() {
             mediares_core::probe::enable_mpv_formats();
             mediares_core::image_decode::set_external_decoder(
                 playback_mpv::PICTURE_EXTS,

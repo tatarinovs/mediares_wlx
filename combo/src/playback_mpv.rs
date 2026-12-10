@@ -141,8 +141,9 @@ pub fn available() -> bool {
     api().is_some()
 }
 
-/// `libmpv-2.dll` is installed; checked without loading it (it's large).
-pub fn dll_found() -> bool {
+/// Advertise optional formats based on the DLL's presence. Opening it here, even to
+/// read only the PE header, can block the first Lister call on an antivirus scan.
+pub fn dll_present() -> bool {
     dll_candidates().next().is_some()
 }
 
@@ -180,11 +181,12 @@ fn dll_candidates() -> impl Iterator<Item = PathBuf> {
         .into_iter()
         .flatten()
         .filter_map(|p| Some(p.parent()?.join(DLL_NAME)))
-        .filter(|p| p.is_file() && matches_process_arch(p))
+        .filter(|p| p.is_file())
 }
 
 unsafe fn load_api() -> Option<Api> {
-    let module = dll_candidates().find_map(|p| {
+    let mut compatible = dll_candidates().filter(|p| matches_process_arch(p));
+    let module = compatible.find_map(|p| {
         // Altered search path: the DLL's own dependencies resolve from its folder.
         LoadLibraryExW(
             &HSTRING::from(p.as_path()),
