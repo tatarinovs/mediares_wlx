@@ -277,7 +277,7 @@ PrefetchThreads=4   ; 0 disables read-ahead, 1–16 sets a fixed worker count
 
 ## Building
 
-To build x64 with `build_release.bat`, add the w64devkit `bin` directory containing `dlltool.exe` and `as.exe` to `PATH`. The script installs `stable-x86_64-pc-windows-gnu` via rustup if needed. The x32 build requires MSVC build tools.
+To build x64 with `build_release.bat`, add the w64devkit `bin` directory containing `dlltool.exe` and `as.exe` to `PATH`. The script installs `1.100.1-x86_64-pc-windows-gnu` via rustup if needed. The x32 build requires MSVC build tools.
 
 ```powershell
 cargo test --workspace --locked  # tests for the entire workspace

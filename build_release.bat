@@ -23,7 +23,7 @@ if errorlevel 1 (
 
 :: The GNU-host Rust toolchain includes a matching MinGW linker and CRT libraries.
 :: A target added to the MSVC toolchain does not include all of these libraries.
-set "TOOLCHAIN=stable-x86_64-pc-windows-gnu"
+set "TOOLCHAIN=1.100.1-x86_64-pc-windows-gnu"
 rustup run %TOOLCHAIN% rustc --version >nul 2>nul
 if errorlevel 1 (
     rustup toolchain install %TOOLCHAIN% --profile minimal

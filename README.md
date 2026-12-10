@@ -277,7 +277,7 @@ PrefetchThreads=4   ; 0 — отключить прогрев, 1–16 — фик
 
 ## Сборка
 
-Для сборки x64 через `build_release.bat` добавьте в `PATH` каталог `bin` из w64devkit с `dlltool.exe` и `as.exe`. Батник устанавливает `stable-x86_64-pc-windows-gnu` через rustup, если его ещё нет. Для сборки x32 требуется инструментарий MSVC.
+Для сборки x64 через `build_release.bat` добавьте в `PATH` каталог `bin` из w64devkit с `dlltool.exe` и `as.exe`. Батник устанавливает `1.100.1-x86_64-pc-windows-gnu` через rustup, если его ещё нет. Для сборки x32 требуется инструментарий MSVC.
 
 ```powershell
 cargo test --workspace --locked  # тесты всего workspace
