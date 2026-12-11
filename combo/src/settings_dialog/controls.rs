@@ -17,7 +17,7 @@ pub(super) unsafe fn build_controls(
         w!("SysTabControl32"),
         "",
         tab | WS_CLIPSIBLINGS.0,
-        (10, 10, 466, 400),
+        (10, 10, 466, 426),
         IDC_TABS as usize,
         font,
     );
@@ -132,7 +132,7 @@ pub(super) unsafe fn build_controls(
     // Photos: how they are shown, then the loupe, background and slideshow.
     page.set(0);
     let viewing = PAGE_TOP;
-    group(tr("Viewing"), viewing, 7);
+    group(tr("Viewing"), viewing, 8);
     for (i, (text, id, checked)) in [
         (
             tr("Auto-rotate by EXIF orientation"),
@@ -183,7 +183,24 @@ pub(super) unsafe fn build_controls(
         );
     }
 
-    let loupe = below(viewing, 7);
+    let thumbnail_heights = &ctx.playlist_thumbnail_heights;
+    field(
+        GROUPED,
+        row(viewing, 7),
+        tr("Playlist thumbnail size:"),
+        IDC_PLAYLIST_THUMBNAIL_HEIGHT,
+        thumbnail_heights
+            .iter()
+            .map(|height| format!("{height} {}", tr("px")))
+            .collect(),
+        thumbnail_heights
+            .iter()
+            .position(|&height| height == cfg.playlist_thumbnail_height)
+            .unwrap_or(0),
+        90,
+    );
+
+    let loupe = below(viewing, 8);
     group(tr("Background, loupe and slideshow"), loupe, 4);
     let background = row(loupe, 0);
     control(
@@ -203,7 +220,7 @@ pub(super) unsafe fn build_controls(
     control(
         w!("STATIC"),
         "",
-        SS_SUNKEN,
+        SS_SUNKEN | SS_NOTIFY,
         (FIELD + 145, background - 1, 45, BUTTON_HEIGHT),
         IDC_BACKGROUND_PREVIEW,
     );
@@ -257,7 +274,7 @@ pub(super) unsafe fn build_controls(
     // Video and audio: what plays, then seeking and saved frames.
     page.set(1);
     let playback = PAGE_TOP;
-    group(tr("Playback"), playback, 6);
+    group(tr("Playback"), playback, 5);
     let mode_labels = PlaybackMode::ALL
         .iter()
         .map(|mode| mode.label().to_string())
@@ -329,21 +346,12 @@ pub(super) unsafe fn build_controls(
         GROUPED,
         row(playback, 4),
         GROUPED_W,
-        tr("Show folder playlist when opening audio (F3)"),
-        IDC_AUDIO_PLAYLIST,
-        cfg.audio_playlist,
-    );
-
-    checkbox(
-        GROUPED,
-        row(playback, 5),
-        GROUPED_W,
         tr("Show a placeholder when there is no album cover"),
         IDC_AUDIO_COVER_PLACEHOLDER,
         cfg.audio_cover_placeholder,
     );
 
-    let seeking = below(playback, 6);
+    let seeking = below(playback, 5);
     group(tr("Seeking and snapshots"), seeking, 4);
     checkbox(
         GROUPED,
@@ -626,14 +634,14 @@ pub(super) unsafe fn build_controls(
         w!("BUTTON"),
         tr("OK"),
         tab | BS_DEFPUSHBUTTON as u32,
-        (276, 420, 95, 28),
+        (276, 446, 95, 28),
         IDOK.0,
     );
     control(
         w!("BUTTON"),
         tr("Cancel"),
         tab | BS_PUSHBUTTON as u32,
-        (381, 420, 95, 28),
+        (381, 446, 95, 28),
         IDCANCEL.0,
     );
 

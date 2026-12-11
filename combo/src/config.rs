@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use mediares_core::probe::MediaGroup;
 use windows::core::{w, HSTRING, PCWSTR};
 
 use crate::i18n::{tr, LangSetting};
@@ -17,6 +18,9 @@ use windows::Win32::System::WindowsProgramming::{
 };
 
 const SECTION: PCWSTR = w!("Settings");
+const AUDIO_PLAYLIST: PCWSTR = w!("AudioPlaylist");
+const PHOTO_PLAYLIST: PCWSTR = w!("PhotoPlaylist");
+const VIDEO_PLAYLIST: PCWSTR = w!("VideoPlaylist");
 
 pub use mediares_core::config::{dll_path, ini_path, set_tc_ini_path, tc_ini_dir};
 
@@ -56,6 +60,80 @@ pub fn save_volume(volume: f64) {
     }
 }
 
+pub fn load_playlist_width() -> i32 {
+    let ini = HSTRING::from(ini_path().as_os_str());
+    unsafe { GetPrivateProfileIntW(SECTION, w!("FolderPlaylistWidth"), 0, &ini) as i32 }.max(0)
+}
+
+pub fn save_playlist_width(width: i32) {
+    let path = ini_path();
+    prepare_unicode(&path);
+    let ini = HSTRING::from(path.as_os_str());
+    unsafe {
+        let _ = WritePrivateProfileStringW(
+            SECTION,
+            w!("FolderPlaylistWidth"),
+            &HSTRING::from(width.to_string()),
+            &ini,
+        );
+    }
+}
+
+/// Panel visibility is saved on a toggle, independently for each media group.
+pub struct FolderPlaylistVisibility {
+    audio: bool,
+    photo: bool,
+    video: bool,
+}
+
+impl FolderPlaylistVisibility {
+    pub fn load() -> Self {
+        Self::load_from(&ini_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let ini = HSTRING::from(path.as_os_str());
+        unsafe {
+            Self {
+                audio: GetPrivateProfileIntW(SECTION, AUDIO_PLAYLIST, 1, &ini) != 0,
+                photo: GetPrivateProfileIntW(SECTION, PHOTO_PLAYLIST, 0, &ini) != 0,
+                video: GetPrivateProfileIntW(SECTION, VIDEO_PLAYLIST, 0, &ini) != 0,
+            }
+        }
+    }
+
+    pub fn visible(&self, group: MediaGroup) -> bool {
+        match group {
+            MediaGroup::Audio => self.audio,
+            MediaGroup::Photo => self.photo,
+            MediaGroup::Video => self.video,
+        }
+    }
+
+    pub fn toggle(&mut self, group: MediaGroup) {
+        self.toggle_at(group, &ini_path());
+    }
+
+    fn toggle_at(&mut self, group: MediaGroup, path: &Path) {
+        let (visible, key) = match group {
+            MediaGroup::Audio => (&mut self.audio, AUDIO_PLAYLIST),
+            MediaGroup::Photo => (&mut self.photo, PHOTO_PLAYLIST),
+            MediaGroup::Video => (&mut self.video, VIDEO_PLAYLIST),
+        };
+        *visible = !*visible;
+        save_flag(path, key, *visible);
+    }
+}
+
+const PLAYLIST_THUMBNAIL_RANGE: (i32, i32) = (28, 128);
+pub const PLAYLIST_THUMBNAIL_HEIGHTS: &[i32] = &[
+    PLAYLIST_THUMBNAIL_RANGE.0,
+    42,
+    64,
+    96,
+    PLAYLIST_THUMBNAIL_RANGE.1,
+];
+
 /// Transport time counter mode left by the previous session (`false` = total duration,
 /// `true` = remaining time).
 pub fn load_time_remaining() -> bool {
@@ -72,15 +150,15 @@ fn load_time_remaining_from(path: &Path) -> bool {
 }
 
 fn save_time_remaining_to(remaining: bool, path: &Path) {
+    save_flag(path, w!("TimeRemaining"), remaining);
+}
+
+fn save_flag(path: &Path, key: PCWSTR, value: bool) {
     prepare_unicode(path);
     let ini = HSTRING::from(path.as_os_str());
     unsafe {
-        let _ = WritePrivateProfileStringW(
-            SECTION,
-            w!("TimeRemaining"),
-            if remaining { w!("1") } else { w!("0") },
-            &ini,
-        );
+        let _ =
+            WritePrivateProfileStringW(SECTION, key, if value { w!("1") } else { w!("0") }, &ini);
     }
 }
 
@@ -202,7 +280,7 @@ pub struct ViewerConfig {
     pub skip_raw_twins: bool,
     /// Browsing and playback stay within the current media type (photos, videos, or audio).
     pub separate_media_types: bool,
-    pub audio_playlist: bool,
+    pub playlist_thumbnail_height: i32,
     pub audio_cover_placeholder: bool,
     /// Ask before Del moves the file to the Recycle Bin.
     pub confirm_delete: bool,
@@ -284,7 +362,7 @@ impl Default for ViewerConfig {
             keep_zoom: false,
             skip_raw_twins: false,
             separate_media_types: false,
-            audio_playlist: true,
+            playlist_thumbnail_height: 42,
             audio_cover_placeholder: true,
             confirm_delete: true,
             resume_video: true,
@@ -478,7 +556,8 @@ impl ViewerConfig {
             smooth_zoom: int("SmoothZoom", d.smooth_zoom as i32) != 0,
             keep_zoom: int("KeepZoom", d.keep_zoom as i32) != 0,
             skip_raw_twins: int("SkipRawTwins", d.skip_raw_twins as i32) != 0,
-            audio_playlist: int("AudioPlaylist", d.audio_playlist as i32) != 0,
+            playlist_thumbnail_height: int("PlaylistThumbnailHeight", d.playlist_thumbnail_height)
+                .clamp(PLAYLIST_THUMBNAIL_RANGE.0, PLAYLIST_THUMBNAIL_RANGE.1),
             audio_cover_placeholder: int("AudioCoverPlaceholder", d.audio_cover_placeholder as i32)
                 != 0,
             separate_media_types: int("SeparateMediaTypes", d.separate_media_types as i32) != 0,
@@ -532,7 +611,10 @@ impl ViewerConfig {
             (w!("SmoothZoom"), flag(self.smooth_zoom)),
             (w!("KeepZoom"), flag(self.keep_zoom)),
             (w!("SkipRawTwins"), flag(self.skip_raw_twins)),
-            (w!("AudioPlaylist"), flag(self.audio_playlist)),
+            (
+                w!("PlaylistThumbnailHeight"),
+                self.playlist_thumbnail_height.to_string(),
+            ),
             (
                 w!("AudioCoverPlaceholder"),
                 flag(self.audio_cover_placeholder),
@@ -602,6 +684,35 @@ impl ViewerConfig {
 mod tests {
     use super::*;
     use windows::Win32::System::WindowsProgramming::GetPrivateProfileStringW;
+
+    #[test]
+    fn folder_playlist_restores_visibility_independently() {
+        let path = std::env::temp_dir().join(format!(
+            "mediares_playlist_visibility_{}.ini",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[Settings]\r\n").unwrap();
+
+        let mut photo_window = FolderPlaylistVisibility::load_from(&path);
+        let mut audio_window = FolderPlaylistVisibility::load_from(&path);
+        assert!(audio_window.visible(MediaGroup::Audio));
+        assert!(!photo_window.visible(MediaGroup::Photo));
+        assert!(!photo_window.visible(MediaGroup::Video));
+
+        photo_window.toggle_at(MediaGroup::Photo, &path);
+        audio_window.toggle_at(MediaGroup::Audio, &path);
+        let mut reopened = FolderPlaylistVisibility::load_from(&path);
+        assert!(reopened.visible(MediaGroup::Photo));
+        assert!(!reopened.visible(MediaGroup::Video));
+        assert!(!reopened.visible(MediaGroup::Audio));
+
+        reopened.toggle_at(MediaGroup::Video, &path);
+        let reopened = FolderPlaylistVisibility::load_from(&path);
+        assert!(reopened.visible(MediaGroup::Photo));
+        assert!(reopened.visible(MediaGroup::Video));
+        assert!(!reopened.visible(MediaGroup::Audio));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn saving_viewer_settings_preserves_manual_prefetch_key() {

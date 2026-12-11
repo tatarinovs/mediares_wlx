@@ -108,7 +108,7 @@ pub(super) unsafe fn nested(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
             }
             WM_CLOSE | WM_SIZE | WM_MEDIA_EVENT | WM_IMAGE_READY | WM_GIF_FRAME
             | WM_DIR_SCANNED | WM_CONTACT_SHEET | WM_SEEK_PREVIEW | WM_OVERLAY_COMMAND
-            | WM_PLAYLIST_READY | WM_FOLDER_PREVIEWS
+            | WM_PLAYLIST_READY | WM_FOLDER_PREVIEWS | WM_FOLDER_RESIZE
                 if !active
                     .pending
                     .iter()

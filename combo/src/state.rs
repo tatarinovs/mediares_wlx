@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
 
-use crate::config::ViewerConfig;
+use crate::config::{FolderPlaylistVisibility, ViewerConfig};
 use crate::gdi::Font;
 use crate::i18n;
 use crate::image_cache::{self, DecodeOptions, DecodedImage, Request, Ticket, ViewTransform};
@@ -113,7 +113,7 @@ pub struct ViewerState {
     pub dir_files: Vec<MediaEntry>,
     pub dir_revision: usize,
     pub folder_playlist: crate::window::folder_playlist::Panel,
-    show_visual_playlist: bool,
+    playlist_visibility: FolderPlaylistVisibility,
     pub standalone: bool,
     folder_playback_ended: bool,
     pub current_idx: usize,
@@ -194,7 +194,7 @@ impl ViewerState {
             dir_files: Vec::new(),
             dir_revision: 0,
             folder_playlist: Default::default(),
-            show_visual_playlist: false,
+            playlist_visibility: FolderPlaylistVisibility::load(),
             standalone,
             folder_playback_ended: false,
             current_idx: 0,
@@ -718,26 +718,16 @@ impl ViewerState {
     }
 
     pub fn enabled_folder_playlist_group(&self) -> Option<MediaGroup> {
-        self.folder_playlist_group().filter(|group| match group {
-            MediaGroup::Audio => self.config.audio_playlist,
-            MediaGroup::Video | MediaGroup::Photo => self.show_visual_playlist,
-        })
+        self.folder_playlist_group()
+            .filter(|&group| self.playlist_visibility.visible(group))
     }
 
     pub fn toggle_folder_playlist(&mut self) {
-        match self.folder_playlist_group() {
-            Some(MediaGroup::Audio) => {
-                let before = self.config.clone();
-                self.cancel_preload();
-                self.config.audio_playlist = !before.audio_playlist;
-                self.config.save(&before);
-            }
-            Some(MediaGroup::Video | MediaGroup::Photo) => {
-                self.cancel_preload();
-                self.show_visual_playlist = !self.show_visual_playlist;
-            }
-            None => return,
-        }
+        let Some(group) = self.folder_playlist_group() else {
+            return;
+        };
+        self.cancel_preload();
+        self.playlist_visibility.toggle(group);
         self.update_queue_neighbors();
     }
 
@@ -1097,7 +1087,6 @@ impl ViewerState {
     pub fn apply_config(&mut self, config: ViewerConfig) {
         let old = self.decode_options();
         let separate_changed = config.separate_media_types != self.config.separate_media_types;
-        let playlist_changed = config.audio_playlist != self.config.audio_playlist;
         if config.skip_raw_twins != self.config.skip_raw_twins && self.playlist.is_none() {
             self.scan = self
                 .dir_files
@@ -1105,7 +1094,7 @@ impl ViewerState {
                 .map(|e| DirScan::start(e.source(), config.skip_raw_twins, self.hwnd));
         }
         self.set_queue(config.queue);
-        if config.replay_gain != self.config.replay_gain || separate_changed || playlist_changed {
+        if config.replay_gain != self.config.replay_gain || separate_changed {
             self.cancel_preload();
         }
         i18n::set(config.language.resolve());
@@ -1115,7 +1104,7 @@ impl ViewerState {
         if let Some(media) = self.media.as_mut() {
             media.apply_options(&options);
         }
-        if separate_changed || playlist_changed {
+        if separate_changed {
             self.update_queue_neighbors();
         }
         if old != self.decode_options() && self.shows_photo() {

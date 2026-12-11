@@ -5,25 +5,31 @@ use std::sync::{mpsc, Arc, Once};
 
 use mediares_core::probe::MediaGroup;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, FillRect, InvalidateRect, ScreenToClient, SetBkColor,
+    SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindow,
-    PostMessageW, SendMessageW, SetWindowPos, ShowWindow, GWLP_USERDATA, GW_CHILD, LBN_DBLCLK,
-    LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING,
-    LB_GETCURSEL, LB_GETTOPINDEX, LB_INITSTORAGE, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT,
-    LB_SETTOPINDEX, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WINDOW_STYLE,
-    WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORLISTBOX, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETREDRAW, WS_CHILD, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClientRect, GetCursorPos,
+    GetParent, GetWindow, LoadCursorW, PostMessageW, SendMessageW, SetCursor,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, GA_ROOT, GWLP_USERDATA, GW_CHILD,
+    HWND_TOP, IDC_SIZEWE, LBN_DBLCLK, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_INITSTORAGE,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, LWA_ALPHA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORLISTBOX, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_SETREDRAW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::config;
 use crate::gdi;
 use crate::image_cache::{self, DecodeOptions, DecodedImage};
 use crate::shortcut::MediaEntry;
@@ -31,7 +37,9 @@ use crate::state::ViewerState;
 
 pub(super) const WM_FOLDER_PREVIEWS: u32 = WM_APP + 0x1B;
 pub(super) const WM_FOLDER_MOUSEMOVE: u32 = WM_APP + 0x1C;
+pub(super) const WM_FOLDER_RESIZE: u32 = WM_APP + 0x1E;
 const CLASS: PCWSTR = w!("MediaresFolderPlaylist");
+const GUIDE_CLASS: PCWSTR = w!("MediaresPlaylistResizeGuide");
 const VISIBLE_ROWS_LIMIT: usize = 96;
 
 #[derive(Default)]
@@ -40,6 +48,8 @@ pub(crate) struct Panel {
     host: HWND,
     list: HWND,
     width: i32,
+    preferred_width: Option<i32>,
+    resize_guide: Option<ResizeGuide>,
     bounds: RECT,
     layout: Option<Layout>,
     rows: Vec<usize>,
@@ -54,6 +64,7 @@ struct Layout {
     dpi: i32,
     background: u32,
     rotate: bool,
+    thumbnail_height: i32,
 }
 
 impl Layout {
@@ -61,16 +72,35 @@ impl Layout {
         (value * self.dpi + 48) / 96
     }
 
+    fn logical(self, pixels: i32) -> i32 {
+        (pixels * 96 + self.dpi / 2) / self.dpi
+    }
+
+    fn limit_width(self, width: i32, viewer_width: i32) -> i32 {
+        width.clamp(self.px(135), viewer_width - self.px(140))
+    }
+
     fn photos(self) -> bool {
         self.group == MediaGroup::Photo
     }
 
     fn row_height(self) -> i32 {
-        self.px(if self.photos() { 56 } else { 28 })
+        // The native listbox caps item height at 255 physical pixels.
+        self.px(if self.photos() {
+            self.thumbnail_height + 14
+        } else {
+            28
+        })
+        .min(255)
     }
 
     fn preview_size(self) -> (u32, u32) {
-        (self.px(62) as u32, self.px(42) as u32)
+        let height = (self.row_height() - self.px(14)).max(1) as u32;
+        ((height * 62 + 21) / 42, height)
+    }
+
+    fn divider_width(self) -> i32 {
+        self.px(6).max(1)
     }
 
     fn scroll_width(self) -> i32 {
@@ -90,6 +120,7 @@ struct Appearance {
     thumb: gdi::Brush,
     font: gdi::Font,
     current_row: Option<usize>,
+    resize_anchor: Option<i32>,
     scroll_anchor: Option<i32>,
     wheel_rest: i32,
 }
@@ -116,6 +147,7 @@ impl Appearance {
             thumb: gdi::solid_brush(blend(38)),
             font: gdi::create_font("Segoe UI", -layout.px(14), false),
             current_row: None,
+            resize_anchor: None,
             scroll_anchor: None,
             wheel_rest: 0,
         }
@@ -155,10 +187,11 @@ impl Appearance {
         };
         if self.layout.photos() {
             let (w, h) = self.layout.preview_size();
+            let w = (w as i32).min((text.right - text.left - margin - self.layout.px(44)).max(1));
             let top = rect.top + ((rect.bottom - rect.top) - h as i32) / 2;
             let preview = RECT {
                 left: text.left,
-                right: text.left + w as i32,
+                right: text.left + w,
                 top,
                 bottom: top + h as i32,
             };
@@ -232,6 +265,7 @@ impl Panel {
                     MediaGroup::Video => 0,
                 },
                 rotate: state.config.auto_rotate_exif,
+                thumbnail_height: state.config.playlist_thumbnail_height,
             };
             panel.show(
                 state.hwnd,
@@ -251,6 +285,63 @@ impl Panel {
             {
                 crate::image_view::clamp_offset(state, &img, view);
             }
+        }
+    }
+
+    // Positive widths move the guide, a negative width commits, and zero cancels.
+    pub(super) unsafe fn resize(state: &mut ViewerState, host: HWND, request: i32) {
+        let panel = &mut state.folder_playlist;
+        if host != panel.host {
+            return;
+        }
+        if request == 0 {
+            panel.resize_guide = None;
+            return;
+        }
+        let Some(layout) = panel.layout.filter(|_| panel.width != 0) else {
+            return;
+        };
+        let width = layout.limit_width(request.saturating_abs(), panel.bounds.right);
+        if request > 0 {
+            if GetCapture() == host {
+                panel.move_resize_guide(state.hwnd, layout, width);
+            }
+            return;
+        }
+        panel.resize_guide = None;
+        let preferred = layout.logical(width);
+        if width == panel.width || panel.preferred_width == Some(preferred) {
+            return;
+        }
+        panel.preferred_width = Some(preferred);
+        Self::sync(state);
+        config::save_playlist_width(preferred);
+        let _ = InvalidateRect(Some(state.hwnd), None, false);
+        if let Some(media) = &state.media {
+            media.invalidate_bar();
+        }
+    }
+
+    unsafe fn move_resize_guide(&mut self, viewer: HWND, layout: Layout, width: i32) {
+        let thickness = layout.px(3).max(3);
+        let mut pt = POINT {
+            x: self.bounds.right - width + (layout.divider_width() - thickness) / 2,
+            y: 0,
+        };
+        if !ClientToScreen(viewer, &mut pt).as_bool() {
+            return;
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + thickness,
+            bottom: pt.y + self.bounds.bottom,
+        };
+        if self.resize_guide.is_none() && width != self.width {
+            self.resize_guide = ResizeGuide::create(viewer);
+        }
+        if let Some(guide) = &mut self.resize_guide {
+            guide.show(rect);
         }
     }
 
@@ -315,6 +406,7 @@ impl Panel {
                 if !rebuild {
                     style.names = std::mem::take(&mut target.names);
                 }
+                style.resize_anchor = target.resize_anchor;
                 *target = style;
             }
             self.layout = Some(layout);
@@ -329,7 +421,15 @@ impl Panel {
                 SendMessageW(self.list, WM_SETREDRAW, Some(WPARAM(1)), None);
             }
         }
-        let width = (area.right / 3).clamp(layout.px(135), layout.px(340));
+        let preferred = *self
+            .preferred_width
+            .get_or_insert_with(config::load_playlist_width);
+        let width = if preferred == 0 {
+            (area.right / 3).min(layout.px(340))
+        } else {
+            layout.px(preferred.min(layout.logical(area.right)))
+        };
+        let width = layout.limit_width(width, area.right);
         let bounds = RECT {
             left: area.right - width,
             right: area.right,
@@ -337,12 +437,18 @@ impl Panel {
             bottom: area.bottom,
         };
         if self.bounds != bounds || !visible || restyled {
+            if GetCapture() == self.host
+                && appearance(self.host).is_some_and(|style| style.resize_anchor.take().is_some())
+            {
+                self.resize_guide = None;
+                let _ = ReleaseCapture();
+            }
             let _ = SetWindowPos(
                 self.list,
                 None,
-                1,
+                layout.divider_width(),
                 0,
-                width - 1 - layout.scroll_width(),
+                width - layout.divider_width() - layout.scroll_width(),
                 area.bottom,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
@@ -357,6 +463,7 @@ impl Panel {
             );
             self.bounds = bounds;
             self.width = width;
+            let _ = InvalidateRect(Some(self.host), None, false);
         }
         if self.current != Some(current) || !visible {
             let row = self.rows.binary_search(&current).ok();
@@ -381,6 +488,10 @@ impl Panel {
             return;
         }
         self.width = 0;
+        self.resize_guide = None;
+        if GetCapture() == self.host {
+            let _ = ReleaseCapture();
+        }
         if GetFocus() == self.list {
             let _ = SetFocus(Some(viewer));
         }
@@ -628,6 +739,94 @@ unsafe fn appearance<'a>(host: HWND) -> Option<&'a mut Appearance> {
     (crate::get_window_long_ptr(host, GWLP_USERDATA) as *mut Appearance).as_mut()
 }
 
+// A layered popup leaves the viewer and the native listbox untouched while the mouse moves.
+struct ResizeGuide {
+    hwnd: HWND,
+    bounds: RECT,
+}
+
+impl ResizeGuide {
+    unsafe fn create(viewer: HWND) -> Option<Self> {
+        static REGISTER: Once = Once::new();
+        REGISTER.call_once(|| unsafe {
+            gdi::register_class(
+                GUIDE_CLASS,
+                Some(guide_proc),
+                Default::default(),
+                Default::default(),
+            );
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            GUIDE_CLASS,
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(GetAncestor(viewer, GA_ROOT)),
+            None,
+            Some(super::module()),
+            None,
+        )
+        .ok()?;
+        let guide = Self {
+            hwnd,
+            bounds: RECT::default(),
+        };
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).ok()?;
+        Some(guide)
+    }
+
+    unsafe fn show(&mut self, bounds: RECT) {
+        if self.bounds != bounds
+            && SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok()
+        {
+            self.bounds = bounds;
+        }
+    }
+}
+
+impl Drop for ResizeGuide {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    mediares_core::ffi::guard(LRESULT(0), || unsafe {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok() {
+                    gdi::fill(dc, rect, 0x0020_2020);
+                    rect.left += 1;
+                    rect.right -= 1;
+                    gdi::fill(dc, rect, 0x00FF_FFFF);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    })
+}
+
 // Keep the listbox's keyboard navigation and selection. Paint its scroll strip in the same
 // palette as the rows, independently of the theme of the host application's native controls.
 struct Scroll {
@@ -712,6 +911,34 @@ unsafe fn scroll_wheel(list: HWND, wp: WPARAM) {
     }
 }
 
+unsafe fn send_resize(host: HWND, width: i32) {
+    if let Ok(viewer) = GetParent(host) {
+        SendMessageW(
+            viewer,
+            WM_FOLDER_RESIZE,
+            Some(WPARAM(host.0 as usize)),
+            Some(LPARAM(width as isize)),
+        );
+    }
+}
+
+unsafe fn drag_divider(host: HWND, anchor: i32, commit: bool) {
+    let Ok(viewer) = GetParent(host) else {
+        return;
+    };
+    let mut area = RECT::default();
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_ok()
+        && ScreenToClient(viewer, &mut pt).as_bool()
+        && GetClientRect(viewer, &mut area).is_ok()
+    {
+        let width = (area.right - pt.x + anchor).max(1);
+        send_resize(host, if commit { -width } else { width });
+    } else if commit {
+        send_resize(host, 0);
+    }
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     mediares_core::ffi::guard(LRESULT(0), || unsafe {
         match msg {
@@ -732,17 +959,32 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_SETCURSOR => {
+                let mut pt = POINT::default();
+                if wp.0 == hwnd.0 as usize
+                    && GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                    && appearance(hwnd)
+                        .is_some_and(|style| (0..style.layout.divider_width()).contains(&pt.x))
+                {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE) {
+                        SetCursor(Some(cursor));
+                        return LRESULT(1);
+                    }
+                }
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 let scroll = Scroll::for_host(hwnd);
                 if let Some(style) = appearance(hwnd) {
                     FillRect(dc, &ps.rcPaint, style.background.0);
+                    let line = style.layout.divider_width() / 2;
                     FillRect(
                         dc,
                         &RECT {
-                            left: 0,
-                            right: 1,
+                            left: line,
+                            right: line + 1,
                             ..ps.rcPaint
                         },
                         style.divider.0,
@@ -755,34 +997,52 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
-                if let Some(scroll) = Scroll::for_host(hwnd) {
-                    let pt = crate::image_view::point_from_lparam(lp.0);
-                    if pt.x > 0 {
-                        let anchor = if (scroll.thumb.top..scroll.thumb.bottom).contains(&pt.y) {
-                            pt.y - scroll.thumb.top
-                        } else {
-                            scroll.thumb_height() / 2
-                        };
-                        if let Some(style) = appearance(hwnd) {
-                            style.scroll_anchor = Some(anchor);
-                        }
+                let pt = crate::image_view::point_from_lparam(lp.0);
+                if let Some(style) = appearance(hwnd) {
+                    if (0..style.layout.divider_width()).contains(&pt.x) {
+                        style.resize_anchor = Some(pt.x);
                         SetCapture(hwnd);
-                        scroll.drag(pt.y, anchor);
+                        return LRESULT(0);
                     }
+                }
+                if let Some(scroll) = Scroll::for_host(hwnd) {
+                    let anchor = if (scroll.thumb.top..scroll.thumb.bottom).contains(&pt.y) {
+                        pt.y - scroll.thumb.top
+                    } else {
+                        scroll.thumb_height() / 2
+                    };
+                    if let Some(style) = appearance(hwnd) {
+                        style.scroll_anchor = Some(anchor);
+                    }
+                    SetCapture(hwnd);
+                    scroll.drag(pt.y, anchor);
                 }
             }
             WM_MOUSEMOVE => {
+                if let Some(anchor) = appearance(hwnd).and_then(|style| style.resize_anchor) {
+                    drag_divider(hwnd, anchor, false);
+                    return LRESULT(0);
+                }
                 let anchor = appearance(hwnd).and_then(|style| style.scroll_anchor);
                 if let (Some(anchor), Some(scroll)) = (anchor, Scroll::for_host(hwnd)) {
-                    scroll.drag(crate::image_view::point_from_lparam(lp.0).y, anchor);
+                    let pt = crate::image_view::point_from_lparam(lp.0);
+                    scroll.drag(pt.y, anchor);
                 }
             }
-            WM_LBUTTONUP if appearance(hwnd).is_some_and(|style| style.scroll_anchor.is_some()) => {
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                let anchor = appearance(hwnd).and_then(|style| style.resize_anchor.take());
                 let _ = ReleaseCapture();
+                if let Some(anchor) = anchor {
+                    drag_divider(hwnd, anchor, true);
+                }
+                return LRESULT(0);
             }
             WM_CAPTURECHANGED => {
                 if let Some(style) = appearance(hwnd) {
                     style.scroll_anchor = None;
+                    if style.resize_anchor.take().is_some() {
+                        send_resize(hwnd, 0);
+                    }
                 }
             }
             WM_MOUSEWHEEL => {
@@ -894,4 +1154,40 @@ unsafe extern "system" fn list_proc(
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo_layout(dpi: i32, thumbnail_height: i32) -> Layout {
+        Layout {
+            revision: 0,
+            group: MediaGroup::Photo,
+            dpi,
+            background: 0,
+            rotate: false,
+            thumbnail_height,
+        }
+    }
+
+    #[test]
+    fn playlist_width_scales_and_leaves_space_for_viewer() {
+        let layout = photo_layout(144, 42);
+        assert_eq!(layout.px(300), 450);
+        assert_eq!(layout.logical(450), 300);
+        assert_eq!(layout.limit_width(450, 450), 240);
+        assert_eq!(layout.limit_width(450, 800), 450);
+        assert_eq!(layout.limit_width(1, 800), 203);
+    }
+
+    #[test]
+    fn thumbnail_fits_native_listbox_height_at_high_dpi() {
+        let default_size = photo_layout(96, 42);
+        assert_eq!(default_size.row_height(), 56);
+        assert_eq!(default_size.preview_size(), (62, 42));
+        let large = photo_layout(240, 128);
+        assert_eq!(large.row_height(), 255);
+        assert_eq!(large.preview_size().1, 220);
+    }
 }

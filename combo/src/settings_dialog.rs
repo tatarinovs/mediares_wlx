@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateDialogIndirectParamW, DLGTEMPLATE,
     DS_CONTROL, DefWindowProcW, GWLP_ID, GWLP_USERDATA, GetDlgCtrlID, GetDlgItem, GetParent,
     GetWindowRect, HWND_BOTTOM, IDCANCEL, IDOK, IDYES, IsWindowVisible, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, SW_HIDE, SW_SHOWNA,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, STN_CLICKED, SW_HIDE, SW_SHOWNA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, SetWindowTextW,
     ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY, WS_BORDER,
     WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VSCROLL,
@@ -91,8 +91,8 @@ const IDC_CONTACT_ROWS: i32 = 143;
 const IDC_SEPARATE_MEDIA_TYPES: i32 = 144;
 const IDC_UPDATE_DETECT: i32 = 145;
 const IDC_CHECKERBOARD: i32 = 146;
-const IDC_AUDIO_PLAYLIST: i32 = 147;
 const IDC_AUDIO_COVER_PLACEHOLDER: i32 = 148;
+const IDC_PLAYLIST_THUMBNAIL_HEIGHT: i32 = 149;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -136,6 +136,7 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 const BST_CHECKED: usize = 1;
 const SS_CENTER: u32 = 0x0001;
 const SS_CENTERIMAGE: u32 = 0x0200;
+const SS_NOTIFY: u32 = 0x0100;
 const SS_SUNKEN: u32 = 0x1000;
 
 const LOUPE_SCALES: &[f32] = &[1.0, 1.5, 2.0, 2.5, 3.0];
@@ -180,6 +181,7 @@ struct Context {
     loupe_scales: Vec<f32>,
     font_sizes: Vec<i32>,
     slideshow_seconds: Vec<u32>,
+    playlist_thumbnail_heights: Vec<i32>,
     seek_steps: Vec<u32>,
     resume_thresholds: Vec<u32>,
     grid_columns: Vec<u32>,
@@ -202,7 +204,7 @@ pub unsafe fn show(owner: HWND, current: &ViewerConfig) -> Option<ViewerConfig> 
     };
     let _ = InitCommonControlsEx(&controls);
     dialog::register_class(CLASS_NAME, Some(wnd_proc));
-    let dlg = dialog::create_frame(owner, CLASS_NAME, tr("Mediares Settings"), 502, 498)?;
+    let dlg = dialog::create_frame(owner, CLASS_NAME, tr("Mediares Settings"), 502, 524)?;
 
     let ctx = Box::into_raw(Box::new(Context {
         initial: current.clone(),
@@ -216,6 +218,11 @@ pub unsafe fn show(owner: HWND, current: &ViewerConfig) -> Option<ViewerConfig> 
         slideshow_seconds: with_current(SLIDESHOW_SECONDS, current.slideshow_seconds, |a, b| {
             a == b
         }),
+        playlist_thumbnail_heights: with_current(
+            crate::config::PLAYLIST_THUMBNAIL_HEIGHTS,
+            current.playlist_thumbnail_height,
+            |a, b| a == b,
+        ),
         seek_steps: with_current(SEEK_STEPS, current.seek_step_sec, |a, b| a == b),
         resume_thresholds: with_current(RESUME_THRESHOLDS, current.resume_threshold_sec, |a, b| {
             a == b
@@ -526,7 +533,13 @@ unsafe fn accept(dlg: HWND, ctx: &Context) {
     cfg.osd_font_size =
         selected(dlg, pages, IDC_FONT_SIZE, &ctx.font_sizes).unwrap_or(cfg.osd_font_size);
     cfg.osd_font_color = ctx.color.get();
-    cfg.audio_playlist = is_checked(dlg, pages, IDC_AUDIO_PLAYLIST);
+    cfg.playlist_thumbnail_height = selected(
+        dlg,
+        pages,
+        IDC_PLAYLIST_THUMBNAIL_HEIGHT,
+        &ctx.playlist_thumbnail_heights,
+    )
+    .unwrap_or(cfg.playlist_thumbnail_height);
     cfg.audio_cover_placeholder = is_checked(dlg, pages, IDC_AUDIO_COVER_PLACEHOLDER);
     cfg.queue.mode =
         selected(dlg, pages, IDC_PLAYBACK_MODE, &PlaybackMode::ALL).unwrap_or(cfg.queue.mode);
@@ -710,6 +723,9 @@ unsafe extern "system" fn wnd_proc(
                 match dialog::loword(wparam) as i32 {
                     IDC_CHOOSE_COLOR => choose_color(hwnd, ctx),
                     IDC_CHOOSE_BACKGROUND => choose_background(hwnd, ctx),
+                    IDC_BACKGROUND_PREVIEW if wparam.0 >> 16 == STN_CLICKED as usize => {
+                        choose_background(hwnd, ctx)
+                    }
                     IDC_BROWSE_PHOTO_EDITOR => browse_program(hwnd, &ctx.pages, IDC_PHOTO_EDITOR),
                     IDC_BROWSE_VIDEO_EDITOR => browse_program(hwnd, &ctx.pages, IDC_VIDEO_EDITOR),
                     IDC_BROWSE_AUDIO_EDITOR => browse_program(hwnd, &ctx.pages, IDC_AUDIO_EDITOR),

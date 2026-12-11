@@ -67,7 +67,7 @@ mod access;
 pub(crate) mod folder_playlist;
 pub(crate) use access::fullscreen as pin_fullscreen;
 use file_commands::{delete_current, leave_fullscreen, save_rotation, set_wallpaper};
-use folder_playlist::{WM_FOLDER_MOUSEMOVE, WM_FOLDER_PREVIEWS};
+use folder_playlist::{WM_FOLDER_MOUSEMOVE, WM_FOLDER_PREVIEWS, WM_FOLDER_RESIZE};
 mod commands;
 use commands::Command;
 mod navigation_keys;
@@ -1519,7 +1519,7 @@ unsafe extern "system" fn wnd_proc(
             | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
             | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN
             | WM_SYSKEYDOWN | WM_NAVIGATION_KEY | WM_PLAYLIST_KEY | WM_COMMAND | WM_CONTEXTMENU
-            | WM_FOLDER_PREVIEWS | WM_FOLDER_MOUSEMOVE => {}
+            | WM_FOLDER_PREVIEWS | WM_FOLDER_MOUSEMOVE | WM_FOLDER_RESIZE => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         if let Some(result) = access::nested(hwnd, msg, wparam, lparam) {
@@ -1768,6 +1768,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_FOLDER_PREVIEWS => {
             folder_playlist::Panel::preview_ready(state, HWND(wparam.0 as *mut _));
+        }
+        WM_FOLDER_RESIZE => {
+            folder_playlist::Panel::resize(state, HWND(wparam.0 as *mut _), lparam.0 as i32);
         }
         WM_FOLDER_MOUSEMOVE if state.folder_playlist.owns(HWND(wparam.0 as *mut _)) => {
             if let Some(overlay) = &mut state.overlay {
