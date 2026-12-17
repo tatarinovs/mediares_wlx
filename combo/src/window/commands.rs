@@ -196,9 +196,9 @@ impl Command {
             ShowLyrics => media && !video,
             SaveAs => !media || !video,
             ToggleSlideshow | SaveRotation | SetWallpaper | OpenMap | ToggleKeepZoom
-            | ToggleCompare | NextPage | PreviousPage | FirstFile | LastFile | FlipHorizontal
-            | FlipVertical | ToggleCheckerboard | ToggleHistogram | ToggleColorPicker
-            | ToggleAnimPause | AnimFrameBack | AnimFrameForward => !media,
+            | ToggleCompare | NextPage | PreviousPage | FlipHorizontal | FlipVertical
+            | ToggleCheckerboard | ToggleHistogram | ToggleColorPicker | ToggleAnimPause
+            | AnimFrameBack | AnimFrameForward => !media,
             ToggleOsd | Print => !media || video,
             _ => true,
         }

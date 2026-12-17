@@ -694,6 +694,7 @@ impl VideoPlayer {
         let mut screen = self.screen();
         if screen.osd != osd {
             screen.osd = osd;
+            screen.out.dirty = true;
         }
     }
 

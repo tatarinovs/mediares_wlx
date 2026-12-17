@@ -4,11 +4,11 @@ use std::{path::Path, sync::Arc};
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreatePen, DeleteObject, DrawTextW, GetStockObject, InvalidateRect, Rectangle, SelectObject,
-    SetBrushOrgEx, SetStretchBltMode, StretchDIBits, COLORONCOLOR, DEFAULT_GUI_FONT,
-    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT, DT_NOCLIP,
-    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE, HDC, HFONT, NULL_BRUSH, PS_SOLID,
-    SRCCOPY,
+    CreatePen, DeleteObject, DrawTextW, GetStockObject, IntersectClipRect, InvalidateRect,
+    Rectangle, RestoreDC, SaveDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    COLORONCOLOR, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_EXPANDTABS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, HALFTONE,
+    HDC, HFONT, NULL_BRUSH, PS_SOLID, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -436,7 +436,7 @@ pub unsafe fn paint(
         let compare = state.compare.clone();
         let (view, at) = match &compare {
             Some(_) => {
-                let pane = (win_w - DIVIDER) / 2;
+                let pane = ((win_w - DIVIDER) / 2).max(1);
                 ((pane as f32, win_h as f32), (pane + DIVIDER, 0))
             }
             None => ((win_w as f32, win_h as f32), (0, 0)),
@@ -663,16 +663,12 @@ fn view_rect(view: (f32, f32), at: (i32, i32)) -> RECT {
     }
 }
 
-/// The reference photo in the left half, showing what the photo on screen shows: fitted when it
-/// is, else the same place at the same zoom relative to its size (photos of one scene shot at
-/// different resolutions line up).
-unsafe fn draw_reference(
-    dc: HDC,
+fn reference_layout<'a>(
     state: &ViewerState,
-    reference: &crate::state::Compare,
+    reference: &'a crate::state::Compare,
     current: Option<&DecodedImage>,
     view: (f32, f32),
-) {
+) -> (&'a DecodedImage, &'a DecodedImage, f32, (f32, f32)) {
     let img = &*reference.image;
     let (iw, ih) = size(img);
     let kept = current.and_then(|cur| Some((cur, kept_view(state, cur, view)?)));
@@ -698,6 +694,20 @@ unsafe fn draw_reference(
         Some(whole) if s * img.full.0 as f32 > img.width as f32 + 0.5 => whole,
         _ => img,
     };
+    (img, src, s, origin)
+}
+
+/// The reference photo in the left half, showing what the photo on screen shows: fitted when it
+/// is, else the same place at the same zoom relative to its size (photos of one scene shot at
+/// different resolutions line up).
+unsafe fn draw_reference(
+    dc: HDC,
+    state: &ViewerState,
+    reference: &crate::state::Compare,
+    current: Option<&DecodedImage>,
+    view: (f32, f32),
+) {
+    let (img, src, s, origin) = reference_layout(state, reference, current, view);
     draw_picture(
         dc,
         src,
@@ -808,6 +818,15 @@ unsafe fn stretch(
     } else {
         SetStretchBltMode(dc, COLORONCOLOR);
     }
+    let clip =
+        dx < bounds.left || dy < bounds.top || dx + dw > bounds.right || dy + dh > bounds.bottom;
+    let saved = if clip {
+        let s = SaveDC(dc);
+        IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        s
+    } else {
+        0
+    };
     StretchDIBits(
         dc,
         dx,
@@ -823,6 +842,9 @@ unsafe fn stretch(
         DIB_RGB_COLORS,
         SRCCOPY,
     );
+    if saved != 0 {
+        let _ = RestoreDC(dc, saved);
+    }
 }
 
 /// "812 KB", "45.3 MB", "1.27 GB".
@@ -1002,17 +1024,31 @@ pub fn sample_pixel_at(
     })
 }
 
-pub unsafe fn sample_pixel(
+pub fn sample_pixel(
     state: &ViewerState,
     img: &DecodedImage,
     view: (f32, f32),
     client_pt: (i32, i32),
 ) -> Option<SampledPixel> {
-    let view_pt = to_view(state, client_pt);
+    if let Some(reference) = &state.compare {
+        let pane = view.0 as i32;
+        if client_pt.0 < 0 || (client_pt.0 >= pane && client_pt.0 < pane + DIVIDER) {
+            return None;
+        }
+        if client_pt.0 < pane {
+            let (ref_img, src, s, orig) = reference_layout(state, reference, Some(img), view);
+            return sample_pixel_at(src, ref_img.full, s, orig, client_pt);
+        }
+        let view_pt = (client_pt.0 - pane - DIVIDER, client_pt.1);
+        let s = scale(state, img, view);
+        let orig = origin(state, img, view);
+        let src = state.whole_cached().unwrap_or(img);
+        return sample_pixel_at(src, img.full, s, orig, view_pt);
+    }
     let s = scale(state, img, view);
     let orig = origin(state, img, view);
     let src = state.whole_cached().unwrap_or(img);
-    sample_pixel_at(src, img.full, s, orig, view_pt)
+    sample_pixel_at(src, img.full, s, orig, client_pt)
 }
 
 unsafe fn draw_bordered_box(dc: HDC, rect: RECT, fill_color: u32, border_color: u32) {
@@ -1348,5 +1384,38 @@ mod tests {
             sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (18, 28)),
             None
         );
+    }
+
+    #[test]
+    fn samples_pixel_from_both_panes_in_compare_mode() {
+        let make_solid = |id: u64, b: u8, g: u8, r: u8| {
+            Arc::new(DecodedImage {
+                id,
+                width: 2,
+                height: 2,
+                full: (2, 2),
+                bgra: [b, g, r, 255].repeat(4),
+                is_preview: false,
+                pages: 1,
+                exif: None,
+            })
+        };
+        let ref_img = make_solid(1, 10, 20, 30);
+        let cur_img = make_solid(2, 40, 50, 60);
+        let mut state = ViewerState::test_stub(std::path::PathBuf::from("cur.png"));
+        state.config.no_upscale = true;
+        state.compare = Some(crate::state::Compare {
+            path: std::path::PathBuf::from("ref.png"),
+            image: ref_img,
+            whole: None,
+        });
+        // Two 100x100 panes separated by 2px divider at x = 100..102; 2x2 images fit at 1.0x centered.
+        let view = (100.0, 100.0);
+        let left = sample_pixel(&state, &cur_img, view, (50, 50)).expect("left pane");
+        assert_eq!((left.r, left.g, left.b), (30, 20, 10));
+        assert_eq!(sample_pixel(&state, &cur_img, view, (100, 50)), None);
+        assert_eq!(sample_pixel(&state, &cur_img, view, (101, 50)), None);
+        let right = sample_pixel(&state, &cur_img, view, (102 + 50, 50)).expect("right pane");
+        assert_eq!((right.r, right.g, right.b), (60, 50, 40));
     }
 }

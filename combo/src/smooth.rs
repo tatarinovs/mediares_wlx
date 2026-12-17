@@ -41,6 +41,19 @@ thread_local! {
     /// Painting happens on the window's thread; the target is reused between paints.
     static TARGET: RefCell<Target> = const { RefCell::new(Target(None)) };
     static FITTED: RefCell<Option<FittedBitmap>> = const { RefCell::new(None) };
+    static WIC: RefCell<WicFactory> = const { RefCell::new(WicFactory(None)) };
+}
+
+struct WicFactory(Option<(IWICImagingFactory, ComScope)>);
+
+impl Drop for WicFactory {
+    /// Release under loader lock risks deadlock, matching [`Target::drop`].
+    fn drop(&mut self) {
+        if let Some((factory, com)) = self.0.take() {
+            std::mem::forget(factory);
+            std::mem::forget(com);
+        }
+    }
 }
 
 struct FittedBitmap {
@@ -56,31 +69,38 @@ impl FittedBitmap {
         if bytes == 0 || bytes > MAX_FITTED_BYTES {
             return None;
         }
-        let _com = ComScope::new();
-        let scaler = unsafe {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-            let source = factory
-                .CreateBitmapFromMemory(
-                    img.width,
-                    img.height,
-                    &GUID_WICPixelFormat32bppBGR,
-                    img.width.checked_mul(4)?,
-                    &img.bgra,
-                )
-                .ok()?;
-            let scaler = factory.CreateBitmapScaler().ok()?;
-            // This filter is available from Windows 10. The caller can fall back to Direct2D.
-            scaler
-                .Initialize(
-                    &source,
-                    size.0,
-                    size.1,
-                    WICBitmapInterpolationModeHighQualityCubic,
-                )
-                .ok()?;
-            scaler
-        };
+        let scaler = WIC.with_borrow_mut(|WicFactory(slot)| -> Option<_> {
+            if slot.is_none() {
+                let com = ComScope::new();
+                let factory: IWICImagingFactory = unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?
+                };
+                *slot = Some((factory, com));
+            }
+            let factory = &slot.as_ref()?.0;
+            unsafe {
+                let source = factory
+                    .CreateBitmapFromMemory(
+                        img.width,
+                        img.height,
+                        &GUID_WICPixelFormat32bppBGR,
+                        img.width.checked_mul(4)?,
+                        &img.bgra,
+                    )
+                    .ok()?;
+                let scaler = factory.CreateBitmapScaler().ok()?;
+                // This filter is available from Windows 10. The caller can fall back to Direct2D.
+                scaler
+                    .Initialize(
+                        &source,
+                        size.0,
+                        size.1,
+                        WICBitmapInterpolationModeHighQualityCubic,
+                    )
+                    .ok()?;
+                Some(scaler)
+            }
+        })?;
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(bytes as usize).ok()?;
         pixels.resize(bytes as usize, 0);
@@ -139,7 +159,7 @@ struct CachedBitmap {
 }
 
 struct CachedTarget {
-    bitmap: Option<CachedBitmap>,
+    bitmaps: [Option<CachedBitmap>; 2],
     context: Option<ID2D1DeviceContext>,
     rt: ID2D1DCRenderTarget,
 }
@@ -153,7 +173,9 @@ impl Drop for Target {
     /// is left at unload is leaked.
     fn drop(&mut self) {
         if let Some(cached) = self.0.take() {
-            std::mem::forget(cached.bitmap);
+            for slot in cached.bitmaps {
+                std::mem::forget(slot);
+            }
             std::mem::forget(cached.context);
             std::mem::forget(cached.rt);
         }
@@ -164,6 +186,7 @@ impl Drop for Target {
 pub fn release() {
     let _ = TARGET.try_with(|target| target.borrow_mut().0 = None);
     let _ = FITTED.try_with(|cache| cache.borrow_mut().take());
+    let _ = WIC.try_with(|wic| wic.borrow_mut().0 = None);
 }
 
 fn create_target() -> Option<CachedTarget> {
@@ -182,7 +205,7 @@ fn create_target() -> Option<CachedTarget> {
             .ok()?;
         let context = rt.cast::<ID2D1DeviceContext>().ok();
         Some(CachedTarget {
-            bitmap: None,
+            bitmaps: [None, None],
             context,
             rt,
         })
@@ -253,9 +276,11 @@ unsafe fn render(
     cached.rt.BeginDraw();
     let temp;
     let (bitmap, src_rect): (Option<&ID2D1Bitmap>, Option<D2D_RECT_F>) = if can_cache {
-        let hit = cached.bitmap.as_ref().is_some_and(|b| b.image_id == img.id);
-        if !hit {
-            cached.bitmap = cached
+        if cached.bitmaps[1].as_ref().is_some_and(|b| b.image_id == img.id) {
+            cached.bitmaps.swap(0, 1);
+        } else if !cached.bitmaps[0].as_ref().is_some_and(|b| b.image_id == img.id) {
+            cached.bitmaps[1] = cached.bitmaps[0].take();
+            cached.bitmaps[0] = cached
                 .rt
                 .CreateBitmap(
                     D2D_SIZE_U {
@@ -278,7 +303,7 @@ unsafe fn render(
             right: (sx + sw) as f32,
             bottom: (sy + sh) as f32,
         };
-        (cached.bitmap.as_ref().map(|b| &b.bitmap), Some(src))
+        (cached.bitmaps[0].as_ref().map(|b| &b.bitmap), Some(src))
     } else {
         temp = cached
             .rt

@@ -20,7 +20,12 @@ pub struct Entry {
 }
 
 pub fn handles(path: &Path) -> bool {
-    crate::probe::has_extension(path, &["ico"])
+    if path.extension().is_some() {
+        return crate::probe::has_extension(path, &["ico"]);
+    }
+    let mut head = [0u8; 6];
+    let n = crate::probe::read_head(path, &mut head);
+    n >= 6 && head[..4] == [0, 0, 1, 0] && u16::from_le_bytes([head[4], head[5]]) > 0
 }
 
 impl IconFile {
@@ -144,5 +149,26 @@ mod tests {
         );
         bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(IconFile::parse(bytes).is_none());
+    }
+
+    #[test]
+    fn handles_extensionless_ico_only() {
+        let dir = std::env::temp_dir().join(format!("mediares_ico_extless_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ico = dir.join("favicon");
+        std::fs::write(&ico, [0, 0, 1, 0, 1, 0, 16, 16]).unwrap();
+        assert!(handles(&ico));
+
+        let empty_ico = dir.join("empty_ico");
+        std::fs::write(&empty_ico, [0, 0, 1, 0, 0, 0]).unwrap();
+        assert!(!handles(&empty_ico));
+
+        let text = dir.join("plain");
+        std::fs::write(&text, b"hello").unwrap();
+        assert!(!handles(&text));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -303,7 +303,12 @@ pub fn layout(
         0
     };
     let volume = row((volume_right - volume_w).max(time.right), volume_right);
-    let speaker = row(volume.left - s(8.0) - bar_h, volume.left - s(8.0));
+    let speaker_gap = s(8.0);
+    let speaker = if volume.left - speaker_gap - bar_h >= time.right {
+        row(volume.left - speaker_gap - bar_h, volume.left - speaker_gap)
+    } else {
+        row(volume.left, volume.left)
+    };
     let mut right = speaker.left;
     let mut track_button = |enabled, width| {
         if enabled && right - width - time.right >= s(8.0 + 10.0 + 60.0) {
@@ -759,52 +764,54 @@ pub unsafe fn paint(
     }
 
     // Speaker: box + cone; a red bar when muted.
-    let (sx, sy) = (
-        (l.speaker.left + l.speaker.right) / 2,
-        (l.speaker.top + l.speaker.bottom) / 2,
-    );
-    let u = s(3.0);
-    polygon(
-        dc,
-        &[
-            POINT {
-                x: sx - 3 * u,
-                y: sy - u,
-            },
-            POINT {
-                x: sx - u,
-                y: sy - u,
-            },
-            POINT {
-                x: sx + u,
-                y: sy - 3 * u,
-            },
-            POINT {
-                x: sx + u,
-                y: sy + 3 * u,
-            },
-            POINT {
-                x: sx - u,
-                y: sy + u,
-            },
-            POINT {
-                x: sx - 3 * u,
-                y: sy + u,
-            },
-        ],
-        ICON,
-    );
-    if state.muted {
-        text(
-            dc,
-            RECT {
-                left: sx + u,
-                ..l.speaker
-            },
-            "×",
-            ERROR_TEXT,
-            DT_CENTER,
+    if l.speaker.right > l.speaker.left {
+        let (sx, sy) = (
+            (l.speaker.left + l.speaker.right) / 2,
+            (l.speaker.top + l.speaker.bottom) / 2,
         );
+        let u = s(3.0);
+        polygon(
+            dc,
+            &[
+                POINT {
+                    x: sx - 3 * u,
+                    y: sy - u,
+                },
+                POINT {
+                    x: sx - u,
+                    y: sy - u,
+                },
+                POINT {
+                    x: sx + u,
+                    y: sy - 3 * u,
+                },
+                POINT {
+                    x: sx + u,
+                    y: sy + 3 * u,
+                },
+                POINT {
+                    x: sx - u,
+                    y: sy + u,
+                },
+                POINT {
+                    x: sx - 3 * u,
+                    y: sy + u,
+                },
+            ],
+            ICON,
+        );
+        if state.muted {
+            text(
+                dc,
+                RECT {
+                    left: sx + u,
+                    ..l.speaker
+                },
+                "×",
+                ERROR_TEXT,
+                DT_CENTER,
+            );
+        }
     }
     if l.volume.right > l.volume.left {
         // Muted: empty, with the volume unmuting returns to in red.
@@ -880,6 +887,20 @@ mod tests {
             assert!(l.volume.right >= l.volume.left);
             assert!(l.audio_track.right >= l.audio_track.left);
             assert_eq!(l.subtitle_track.right, l.subtitle_track.left);
+        }
+        for width in (100..=320).step_by(10) {
+            let l = layout(width, 100, 1.0, false, false, false);
+            assert!(l.speaker.right >= l.speaker.left);
+            assert!(
+                l.speaker.left == l.speaker.right || l.speaker.left >= l.time.right,
+                "width={width}: speaker={:?}, time={:?}",
+                l.speaker,
+                l.time
+            );
+            assert_ne!(
+                hit(&l, (l.time.left + l.time.right) / 2, 80),
+                Hit::Speaker
+            );
         }
     }
 

@@ -224,7 +224,9 @@ impl Drop for SeekPreview {
 
 /// The frame thread: opens the file, then decodes whatever time was asked for last.
 fn grab_loop(path: &Path, fit: (u32, u32), shared: &Shared, viewer: isize, token: usize) {
-    let grabber = FrameGrabber::open(path);
+    let Some(grabber) = FrameGrabber::open(path) else {
+        return;
+    };
     loop {
         let seconds = {
             let mut exchange = shared.lock();
@@ -241,12 +243,7 @@ fn grab_loop(path: &Path, fit: (u32, u32), shared: &Shared, viewer: isize, token
                     .unwrap_or_else(|e| e.into_inner());
             }
         };
-        // Without a grabber (a file Media Foundation can't read) the popup shows the time only.
-        let Some(frame) = grabber
-            .as_ref()
-            .and_then(|g| g.frame_at(seconds, Some(fit)))
-            .map(|(frame, _)| frame)
-        else {
+        let Some((frame, _)) = grabber.frame_at(seconds, Some(fit)) else {
             continue;
         };
         let picture = to_bgra(DynamicImage::ImageRgba8(frame), BACKGROUND, false);

@@ -189,20 +189,25 @@ pub fn probe_file_or_content(path: &Path) -> MediaType {
     probe_extensionless(path)
 }
 
-fn probe_extensionless(path: &Path) -> MediaType {
+pub(crate) fn read_head(path: &Path, buf: &mut [u8]) -> usize {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return MediaType::Unsupported;
+        return 0;
     };
-    let mut buf = [0u8; 512];
     let mut len = 0;
     while len < buf.len() {
         match file.read(&mut buf[len..]) {
             Ok(0) => break,
             Ok(n) => len += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return MediaType::Unsupported,
+            Err(_) => return 0,
         }
     }
+    len
+}
+
+fn probe_extensionless(path: &Path) -> MediaType {
+    let mut buf = [0u8; 512];
+    let len = read_head(path, &mut buf);
     if len == 0 {
         return MediaType::Unsupported;
     }
@@ -240,74 +245,81 @@ fn valid_extensionless_image_header(fmt: image::ImageFormat, head: &[u8]) -> boo
     }
 }
 
-fn looks_like_video_container(head: &[u8]) -> bool {
+pub(crate) fn is_video_ftyp(head: &[u8]) -> bool {
     // ISO BMFF (`ftyp`): allowlist video/MP4 brands and reject audio-only / image brands.
-    if head.len() >= 16 && &head[4..8] == b"ftyp" {
-        let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        if box_size < 16 {
-            return false;
-        }
-        let major = &head[8..12];
-        let is_video_major = matches!(
-            major,
-            b"isom"
-                | b"iso2"
-                | b"iso3"
-                | b"iso4"
-                | b"iso5"
-                | b"iso6"
-                | b"mp41"
-                | b"mp42"
-                | b"avc1"
-                | b"M4V "
-                | b"M4VH"
-                | b"M4VP"
-                | b"qt  "
-                | b"f4v "
-                | b"dash"
-                | b"MSNV"
-                | b"mp4v"
-                | b"mmp4"
-        ) || major.starts_with(b"3gp")
-            || major.starts_with(b"3g2");
-        if !is_video_major {
-            return false;
-        }
-        let is_generic_iso = matches!(
-            major,
-            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
-        );
-        if is_generic_iso {
-            let end = box_size.min(head.len());
-            let mut has_non_video_compat = false;
-            let mut has_explicit_video_compat = false;
-            for brand in head[16..end].as_chunks::<4>().0 {
-                if matches!(
-                    brand,
-                    b"mif1"
-                        | b"msf1"
-                        | b"heic"
-                        | b"heix"
-                        | b"avif"
-                        | b"avis"
-                        | b"M4A "
-                        | b"M4B "
-                        | b"M4P "
-                        | b"mp4a"
-                        | b"crx "
-                ) {
-                    has_non_video_compat = true;
-                } else if matches!(
-                    brand,
-                    b"avc1" | b"M4V " | b"mp4v" | b"hvc1" | b"hev1" | b"vp09" | b"av01"
-                ) {
-                    has_explicit_video_compat = true;
-                }
-            }
-            if has_non_video_compat && !has_explicit_video_compat {
-                return false;
+    if head.len() < 16 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    if box_size < 16 {
+        return false;
+    }
+    let major = &head[8..12];
+    let is_video_major = matches!(
+        major,
+        b"isom"
+            | b"iso2"
+            | b"iso3"
+            | b"iso4"
+            | b"iso5"
+            | b"iso6"
+            | b"mp41"
+            | b"mp42"
+            | b"avc1"
+            | b"M4V "
+            | b"M4VH"
+            | b"M4VP"
+            | b"qt  "
+            | b"f4v "
+            | b"dash"
+            | b"MSNV"
+            | b"mp4v"
+            | b"mmp4"
+    ) || major.starts_with(b"3gp")
+        || major.starts_with(b"3g2");
+    if !is_video_major {
+        return false;
+    }
+    let is_generic_iso = matches!(
+        major,
+        b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
+    );
+    if is_generic_iso {
+        let end = box_size.min(head.len());
+        let mut has_non_video_compat = false;
+        let mut has_explicit_video_compat = false;
+        for brand in head[16..end].as_chunks::<4>().0 {
+            if matches!(
+                brand,
+                b"mif1"
+                    | b"msf1"
+                    | b"heic"
+                    | b"heix"
+                    | b"avif"
+                    | b"avis"
+                    | b"M4A "
+                    | b"M4B "
+                    | b"M4P "
+                    | b"mp4a"
+                    | b"crx "
+            ) {
+                has_non_video_compat = true;
+            } else if matches!(
+                brand,
+                b"avc1" | b"M4V " | b"mp4v" | b"hvc1" | b"hev1" | b"vp09" | b"av01"
+            ) {
+                has_explicit_video_compat = true;
             }
         }
+        if has_non_video_compat && !has_explicit_video_compat {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_video_container(head: &[u8]) -> bool {
+    if is_video_ftyp(head) {
         return true;
     }
     // Matroska / WebM (`EBML`).

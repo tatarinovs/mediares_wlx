@@ -167,6 +167,13 @@ impl Drop for ViewerHold {
     }
 }
 
+/// Drops cached images for `path` (e.g. after editing EXIF orientation in place).
+pub fn invalidate_path(path: &Path) {
+    cache()
+        .entries
+        .retain(|(k, _)| !crate::state::same_path(k.file.path(), path));
+}
+
 /// Drops the cached images and queued decodes; decodes already running are not cached.
 fn release_all() {
     // No pool yet means nothing was decoded in the background (e.g. only audio was shown).
@@ -613,30 +620,31 @@ pub fn to_bgra_ex(
             px.swap(0, 2);
         }
     } else if checkerboard && width > 0 && height > 0 {
-        let cell = if width.min(height) <= 32 {
-            2
+        let shift = if width.min(height) <= 32 {
+            1
         } else if width.min(height) <= 128 {
-            4
+            2
         } else {
-            8
+            3
         };
-        let row_pixels = width as usize;
-        for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let a = px[3] as u32;
-            let (r, g, b) = if a == 255 {
-                (px[0], px[1], px[2])
-            } else {
-                let x = (idx % row_pixels) as u32;
-                let y = (idx / row_pixels) as u32;
-                let tile = if ((x / cell) ^ (y / cell)) & 1 == 0 {
-                    0xCCu32
+        let row_bytes = width as usize * 4;
+        for (y, row) in bgra.chunks_exact_mut(row_bytes).enumerate() {
+            let row_parity = (y >> shift) & 1;
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let a = px[3] as u32;
+                let (r, g, b) = if a == 255 {
+                    (px[0], px[1], px[2])
                 } else {
-                    0x99u32
+                    let tile = if ((x >> shift) & 1) == row_parity {
+                        0xCCu32
+                    } else {
+                        0x99u32
+                    };
+                    let blend = |c: u8| ((c as u32 * a + tile * (255 - a) + 127) / 255) as u8;
+                    (blend(px[0]), blend(px[1]), blend(px[2]))
                 };
-                let blend = |c: u8| ((c as u32 * a + tile * (255 - a) + 127) / 255) as u8;
-                (blend(px[0]), blend(px[1]), blend(px[2]))
-            };
-            px.copy_from_slice(&[b, g, r, 255]);
+                px.copy_from_slice(&[b, g, r, 255]);
+            }
         }
     } else {
         let bg = [
@@ -791,6 +799,36 @@ pub fn flipped(img: &DecodedImage, horizontal: bool) -> DecodedImage {
     }
 }
 
+fn rotated_180(img: &DecodedImage) -> DecodedImage {
+    let mut dst = vec![0u8; img.bgra.len()];
+    // Align to u32 when possible so 180-degree rotation copies whole pixels.
+    let aligned = unsafe { (img.bgra.align_to::<u32>(), dst.align_to_mut::<u32>()) };
+    if let (([], src32, []), ([], dst32, [])) = aligned {
+        for (d, &s) in dst32.iter_mut().zip(src32.iter().rev()) {
+            *d = s;
+        }
+    } else {
+        for (d, s) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(img.bgra.as_chunks::<4>().0.iter().rev())
+        {
+            d.copy_from_slice(s);
+        }
+    }
+    DecodedImage {
+        id: DecodedImage::next_id(),
+        width: img.width,
+        height: img.height,
+        full: img.full,
+        bgra: dst,
+        is_preview: img.is_preview,
+        pages: img.pages,
+        exif: img.exif.clone(),
+    }
+}
+
 /// View-only $D_4$ transform: first rotate `quarter_turns` (0..4) clockwise, then flip
 /// horizontally if `flip_h`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -819,15 +857,17 @@ impl ViewTransform {
     }
 
     pub fn apply_decoded(self, img: std::sync::Arc<DecodedImage>) -> std::sync::Arc<DecodedImage> {
-        let mut out = match self.quarter_turns % 4 {
-            0 => img,
-            3 => std::sync::Arc::new(rotated(&img, false)),
-            n => (0..n).fold(img, |acc, _| std::sync::Arc::new(rotated(&acc, true))),
-        };
-        if self.flip_h {
-            out = std::sync::Arc::new(flipped(&out, true));
+        match (self.quarter_turns % 4, self.flip_h) {
+            (0, false) => img,
+            (0, true) => std::sync::Arc::new(flipped(&img, true)),
+            (1, false) => std::sync::Arc::new(rotated(&img, true)),
+            (1, true) => std::sync::Arc::new(flipped(&rotated(&img, true), true)),
+            (2, false) => std::sync::Arc::new(rotated_180(&img)),
+            (2, true) => std::sync::Arc::new(flipped(&img, false)),
+            (3, false) => std::sync::Arc::new(rotated(&img, false)),
+            (3, true) => std::sync::Arc::new(flipped(&rotated(&img, false), true)),
+            _ => unreachable!(),
         }
-        out
     }
 
     pub fn apply_dynamic(self, mut img: DynamicImage) -> DynamicImage {

@@ -32,7 +32,6 @@ pub fn read_image_extra_meta(path: &Path) -> Option<ImageExtraMeta> {
     let head = &head[..n];
     if n >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
         let mut meta = read_png_extra(&mut file)?;
-        meta.is_animated = Some(crate::image_decode::is_animated_png(path));
         meta.pages = Some(1);
         Some(meta)
     } else if head[..3] == [0xFF, 0xD8, 0xFF] {
@@ -117,6 +116,8 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
     let mut param_desc: Option<String> = None;
     let mut ai_software = false;
     let mut provenance = None;
+    let mut is_animated = false;
+    let mut past_idat = false;
 
     for _ in 0..MAX_CHUNKS {
         let mut hdr = [0u8; 8];
@@ -128,10 +129,14 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
         if kind == b"IEND" {
             break;
         }
-        let wants = matches!(kind, b"pHYs" | b"tEXt" | b"zTXt" | b"iTXt" | b"caBX");
+        if kind == b"IDAT" {
+            past_idat = true;
+        }
+        let wants_actl = kind == b"acTL" && !past_idat && len == 8;
+        let wants = wants_actl || matches!(kind, b"pHYs" | b"tEXt" | b"zTXt" | b"iTXt" | b"caBX");
         if !wants || len > MAX_CHUNK_BYTES || scanned + len > MAX_SCAN_BYTES {
-            let skip = (len as u64).saturating_add(4);
-            if r.seek(SeekFrom::Current(skip as i64)).is_err() {
+            let skip = (len as i64).saturating_add(4);
+            if r.seek_relative(skip).is_err() {
                 break;
             }
             continue;
@@ -146,6 +151,11 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
             break;
         }
 
+        if wants_actl {
+            let num_frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            is_animated = num_frames >= 2;
+            continue;
+        }
         if kind == b"caBX" {
             provenance = c2pa::ai_source(&data);
             continue;
@@ -200,7 +210,7 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
     Some(ImageExtraMeta {
         dpi,
         ai_parameters,
-        is_animated: None,
+        is_animated: Some(is_animated),
         pages: None,
     })
 }
@@ -302,7 +312,7 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
         let payload_len = seg_len - 2;
         let wants = matches!(marker, 0xE0 | 0xE1 | 0xEB | 0xFE);
         if !wants || payload_len > MAX_CHUNK_BYTES || scanned + payload_len > MAX_SCAN_BYTES {
-            if r.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            if r.seek_relative(payload_len as i64).is_err() {
                 break;
             }
             continue;

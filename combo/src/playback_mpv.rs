@@ -906,6 +906,9 @@ pub struct MpvPlayer {
     size: std::cell::Cell<(i32, i32)>,
     /// OSD text on screen, as sent to mpv.
     osd: std::cell::RefCell<Option<String>>,
+    /// Unformatted OSD inputs (`(text, font_handle, color)`) last applied, to skip `GetObjectW` /
+    /// ASS formatting when nothing changed.
+    osd_key: std::cell::RefCell<Option<(String, isize, u32)>>,
     /// The OSD font and its cell height, measured once per font (not on every render tick).
     osd_font: std::cell::RefCell<Option<(LOGFONTW, i32)>>,
     /// When the pending frame step was sent.
@@ -990,6 +993,7 @@ impl MpvPlayer {
             events: Some(events),
             size: std::cell::Cell::new((1, 1)),
             osd: std::cell::RefCell::new(None),
+            osd_key: std::cell::RefCell::new(None),
             osd_font: std::cell::RefCell::new(None),
             step_sent: std::cell::Cell::new(None),
         })
@@ -1066,22 +1070,32 @@ impl MpvPlayer {
 
     /// mpv presents frames itself; this only keeps the OSD text up to date.
     pub fn render(&self, osd: Option<Osd<'_>>) {
-        let text = osd.map(|o| self.ass_text(&o));
-        let mut shown = self.osd.borrow_mut();
-        if *shown == text {
+        let next_key = osd.as_ref().map(|o| (o.text, o.font.0 as isize, o.color));
+        if self
+            .osd_key
+            .borrow()
+            .as_ref()
+            .map(|(t, f, c)| (t.as_str(), *f, *c))
+            == next_key
+        {
             return;
         }
-        let (w, h) = self.size.get();
-        match &text {
-            Some(t) => {
-                let (w, h) = (w.to_string(), h.to_string());
-                self.command(&["osd-overlay", "1", "ass-events", t, &w, &h]);
+        let text = osd.as_ref().map(|o| self.ass_text(o));
+        let mut shown = self.osd.borrow_mut();
+        if *shown != text {
+            let (w, h) = self.size.get();
+            match &text {
+                Some(t) => {
+                    let (w, h) = (w.to_string(), h.to_string());
+                    self.command(&["osd-overlay", "1", "ass-events", t, &w, &h]);
+                }
+                None => {
+                    self.command(&["osd-overlay", "1", "none", ""]);
+                }
             }
-            None => {
-                self.command(&["osd-overlay", "1", "none", ""]);
-            }
+            *shown = text;
         }
-        *shown = text;
+        *self.osd_key.borrow_mut() = next_key.map(|(t, f, c)| (t.to_owned(), f, c));
     }
 
     /// The OSD line as an ASS event, looking like the GDI one: top left, 1 px black shadow.
@@ -1155,6 +1169,7 @@ impl MpvPlayer {
         if self.size.replace((width.max(1), height.max(1))) != (width, height) {
             // Re-send the OSD in the new coordinate space.
             self.osd.borrow_mut().take();
+            self.osd_key.borrow_mut().take();
         }
     }
 
@@ -1486,17 +1501,21 @@ fn event_loop(api: &'static Api, handle: Handle, shared: &Shared) {
                 shared.stepping.store(false, Ordering::SeqCst);
                 post(MF_MEDIA_ENGINE_EVENT_SEEKED);
             }
-            EVENT_END_FILE if !event.data.is_null() => {
-                let end = unsafe { &*(event.data as *const EventEndFile) };
-                if end.reason == END_FILE_ERROR {
-                    // Everything mpv can't open reads as "format or codec not supported"; other
-                    // failures as decoding errors.
-                    let code = match end.error {
-                        -13 | -16 | -17 => 4,
-                        _ => 3,
-                    };
-                    shared.error.store(code, Ordering::SeqCst);
-                    post(MF_MEDIA_ENGINE_EVENT_ERROR);
+            EVENT_END_FILE => {
+                shared.seeking.store(false, Ordering::SeqCst);
+                shared.stepping.store(false, Ordering::SeqCst);
+                if !event.data.is_null() {
+                    let end = unsafe { &*(event.data as *const EventEndFile) };
+                    if end.reason == END_FILE_ERROR {
+                        // Everything mpv can't open reads as "format or codec not supported"; other
+                        // failures as decoding errors.
+                        let code = match end.error {
+                            -13 | -16 | -17 => 4,
+                            _ => 3,
+                        };
+                        shared.error.store(code, Ordering::SeqCst);
+                        post(MF_MEDIA_ENGINE_EVENT_ERROR);
+                    }
                 }
             }
             EVENT_PROPERTY_CHANGE => match event.reply_userdata {

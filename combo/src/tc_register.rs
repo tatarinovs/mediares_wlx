@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::System::WindowsProgramming::{
-    GetPrivateProfileStringW, WritePrivateProfileStringW,
+    GetPrivateProfileSectionW, GetPrivateProfileStringW, WritePrivateProfileStringW,
 };
 
 use crate::i18n::tr;
@@ -256,12 +256,9 @@ fn read_string(ini: &Path, section: PCWSTR, key: &str) -> String {
 /// All `(key, value)` pairs of `section`.
 fn read_section(ini: &Path, section: PCWSTR) -> Vec<(String, String)> {
     let file = HSTRING::from(ini.as_os_str());
-    // With no key name the API returns all key names, each NUL-terminated; retry until they fit.
     let mut buf = vec![0u16; 8192];
     let len = loop {
-        let len = unsafe {
-            GetPrivateProfileStringW(section, PCWSTR::null(), w!(""), Some(&mut buf), &file)
-        } as usize;
+        let len = unsafe { GetPrivateProfileSectionW(section, Some(&mut buf), &file) } as usize;
         if len + 2 < buf.len() || buf.len() >= 1 << 20 {
             break len;
         }
@@ -269,11 +266,13 @@ fn read_section(ini: &Path, section: PCWSTR) -> Vec<(String, String)> {
     };
     buf[..len]
         .split(|&c| c == 0)
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            let key = String::from_utf16_lossy(key);
-            let value = read_string(ini, section, &key);
-            (key, value)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let eq = entry.iter().position(|&c| c == b'=' as u16)?;
+            Some((
+                String::from_utf16_lossy(&entry[..eq]),
+                String::from_utf16_lossy(&entry[eq + 1..]),
+            ))
         })
         .collect()
 }

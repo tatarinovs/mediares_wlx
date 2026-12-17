@@ -389,31 +389,60 @@ impl MediaSource for Spliced {
     }
 }
 
-/// Wraps a seekable [`MediaSource`] in a large [`BufReader`] so sequential full-file scans
-/// issue large OS read calls instead of `symphonia`'s 32 KiB blocks.
+/// Wraps a seekable [`MediaSource`] in a [`BufReader`] that starts small while probing and
+/// grows to `max_capacity` once sequential full-file reading begins, avoiding large allocations
+/// and disk reads when probing unsupported files.
 struct BufferedSource<R> {
-    reader: BufReader<R>,
+    reader: Option<BufReader<R>>,
     len: Option<u64>,
+    max_capacity: usize,
+    bytes_read: usize,
 }
 
-impl<R: Read> BufferedSource<R> {
-    fn new(inner: R, len: Option<u64>, capacity: usize) -> Self {
+impl<R: Read + Seek> BufferedSource<R> {
+    fn new(inner: R, len: Option<u64>, max_capacity: usize) -> Self {
         Self {
-            reader: BufReader::with_capacity(capacity, inner),
+            reader: Some(BufReader::with_capacity(MIN_SCAN_READ_BUF, inner)),
             len,
+            max_capacity,
+            bytes_read: 0,
         }
+    }
+
+    fn maybe_grow(&mut self) -> io::Result<()> {
+        const GROW_AFTER_BYTES: usize = 256 * 1024;
+        if self.bytes_read < GROW_AFTER_BYTES {
+            return Ok(());
+        }
+        let Some(r) = self.reader.as_ref() else {
+            return Ok(());
+        };
+        if r.capacity() >= self.max_capacity {
+            return Ok(());
+        }
+        let r = self.reader.take().unwrap();
+        let unread = r.buffer().len() as i64;
+        let mut inner = r.into_inner();
+        if unread > 0 {
+            inner.seek(SeekFrom::Current(-unread))?;
+        }
+        self.reader = Some(BufReader::with_capacity(self.max_capacity, inner));
+        Ok(())
     }
 }
 
-impl<R: Read> Read for BufferedSource<R> {
+impl<R: Read + Seek> Read for BufferedSource<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf)
+        self.maybe_grow()?;
+        let n = self.reader.as_mut().unwrap().read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n);
+        Ok(n)
     }
 }
 
 impl<R: Seek> Seek for BufferedSource<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.reader.seek(pos)
+        self.reader.as_mut().unwrap().seek(pos)
     }
 }
 

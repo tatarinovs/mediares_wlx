@@ -316,14 +316,11 @@ impl AudioView {
 
     /// "FLAC, 1411 кбит/с, 3:45"
     pub fn title_info(&self) -> String {
-        let mut parts = vec![self.format.clone()];
-        if let Some(kbps) = self.tags.bitrate_kbps {
-            parts.push(format!("{} {}", kbps, tr("kbps")));
-        }
-        parts.push(format_time(
+        format_title_info(
+            &self.format,
+            self.tags.bitrate_kbps,
             self.transport().duration().max(self.known_duration()),
-        ));
-        parts.join(", ")
+        )
     }
 
     /// The album art shown (embedded or from the folder).
@@ -767,25 +764,16 @@ impl AudioView {
 
     /// How far the text is scrolled: the wheel's choice, else in step with the playback.
     fn lyrics_offset(&self) -> i32 {
-        let limit = self.lyrics_offset_limit();
-        if let Some(manual) = self.lyrics_box.manual {
-            return manual.clamp(0, limit);
-        }
-        if limit == 0 {
-            return 0;
-        }
-        if let Some(mid_y) = self.lyrics_box.active_mid_y {
-            return (mid_y - self.lyrics_box.room / 2).clamp(0, limit);
-        }
         let transport = self.transport();
-        let duration = transport.duration().max(self.known_duration());
-        if duration <= 0.0 {
-            return 0;
-        }
-        // The first screen stays for the intro, the last one for the outro.
-        let progress = (transport.position() / duration - LYRICS_HOLD) / (1.0 - 2.0 * LYRICS_HOLD);
-        let progress = progress.clamp(0.0, 1.0);
-        (f64::from(limit) * progress).round() as i32
+        compute_lyrics_offset(
+            self.lyrics_offset_limit(),
+            self.lyrics_box.room,
+            self.lyrics_box.manual,
+            self.lyrics_box.active_mid_y,
+            matches!(self.lyrics, Some(LyricsData::Synced(_))),
+            transport.duration().max(self.known_duration()),
+            transport.position(),
+        )
     }
 
     /// Repaints the text box once the playback has moved the text by a pixel or changed active line.
@@ -1079,6 +1067,45 @@ fn format_line(t: &AudioTags) -> String {
     parts.join(" · ")
 }
 
+fn format_title_info(format: &str, bitrate_kbps: Option<u32>, duration: f64) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if !format.is_empty() {
+        parts.push(format.to_owned());
+    }
+    if let Some(kbps) = bitrate_kbps {
+        parts.push(format!("{} {}", kbps, tr("kbps")));
+    }
+    parts.push(format_time(duration));
+    parts.join(", ")
+}
+
+fn compute_lyrics_offset(
+    limit: i32,
+    room: i32,
+    manual: Option<i32>,
+    active_mid_y: Option<i32>,
+    synced: bool,
+    duration: f64,
+    position: f64,
+) -> i32 {
+    if let Some(manual) = manual {
+        return manual.clamp(0, limit);
+    }
+    if limit == 0 {
+        return 0;
+    }
+    if let Some(mid_y) = active_mid_y {
+        return (mid_y - room / 2).clamp(0, limit);
+    }
+    if synced || duration <= 0.0 {
+        return 0;
+    }
+    // The first screen stays for the intro, the last one for the outro.
+    let progress = (position / duration - LYRICS_HOLD) / (1.0 - 2.0 * LYRICS_HOLD);
+    let progress = progress.clamp(0.0, 1.0);
+    (f64::from(limit) * progress).round() as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,5 +1145,31 @@ mod tests {
         assert_eq!(lines[2].1, "Chorus line");
 
         assert!(parse_lrc("Just plain lyrics\nWithout timestamps").is_none());
+    }
+
+    #[test]
+    fn title_info_skips_empty_format() {
+        let kbps = tr("kbps");
+        assert_eq!(
+            format_title_info("", Some(320), 65.0),
+            format!("320 {kbps}, 1:05")
+        );
+        assert_eq!(
+            format_title_info("FLAC", Some(1411), 225.0),
+            format!("FLAC, 1411 {kbps}, 3:45")
+        );
+    }
+
+    #[test]
+    fn synced_lyrics_without_active_line_do_not_linear_scroll() {
+        assert_eq!(
+            compute_lyrics_offset(200, 100, None, None, true, 120.0, 60.0),
+            0
+        );
+        assert_eq!(
+            compute_lyrics_offset(200, 100, None, Some(150), true, 120.0, 60.0),
+            100
+        );
+        assert!(compute_lyrics_offset(200, 100, None, None, false, 120.0, 60.0) > 0);
     }
 }

@@ -2,8 +2,7 @@
 //! playability check for audio that only Media Foundation can decode.
 
 use crate::mf_api;
-use std::fs::File;
-use std::io::Read;
+use std::cell::Cell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -12,15 +11,17 @@ use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, E_FAIL};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
     IMFSourceReader, MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Subtitle,
-    MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION,
-    MF_OBJECT_INVALID, MF_PD_AUDIO_ENCODING_BITRATE, MF_PD_DURATION,
-    MF_PD_VIDEO_ENCODING_BITRATE, MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ, MF_SD_LANGUAGE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION, MF_OBJECT_INVALID,
+    MF_PD_AUDIO_ENCODING_BITRATE, MF_PD_DURATION, MF_PD_VIDEO_ENCODING_BITRATE,
+    MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ, MF_SD_LANGUAGE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -85,8 +86,11 @@ pub fn detect_video_container(path: &Path) -> Option<String> {
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_uppercase());
-    let mut buf = [0u8; 200];
-    let n = File::open(path).and_then(|mut f| f.read(&mut buf)).ok()?;
+    let mut buf = [0u8; 256];
+    let n = crate::probe::read_head(path, &mut buf);
+    if n == 0 {
+        return None;
+    }
     let head = &buf[..n];
 
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
@@ -101,7 +105,7 @@ pub fn detect_video_container(path: &Path) -> Option<String> {
         return Some("MP4".into());
     }
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Some(if ext.as_deref() == Some("WEBM") {
+        return Some(if ext.as_deref() == Some("WEBM") || head.windows(4).any(|w| w == b"webm") {
             "WebM".into()
         } else {
             "Matroska".into()
@@ -580,7 +584,7 @@ pub fn analyze_video(
             PixelFormat::Rgb32
         };
 
-        let geometry = FrameGeometry::current(&reader, format)
+        let mut geometry = FrameGeometry::current(&reader, format)
             .ok_or_else(|| VideoError::Failed("no output media type".into()))?;
 
         let duration_hns = duration_hns(&reader);
@@ -591,7 +595,7 @@ pub fn analyze_video(
             *hash = grab_frame_dhash(
                 &reader,
                 duration_hns / 4 * quarter + duration_hns % 4 * quarter / 4,
-                &geometry,
+                &mut geometry,
             );
         }
         let [dhash_25, dhash_mid, dhash_75] = hashes;
@@ -644,7 +648,7 @@ pub fn video_frame_rgba_fitted(
 /// COM objects inside: used on the thread that opened it.
 pub struct FrameGrabber {
     reader: IMFSourceReader,
-    geo: FrameGeometry,
+    geo: Cell<FrameGeometry>,
     /// Pixel aspect ratio (width : height of a pixel); 1:1 when the stream doesn't say.
     pixel_aspect: (u32, u32),
     /// Clockwise quarter turn the player applies: 0, 90, 180 or 270.
@@ -709,7 +713,7 @@ impl FrameGrabber {
             let duration_hns = duration_hns(&reader);
             Some(Self {
                 reader,
-                geo,
+                geo: Cell::new(geo),
                 pixel_aspect: pixel_aspect(&current),
                 rotation,
                 duration_hns,
@@ -729,23 +733,30 @@ impl FrameGrabber {
         seconds: f64,
         fit: Option<(u32, u32)>,
     ) -> Option<(image::RgbaImage, f64)> {
-        let (width, height) = (self.geo.width, self.geo.height);
-        let upright = turned_size(
-            shown_size((width, height), self.pixel_aspect),
-            self.rotation,
-        );
-        let target = fit.map_or(upright, |fit| {
-            crate::image_decode::fitted_size(upright, fit)
-        });
-        let (w, h) = turned_size(target, self.rotation);
+        let mut geo = self.geo.get();
         let (frame, time) = unsafe {
             set_position(&self.reader, (seconds.max(0.0) * HNS_PER_SEC) as i64).ok()?;
-            let sample = next_sample(&self.reader)?;
+            let (sample, format_changed) = next_sample_checked(&self.reader)?;
+            if format_changed {
+                if let Some(updated) = FrameGeometry::current(&self.reader, geo.format) {
+                    geo = updated;
+                    self.geo.set(geo);
+                }
+            }
+            let (width, height) = (geo.width, geo.height);
+            let upright = turned_size(
+                shown_size((width, height), self.pixel_aspect),
+                self.rotation,
+            );
+            let target = fit.map_or(upright, |fit| {
+                crate::image_decode::fitted_size(upright, fit)
+            });
+            let (w, h) = turned_size(target, self.rotation);
             let time = sample
                 .GetSampleTime()
                 .map_or(seconds, |t| t as f64 / HNS_PER_SEC);
             let buffer = sample.ConvertToContiguousBuffer().ok()?;
-            let frame = with_linear_frame(&buffer, &self.geo, |frame| {
+            let frame = with_linear_frame(&buffer, &geo, |frame| {
                 frame.row(0)?;
                 frame.row(height - 1)?;
                 if (w, h) != (width, height) {
@@ -780,13 +791,19 @@ impl FrameGrabber {
 /// sample (stream tick, format change); `None` at the end of the stream or on an error. The flags
 /// argument is mandatory: a synchronous reader fails with `E_POINTER` without it.
 pub(crate) unsafe fn next_sample(reader: &IMFSourceReader) -> Option<IMFSample> {
+    next_sample_checked(reader).map(|(sample, _)| sample)
+}
+
+unsafe fn next_sample_checked(reader: &IMFSourceReader) -> Option<(IMFSample, bool)> {
+    let mut format_changed = false;
     for _ in 0..16 {
         let (mut flags, mut sample) = (0u32, None);
         reader
             .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
             .ok()?;
-        if sample.is_some() {
-            return sample;
+        format_changed |= (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0;
+        if let Some(sample) = sample {
+            return Some((sample, format_changed));
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             return None;
@@ -818,6 +835,7 @@ impl PixelFormat {
     }
 }
 
+#[derive(Clone, Copy)]
 struct FrameGeometry {
     width: u32,
     height: u32,
@@ -850,14 +868,23 @@ impl FrameGeometry {
 unsafe fn grab_frame_dhash(
     reader: &IMFSourceReader,
     timestamp_hns: u64,
-    geo: &FrameGeometry,
+    geo: &mut FrameGeometry,
 ) -> Option<u64> {
     if geo.width < 9 || geo.height < 8 {
         return None;
     }
 
     set_position(reader, timestamp_hns as i64).ok()?;
-    let buffer = next_sample(reader)?.ConvertToContiguousBuffer().ok()?;
+    let (sample, format_changed) = next_sample_checked(reader)?;
+    if format_changed {
+        if let Some(updated) = FrameGeometry::current(reader, geo.format) {
+            *geo = updated;
+            if geo.width < 9 || geo.height < 8 {
+                return None;
+            }
+        }
+    }
+    let buffer = sample.ConvertToContiguousBuffer().ok()?;
 
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer2>() {
         let (mut scanline0, mut pitch) = (std::ptr::null_mut(), 0i32);
@@ -1193,5 +1220,22 @@ mod tests {
         assert!(meta.bitrate_kbps.is_some());
         assert!(meta.video_bitrate_kbps.is_some());
         assert_eq!(meta.audio_bitrate_kbps, None);
+    }
+
+    #[test]
+    fn detect_video_container_distinguishes_extensionless_webm_and_mkv() {
+        let dir = std::env::temp_dir().join(format!("mediares_vcont_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let webm = dir.join("stream_webm");
+        let mkv = dir.join("stream_mkv");
+        std::fs::write(&webm, b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm").unwrap();
+        std::fs::write(&mkv, b"\x1A\x45\xDF\xA3\x9F\x42\x82\x88matroska").unwrap();
+
+        assert_eq!(detect_video_container(&webm).as_deref(), Some("WebM"));
+        assert_eq!(detect_video_container(&mkv).as_deref(), Some("Matroska"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

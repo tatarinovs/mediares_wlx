@@ -2,9 +2,10 @@
 //! Directory enumeration never runs on TC's thread.
 //! Workers are joined by ContentPluginUnloading before any DLL code can be unmapped.
 
+use std::collections::VecDeque;
 use std::fs::ReadDir;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -43,9 +44,12 @@ struct Pending {
     lane: Arc<Lane>,
     allowance: usize,
     last: PathBuf,
+    recent: VecDeque<PathBuf>,
     exhausted: bool,
     max_workers: usize,
 }
+
+const MAX_RECENT_PATHS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DriveKind {
@@ -63,12 +67,26 @@ fn drive_kind(path: &Path) -> DriveKind {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::UNC(..) | Prefix::VerbatimUNC(..) => DriveKind::Remote,
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
-                match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
-                    DRIVE_REMOTE => DriveKind::Remote,
-                    DRIVE_REMOVABLE | DRIVE_CDROM => DriveKind::Removable,
-                    _ => DriveKind::Fixed,
+                let idx = usize::from(letter.to_ascii_uppercase().wrapping_sub(b'A'));
+                static DRIVE_KINDS: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26];
+                if let Some(slot) = DRIVE_KINDS.get(idx) {
+                    match slot.load(Ordering::Relaxed) {
+                        1 => return DriveKind::Fixed,
+                        2 => return DriveKind::Removable,
+                        3 => return DriveKind::Remote,
+                        _ => {}
+                    }
                 }
+                let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+                let (dk, code) = match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
+                    DRIVE_REMOTE => (DriveKind::Remote, 3),
+                    DRIVE_REMOVABLE | DRIVE_CDROM => (DriveKind::Removable, 2),
+                    _ => (DriveKind::Fixed, 1),
+                };
+                if let Some(slot) = DRIVE_KINDS.get(idx) {
+                    slot.store(code, Ordering::Relaxed);
+                }
+                dk
             }
             _ => DriveKind::Fixed,
         },
@@ -204,6 +222,10 @@ impl Pool {
                 && p.lane.extension == extension
         }) {
             if pending.last != path && !pending.exhausted {
+                if pending.recent.len() >= MAX_RECENT_PATHS {
+                    pending.recent.pop_front();
+                }
+                pending.recent.push_back(pending.last.clone());
                 pending.last = path.into();
                 let wake = pending.allowance < LOOKAHEAD;
                 pending.allowance = LOOKAHEAD;
@@ -231,6 +253,7 @@ impl Pool {
                 }),
                 allowance: LOOKAHEAD,
                 last: path.into(),
+                recent: VecDeque::new(),
                 exhausted: false,
                 max_workers,
             });
@@ -251,7 +274,8 @@ impl Pool {
         if let Some(path) = path {
             let old_len = state.lanes.len();
             state.lanes.retain(|pending| {
-                if pending.last != path {
+                let matches = pending.last == path || pending.recent.iter().any(|p| p == path);
+                if !matches {
                     return true;
                 }
                 pending.lane.cancelled.store(true, Ordering::Relaxed);

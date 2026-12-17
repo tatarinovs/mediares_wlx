@@ -490,15 +490,10 @@ impl VideoView {
     pub fn take_events(&self, token: usize) -> Vec<crate::media_events::Event> {
         self.player.take_events(token)
     }
-    /// Creates the surface inside `viewer` and opens `path`. MF metadata validation finishes
-    /// before accepting the file, allowing Total Commander to fall back to another plugin.
-    pub unsafe fn new(
+    unsafe fn create_player(
         viewer: HWND,
         path: &Path,
-        resume: bool,
-        resume_threshold: f64,
-        defer_initial_video: bool,
-    ) -> Option<Self> {
+    ) -> Option<(Surface, Player, VideoMeta, bool)> {
         let (mut info, mut write_sharing) = Player::probe_meta(path)?;
         let surface = Surface::new(viewer, true)?;
         let player = Player::new(surface.0, viewer)?;
@@ -508,6 +503,19 @@ impl VideoView {
                 (info, write_sharing) = probe_video_source(path)?;
             }
         }
+        Some((surface, player, info, write_sharing))
+    }
+
+    /// Creates the surface inside `viewer` and opens `path`. MF metadata validation finishes
+    /// before accepting the file, allowing Total Commander to fall back to another plugin.
+    pub unsafe fn new(
+        viewer: HWND,
+        path: &Path,
+        resume: bool,
+        resume_threshold: f64,
+        defer_initial_video: bool,
+    ) -> Option<Self> {
+        let (surface, player, info, write_sharing) = Self::create_player(viewer, path)?;
         transport_bar::restore_audio_level(&*player);
         let deferred = defer_initial_video && matches!(player, Player::Mpv(_));
         if !deferred && !player.open(path, write_sharing) {
@@ -561,26 +569,10 @@ impl VideoView {
         // Neither engine identifies the source of every callback. Give each file its own
         // engine/mailbox, so even a callback delivered late cannot acquire the next file's token.
         // A flip-model swap chain is exclusive to its HWND while the old engine shuts down.
-        let Some((mut info, mut write_sharing)) = Player::probe_meta(path) else {
+        let Some((surface, player, info, write_sharing)) = Self::create_player(self.viewer, path)
+        else {
             return false;
         };
-        let Some(surface) = Surface::new(self.viewer, true) else {
-            return false;
-        };
-        let Some(player) = Player::new(surface.0, self.viewer) else {
-            return false;
-        };
-        if matches!(player, Player::Mf(_)) {
-            if path.extension().is_none() {
-                return false;
-            }
-            if playback_mpv::available() {
-                let Some(source) = probe_video_source(path) else {
-                    return false;
-                };
-                (info, write_sharing) = source;
-            }
-        }
         self.remember_position();
         self.loupe_end();
         self.loaded = false;

@@ -6,10 +6,10 @@ use std::sync::mpsc::{self, Receiver};
 
 use mediares_core::audio_tags::{read_tags, AudioTags};
 use mediares_core::cache::{
-    get_audio_meta, get_image_extra, get_image_size, get_pixel_format, get_video_meta,
+    get_audio_meta, get_exif, get_image_extra, get_image_size, get_pixel_format, get_video_meta,
     get_video_tags,
 };
-use mediares_core::exif::{read_exif, ExifInfo};
+use mediares_core::exif::ExifInfo;
 use mediares_core::image_decode::PixelFormat;
 use mediares_core::image_meta::ImageExtraMeta;
 use mediares_core::mf_audio::AudioStreamMeta;
@@ -153,7 +153,7 @@ fn read_metadata(path: &Path, live: LiveInfo) -> Metadata {
             has_external_lyrics: live.has_external_lyrics,
         }
     } else {
-        let exif = read_exif(path);
+        let exif = get_exif(path).map(|e| (*e).clone());
         let extra = get_image_extra(path).map(|e| (*e).clone());
         let size = get_image_size(path).or_else(|| {
             exif.as_ref()
@@ -336,9 +336,11 @@ unsafe fn clear(dlg: HWND, data: &Data) {
         );
         return;
     }
+    crate::image_cache::invalidate_path(&data.path);
+    mediares_core::cache::invalidate_image(&data.path);
     data.cleared.set(true);
     data.place.set(None);
-    let info = read_exif(&data.path);
+    let info = get_exif(&data.path).map(|e| (*e).clone());
     let size = get_image_size(&data.path);
     let pixel = get_pixel_format(&data.path);
     let formatted = format_details(
@@ -546,30 +548,18 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                 if let Some(v) = &t.composer {
                     rows.push((tr("Composer"), v.clone()));
                 }
-                if let Some(c) = t.codec {
-                    rows.push((tr("Audio codec"), c.to_string()));
-                }
-                if let Some(lossless) = t.lossless {
-                    rows.push((
-                        tr("Lossless"),
-                        tr(if lossless { "Yes" } else { "No" }).to_string(),
-                    ));
-                }
-                if t.duration_sec > 0.0 {
-                    rows.push((tr("Duration"), format_time(t.duration_sec)));
-                }
-                if let Some(kbps) = t.bitrate_kbps {
-                    rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
-                }
-                if let Some(sr) = t.sample_rate {
-                    rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
-                }
-                if let Some(bits) = t.bit_depth {
-                    rows.push((tr("Bit depth"), format!("{bits} {}", tr("bit"))));
-                }
-                if let Some(ch) = t.channels {
-                    rows.push((tr("Audio channels"), osd_template::channels(u32::from(ch))));
-                }
+                push_audio_stream_rows(
+                    &mut rows,
+                    &AudioStreamRow {
+                        codec: t.codec,
+                        lossless: t.lossless,
+                        duration_sec: t.duration_sec,
+                        bitrate_kbps: t.bitrate_kbps,
+                        sample_rate: t.sample_rate,
+                        bit_depth: t.bit_depth.map(u32::from),
+                        channels: t.channels.map(u32::from),
+                    },
+                );
                 if let Some(rg) = t.replay_gain_db {
                     rows.push((tr("ReplayGain"), format!("{rg:+.2} dB")));
                 }
@@ -589,30 +579,18 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                     rows.push((tr("Comment"), v.clone()));
                 }
             } else if let Some(s) = stream {
-                if let Some(c) = &s.codec {
-                    rows.push((tr("Audio codec"), c.clone()));
-                }
-                if let Some(lossless) = s.lossless {
-                    rows.push((
-                        tr("Lossless"),
-                        tr(if lossless { "Yes" } else { "No" }).to_string(),
-                    ));
-                }
-                if s.duration_sec > 0.0 {
-                    rows.push((tr("Duration"), format_time(s.duration_sec)));
-                }
-                if let Some(kbps) = s.bitrate_kbps {
-                    rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
-                }
-                if let Some(sr) = s.sample_rate {
-                    rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
-                }
-                if let Some(bits) = s.bit_depth {
-                    rows.push((tr("Bit depth"), format!("{bits} {}", tr("bit"))));
-                }
-                if let Some(ch) = s.channels {
-                    rows.push((tr("Audio channels"), osd_template::channels(ch)));
-                }
+                push_audio_stream_rows(
+                    &mut rows,
+                    &AudioStreamRow {
+                        codec: s.codec.as_deref(),
+                        lossless: s.lossless,
+                        duration_sec: s.duration_sec,
+                        bitrate_kbps: s.bitrate_kbps,
+                        sample_rate: s.sample_rate,
+                        bit_depth: s.bit_depth,
+                        channels: s.channels,
+                    },
+                );
             }
         }
     }
@@ -636,6 +614,43 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
     text.push_str(&file_path.to_string_lossy());
     text.push_str("\r\n");
     text
+}
+
+struct AudioStreamRow<'a> {
+    codec: Option<&'a str>,
+    lossless: Option<bool>,
+    duration_sec: f64,
+    bitrate_kbps: Option<u32>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    channels: Option<u32>,
+}
+
+fn push_audio_stream_rows(rows: &mut Vec<(&'static str, String)>, info: &AudioStreamRow<'_>) {
+    if let Some(c) = info.codec {
+        rows.push((tr("Audio codec"), c.to_owned()));
+    }
+    if let Some(lossless) = info.lossless {
+        rows.push((
+            tr("Lossless"),
+            tr(if lossless { "Yes" } else { "No" }).to_string(),
+        ));
+    }
+    if info.duration_sec > 0.0 {
+        rows.push((tr("Duration"), format_time(info.duration_sec)));
+    }
+    if let Some(kbps) = info.bitrate_kbps {
+        rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
+    }
+    if let Some(sr) = info.sample_rate {
+        rows.push((tr("Sample rate"), format!("{sr} {}", tr("Hz"))));
+    }
+    if let Some(bits) = info.bit_depth {
+        rows.push((tr("Bit depth"), format!("{bits} {}", tr("bit"))));
+    }
+    if let Some(ch) = info.channels {
+        rows.push((tr("Audio channels"), osd_template::channels(ch)));
+    }
 }
 
 fn display_rows(info: &ExifInfo) -> Vec<(&'static str, String)> {

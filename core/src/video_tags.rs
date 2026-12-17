@@ -65,9 +65,21 @@ enum Container {
 
 fn container(path: &Path) -> Option<Container> {
     use crate::probe::has_extension;
-    if has_extension(path, &["mkv", "webm", "mka", "mk3d"]) {
+    if path.extension().is_some() {
+        return if has_extension(path, &["mkv", "webm", "mka", "mk3d"]) {
+            Some(Container::Matroska)
+        } else if has_extension(path, &["mp4", "m4v", "mov", "qt", "3gp", "3g2"]) {
+            Some(Container::Mp4)
+        } else {
+            None
+        };
+    }
+    let mut buf = [0u8; 64];
+    let n = crate::probe::read_head(path, &mut buf);
+    let head = &buf[..n];
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         Some(Container::Matroska)
-    } else if has_extension(path, &["mp4", "m4v", "mov", "qt", "3gp", "3g2"]) {
+    } else if crate::probe::is_video_ftyp(head) {
         Some(Container::Mp4)
     } else {
         None
@@ -209,11 +221,13 @@ fn read_mp4<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
     let moov_children = mp4_boxes(r, moov_start, moov_end)?;
     let mut audio_streams = 0u32;
     let mut audio_lang = None;
+    let mut saw_track = false;
     for (_, trak_start, trak_end) in moov_children
         .iter()
         .copied()
         .filter(|(kind, _, _)| kind == b"trak")
     {
+        saw_track = true;
         let Some(trak_boxes) = mp4_boxes(r, trak_start, trak_end) else {
             continue;
         };
@@ -255,7 +269,10 @@ fn read_mp4<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
             _ => {}
         }
     }
-    tags.audio_streams = (audio_streams > 0).then_some(audio_streams);
+    if saw_track {
+        tags.audio_streams = Some(audio_streams);
+        tags.subtitle_streams.get_or_insert(0);
+    }
     tags.audio_lang = audio_lang;
     // Only the movie's own udta; tracks may have theirs, about the track.
     for (_, start, end) in moov_children
@@ -521,7 +538,7 @@ fn ilst_text(item: &[u8]) -> Option<String> {
 
 /// QuickTime text atom: 16-bit length, 16-bit language, text (the first of possibly several).
 fn quicktime_text(payload: &[u8]) -> Option<String> {
-    if payload.get(8..12) == Some(b"data") {
+    if payload.get(4..8) == Some(b"data") {
         // Some muxers put an ilst-style `data` box here instead.
         return ilst_text(payload);
     }
@@ -792,11 +809,13 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags, stats: &mut MkvTrackStats) {
         .map(|(_, v)| uint(v));
 
     let mut video_seen = false;
+    let mut saw_track = false;
     let mut audio_streams = 0u32;
     let mut audio_lang = None;
     tags.subtitle_streams = None;
     tags.subtitle_lang = None;
     for (_, entry) in children(data).filter(|(id, _)| *id == TRACK_ENTRY) {
+        saw_track = true;
         let track_type = children(entry)
             .find(|(id, _)| *id == TRACK_TYPE)
             .map(|(_, v)| uint(v));
@@ -835,7 +854,10 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags, stats: &mut MkvTrackStats) {
             _ => {}
         }
     }
-    tags.audio_streams = (audio_streams > 0).then_some(audio_streams);
+    if saw_track {
+        tags.audio_streams = Some(audio_streams);
+        tags.subtitle_streams.get_or_insert(0);
+    }
     tags.audio_lang = audio_lang;
 }
 
@@ -1233,6 +1255,60 @@ mod tests {
         assert_eq!(tags.artist.as_deref(), Some("NIP"));
         assert_eq!(tags.comment.as_deref(), Some("Описание"));
         assert_eq!(tags.genre, None);
+
+        // QuickTime ©xxx atom inside udta carrying an ilst-style `data` child box.
+        let qt_ilst_udta = mp4_box(b"udta", &mp4_box(b"\xA9nam", &data("QT-ilst")));
+        let qt_ilst_file = cat(&[
+            mp4_box(b"ftyp", b"qt  "),
+            mp4_box(b"moov", &qt_ilst_udta),
+        ]);
+        let qt_tags = read_mp4(&mut Cursor::new(qt_ilst_file)).unwrap();
+        assert_eq!(qt_tags.title.as_deref(), Some("QT-ilst"));
+    }
+
+    #[test]
+    fn extensionless_mp4_and_mkv_read_tags_and_report_zero_tracks() {
+        let dir = std::env::temp_dir().join(format!("mediares_vtags_extless_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hdlr = vec![0u8; 12];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let vide_trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr)));
+        let data = mp4_box(
+            b"data",
+            &cat(&[1u32.to_be_bytes().to_vec(), vec![0; 4], b"Clip".to_vec()]),
+        );
+        let ilst = mp4_box(b"ilst", &mp4_box(b"\xA9nam", &data));
+        let meta = mp4_box(b"meta", &cat(&[vec![0; 4], mp4_box(b"hdlr", &[0; 25]), ilst]));
+        let mp4 = cat(&[
+            mp4_box(b"ftyp", b"isom\0\0\0\0isomavc1"),
+            mp4_box(b"moov", &cat(&[vide_trak, mp4_box(b"udta", &meta)])),
+        ]);
+        let mp4_path = dir.join("video_blob");
+        std::fs::write(&mp4_path, mp4).unwrap();
+        assert!(has_tag_reader(&mp4_path));
+        assert!(is_mp4_container(&mp4_path));
+        let mp4_tags = try_read_video_tags(&mp4_path).unwrap();
+        assert_eq!(mp4_tags.title.as_deref(), Some("Clip"));
+        assert_eq!(mp4_tags.audio_streams, Some(0));
+        assert_eq!(mp4_tags.subtitle_streams, Some(0));
+
+        let mkv = file(&cat(&[
+            el(INFO, &el(TITLE, b"MkvTitle")),
+            el(TRACKS, &el(TRACK_ENTRY, &el(TRACK_TYPE, &[1]))),
+            el(CLUSTER, &[0; 8]),
+        ]));
+        let mkv_path = dir.join("mkv_blob");
+        std::fs::write(&mkv_path, mkv).unwrap();
+        assert!(has_tag_reader(&mkv_path));
+        assert!(!is_mp4_container(&mkv_path));
+        let mkv_tags = try_read_video_tags(&mkv_path).unwrap();
+        assert_eq!(mkv_tags.title.as_deref(), Some("MkvTitle"));
+        assert_eq!(mkv_tags.audio_streams, Some(0));
+        assert_eq!(mkv_tags.subtitle_streams, Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

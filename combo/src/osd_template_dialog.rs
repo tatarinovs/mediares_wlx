@@ -4,14 +4,13 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetDlgItem,
-    GetWindowRect, SendDlgItemMessageW, SetDlgItemTextW, TrackPopupMenu,
+    DefWindowProcW, GetDlgItem, GetWindowRect, SendDlgItemMessageW, SetDlgItemTextW,
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE, GWLP_USERDATA, IDCANCEL, IDOK,
-    MF_POPUP, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_CLOSE, WM_COMMAND,
-    WM_NCDESTROY, WS_BORDER, WS_HSCROLL, WS_TABSTOP, WS_VSCROLL,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_CLOSE, WM_COMMAND, WM_NCDESTROY, WS_BORDER,
+    WS_HSCROLL, WS_TABSTOP, WS_VSCROLL,
 };
 
-use crate::dialog::{self, ES_AUTOHSCROLL, SS_LEFT};
+use crate::dialog::{self, PopupMenu, ES_AUTOHSCROLL, SS_LEFT};
 use crate::i18n::tr;
 use crate::osd_template::FieldGroups;
 
@@ -118,21 +117,21 @@ unsafe fn edit_text(dlg: HWND) -> String {
 
 /// "Добавить поле...": a menu of the fields by group; the chosen `{key}` goes in at the caret.
 unsafe fn add_field(dlg: HWND, ctx: &Context) {
-    let Ok(menu) = CreatePopupMenu() else { return };
+    let Some(menu) = PopupMenu::new() else {
+        return;
+    };
     for (g, (group, fields)) in ctx.fields.iter().enumerate() {
-        let Ok(sub) = CreatePopupMenu() else { continue };
+        let Some(sub) = PopupMenu::new() else {
+            continue;
+        };
         for (i, field) in fields.iter().enumerate() {
-            let label = HSTRING::from(format!("{}\t{{{}}}", field.label(), field.key));
-            let _ = AppendMenuW(
-                sub,
-                MF_STRING,
-                FIELD_CMD_BASE + g * FIELDS_PER_GROUP + i,
-                &label,
+            sub.item(
+                (FIELD_CMD_BASE + g * FIELDS_PER_GROUP + i) as u32,
+                &format!("{}\t{{{}}}", field.label(), field.key),
+                false,
             );
         }
-        if AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(tr(group))).is_err() {
-            let _ = DestroyMenu(sub);
-        }
+        menu.submenu(tr(group), sub);
     }
 
     let mut rc = RECT::default();
@@ -143,17 +142,7 @@ unsafe fn add_field(dlg: HWND, ctx: &Context) {
         x: rc.left,
         y: rc.bottom,
     };
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-        at.x,
-        at.y,
-        Some(0),
-        dlg,
-        None,
-    )
-    .0 as usize;
-    let _ = DestroyMenu(menu);
+    let cmd = menu.track(dlg, at, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD) as usize;
 
     let chosen = cmd.checked_sub(FIELD_CMD_BASE).and_then(|n| {
         let (_, fields) = ctx.fields.get(n / FIELDS_PER_GROUP)?;

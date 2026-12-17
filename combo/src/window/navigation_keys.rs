@@ -48,37 +48,39 @@ pub(super) unsafe fn detach(hwnd: HWND) {
 }
 
 unsafe extern "system" fn get_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && wparam.0 == PM_REMOVE.0 as usize {
-        let msg = &mut *(lparam.0 as *mut MSG);
-        // Route viewer shortcuts before Lister has a chance to translate its accelerators.
-        if msg.message == WM_KEYDOWN
-            && matches!(msg.wParam.0, 0x09 | 0x4C | 0x4E | 0x50)
-            && GetKeyState(VK_LWIN.0 as i32) >= 0
-            && GetKeyState(VK_RWIN.0 as i32) >= 0
-        {
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            if !ctrl
-                && matches!(msg.wParam.0, 0x4E | 0x50)
-                && HOOK.with_borrow(|state| state.viewers.contains(&msg.hwnd))
-            {
-                msg.message = WM_NAVIGATION_KEY;
-            } else if (!ctrl && msg.wParam.0 == 0x09)
-                || (ctrl && msg.wParam.0 == 0x4C && GetKeyState(VK_SHIFT.0 as i32) >= 0)
-            {
-                let viewer =
-                    HOOK.with_borrow(|state| {
-                        state.viewers.iter().copied().find(|&viewer| {
-                            msg.hwnd == viewer || IsChild(viewer, msg.hwnd).as_bool()
-                        })
-                    });
-                if let Some(viewer) = viewer {
-                    msg.hwnd = viewer;
-                    msg.message = WM_PLAYLIST_KEY;
+    mediares_core::ffi::guard(LRESULT(0), || unsafe {
+        if code == HC_ACTION as i32 && wparam.0 == PM_REMOVE.0 as usize {
+            if let Some(msg) = (lparam.0 as *mut MSG).as_mut() {
+                // Route viewer shortcuts before Lister has a chance to translate its accelerators.
+                if msg.message == WM_KEYDOWN
+                    && matches!(msg.wParam.0, 0x09 | 0x4C | 0x4E | 0x50)
+                    && GetKeyState(VK_LWIN.0 as i32) >= 0
+                    && GetKeyState(VK_RWIN.0 as i32) >= 0
+                {
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    if !ctrl
+                        && matches!(msg.wParam.0, 0x4E | 0x50)
+                        && HOOK.with_borrow(|state| state.viewers.contains(&msg.hwnd))
+                    {
+                        msg.message = WM_NAVIGATION_KEY;
+                    } else if (!ctrl && msg.wParam.0 == 0x09)
+                        || (ctrl && msg.wParam.0 == 0x4C && GetKeyState(VK_SHIFT.0 as i32) >= 0)
+                    {
+                        let viewer = HOOK.with_borrow(|state| {
+                            state.viewers.iter().copied().find(|&viewer| {
+                                msg.hwnd == viewer || IsChild(viewer, msg.hwnd).as_bool()
+                            })
+                        });
+                        if let Some(viewer) = viewer {
+                            msg.hwnd = viewer;
+                            msg.message = WM_PLAYLIST_KEY;
+                        }
+                    }
                 }
             }
         }
-    }
-    CallNextHookEx(None, code, wparam, lparam)
+        CallNextHookEx(None, code, wparam, lparam)
+    })
 }
 
 #[cfg(test)]

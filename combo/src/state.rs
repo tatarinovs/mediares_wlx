@@ -128,6 +128,7 @@ pub struct ViewerState {
     shuffle_played: HashSet<usize>,
     /// The folder being listed in the background; `dir_files` holds just the file meanwhile.
     scan: Option<Arc<DirScan>>,
+    probe_extensionless: bool,
     /// Monitor rectangle while fullscreen; the window is pinned to it.
     pub fullscreen: Option<RECT>,
     /// Fullscreen extras (floating panel, idle cursor); present while fullscreen.
@@ -204,6 +205,7 @@ impl ViewerState {
             preloaded: None,
             shuffle_played: HashSet::new(),
             scan: None,
+            probe_extensionless: false,
             fullscreen: None,
             overlay: None,
             slideshow: false,
@@ -234,10 +236,10 @@ impl ViewerState {
             return self.open_playlist(entry);
         }
         let path = entry.source().to_path_buf();
-        let probe_extensionless = path.extension().is_none();
-        self.dir_revision = self.dir_revision.wrapping_add(1);
+        let probe_extensionless = path.extension().is_none() || entry.target.extension().is_none();
         self.playlist_scan = None;
-        if self.playlist.take().is_some() {
+        let left_playlist = self.playlist.take().is_some();
+        if left_playlist {
             self.dir_files.clear();
         }
         match self
@@ -246,10 +248,19 @@ impl ViewerState {
             .position(|e| same_path(e.source(), &path))
         {
             Some(pos) => {
+                let changed = left_playlist
+                    || self.dir_files[pos].target != entry.target
+                    || self.dir_files[pos].kind != entry.kind;
                 self.dir_files[pos] = entry;
                 self.current_idx = pos;
+                self.probe_extensionless |= probe_extensionless;
+                if changed {
+                    self.dir_revision = self.dir_revision.wrapping_add(1);
+                }
             }
             None => {
+                self.dir_revision = self.dir_revision.wrapping_add(1);
+                self.probe_extensionless = probe_extensionless;
                 // The file is shown first; the folder (thousands of files, maybe on a network
                 // drive) is listed meanwhile.
                 (self.dir_files, self.current_idx) = (vec![entry], 0);
@@ -771,7 +782,7 @@ impl ViewerState {
             return None;
         }
         self.cancel_preload();
-        if let Some(target) = target {
+        let selected = if let Some(target) = target {
             self.dir_files.swap(index, target);
             self.current_idx = if self.current_idx == index {
                 target
@@ -780,6 +791,7 @@ impl ViewerState {
             } else {
                 self.current_idx
             };
+            target
         } else {
             if self.current_idx == index {
                 let next = playlist::step(&self.dir_files, index, true, true, group)?;
@@ -790,11 +802,19 @@ impl ViewerState {
             }
             self.dir_files.remove(index);
             self.current_idx -= usize::from(index < self.current_idx);
-        }
+            let next_audio = self.dir_files[index..]
+                .iter()
+                .position(|e| e.group() == group)
+                .map(|off| index + off);
+            let prev_audio = self.dir_files[..index]
+                .iter()
+                .rposition(|e| e.group() == group);
+            next_audio.or(prev_audio).unwrap_or(self.current_idx)
+        };
         self.dir_revision = self.dir_revision.wrapping_add(1);
         self.shuffle_played.clear();
         self.update_queue_neighbors();
-        Some(target.unwrap_or(self.current_idx))
+        Some(selected)
     }
 
     /// Current `(index, count)` shown in the title and OSD, respecting [`Self::active_group`].
@@ -1118,7 +1138,7 @@ impl ViewerState {
                 DirScan::start(
                     e.source(),
                     config.skip_raw_twins,
-                    e.source().extension().is_none(),
+                    self.probe_extensionless,
                     self.hwnd,
                 )
             });
@@ -1721,6 +1741,7 @@ fn scan_directory_media(
     };
 
     let mut allowed = crate::shortcut::same_origin_filter(current_file);
+    let mut resolver = crate::shortcut::LinkResolver::default();
     let mut files: Vec<MediaEntry> = entries
         .take_while(|_| !cancelled())
         .flatten()
@@ -1728,7 +1749,14 @@ fn scan_directory_media(
             e.file_type()
                 .is_ok_and(|t| t.is_file() || t.is_symlink() && e.path().is_file())
         })
-        .filter_map(|e| MediaEntry::resolve_allowed_content(e.path(), &mut allowed, probe_extensionless))
+        .filter_map(|e| {
+            MediaEntry::resolve_allowed_content_with(
+                e.path(),
+                &mut allowed,
+                probe_extensionless,
+                &mut resolver,
+            )
+        })
         .filter(|e| is_viewable(e.kind))
         .collect();
     if cancelled() {
@@ -1775,15 +1803,19 @@ fn natural_key(name: &str) -> Vec<Chunk> {
     let mut chunks = Vec::with_capacity(4);
     let mut chars = name.chars().peekable();
     while let Some(&c) = chars.peek() {
-        let digits = c.is_ascii_digit();
-        let mut run = String::with_capacity(if digits { 8 } else { 16 });
-        if digits {
+        if c.is_ascii_digit() {
+            let mut val = 0u64;
+            let mut len = 0usize;
             while let Some(c) = chars.next_if(char::is_ascii_digit) {
-                run.push(c);
+                val = val
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(c as u8 - b'0'));
+                len += 1;
             }
             // Leading zeros break ties so "01" and "1" still have a stable order.
-            chunks.push(Chunk::Num(run.parse().unwrap_or(u64::MAX), run.len()));
+            chunks.push(Chunk::Num(val, len));
         } else {
+            let mut run = String::with_capacity(16);
             while let Some(c) = chars.next_if(|c| !c.is_ascii_digit()) {
                 for lc in c.to_lowercase() {
                     run.push(lc);
@@ -1793,6 +1825,66 @@ fn natural_key(name: &str) -> Vec<Chunk> {
         }
     }
     chunks
+}
+
+#[cfg(test)]
+impl ViewerState {
+    pub(crate) fn test_stub(file_path: PathBuf) -> Self {
+        Self {
+            defer_initial_video: false,
+            hwnd: HWND::default(),
+            lister: HWND::default(),
+            file_path,
+            file_size: 0,
+            image: None,
+            pending: None,
+            loading_deadline: None,
+            whole_upright: None,
+            whole: None,
+            whole_pending: None,
+            previous: None,
+            load_failed: false,
+            page: 0,
+            pages: 1,
+            pages_known: true,
+            transform: ViewTransform::default(),
+            toast: None,
+            show_histogram: false,
+            histogram: None,
+            color_picker: false,
+            picker_cursor: None,
+            media: None,
+            animation: None,
+            zoom: ZoomMode::Fit,
+            offset: (0.0, 0.0),
+            drag: None,
+            loupe: None,
+            wheel_rest: 0,
+            kept_view: None,
+            compare: None,
+            dir_files: Vec::new(),
+            dir_revision: 0,
+            folder_playlist: Default::default(),
+            playlist_visibility: crate::config::FolderPlaylistVisibility::test_audio(),
+            standalone: true,
+            folder_playback_ended: false,
+            current_idx: 0,
+            forward: true,
+            playlist: None,
+            playlist_scan: None,
+            preloaded: None,
+            shuffle_played: HashSet::new(),
+            scan: None,
+            probe_extensionless: false,
+            fullscreen: None,
+            overlay: None,
+            slideshow: false,
+            config: ViewerConfig::default(),
+            show_flags: 0,
+            osd_font: None,
+            _cache_hold: image_cache::ViewerHold::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1919,7 +2011,8 @@ mod tests {
 
     #[test]
     fn scan_directory_media_probes_extensionless_only_when_requested() {
-        let dir = std::env::temp_dir().join(format!("mediares_dir_scan_extless_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mediares_dir_scan_extless_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let named = dir.join("photo.png");
@@ -1935,9 +2028,75 @@ mod tests {
         assert_eq!(without_extless[0].source(), named);
 
         let with_extless = scan_directory_media(&extless_png, false, true, &|| false);
-        let found: Vec<_> = with_extless.iter().map(|e| e.source().to_path_buf()).collect();
+        let found: Vec<_> = with_extless
+            .iter()
+            .map(|e| e.source().to_path_buf())
+            .collect();
         assert_eq!(found, vec![extless_png.clone(), named.clone()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn natural_key_orders_leading_zeros_and_large_numbers() {
+        let mut names = vec![
+            "img10.png",
+            "img2.png",
+            "img01.png",
+            "img1.png",
+            "img999999999999999999999999.png",
+        ];
+        names.sort_by_key(|n| natural_key(n));
+        assert_eq!(
+            names,
+            vec![
+                "img1.png",
+                "img01.png",
+                "img2.png",
+                "img10.png",
+                "img999999999999999999999999.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn set_entry_in_known_list_preserves_dir_revision_and_extensionless_flag() {
+        let dir = std::env::temp_dir().join(format!("mediares_set_entry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.png");
+        let p2 = dir.join("b.png");
+        let tiny = mediares_core::image::DynamicImage::new_rgba8(1, 1);
+        tiny.save(&p1).unwrap();
+        tiny.save(&p2).unwrap();
+
+        let e1 = MediaEntry::resolve(p1.clone()).unwrap();
+        let e2 = MediaEntry::resolve(p2.clone()).unwrap();
+        let mut state = ViewerState::test_stub(p1);
+        state.dir_files = vec![e1, e2.clone()];
+        let rev = state.dir_revision;
+        assert!(state.set_entry(e2));
+        assert_eq!(state.dir_revision, rev);
+        assert_eq!(state.current_idx, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_non_current_audio_queue_entry_keeps_neighbor_selection() {
+        let entries: Vec<_> = ["a.mp3", "b.mp3", "c.mp3"]
+            .into_iter()
+            .filter_map(|p| MediaEntry::resolve(PathBuf::from(p)))
+            .collect();
+        let mut state = ViewerState::test_stub(PathBuf::from("a.mp3"));
+        state.dir_files = entries;
+        state.current_idx = 0;
+
+        // Removing index 1 (b.mp3) while index 0 is playing should select the new index 1 (c.mp3),
+        // not jump back to current_idx (0).
+        assert_eq!(state.edit_audio_queue(1, None), Some(1));
+        assert_eq!(state.dir_files.len(), 2);
+        // Removing the last entry (index 1) should select the previous audio entry (index 0).
+        assert_eq!(state.edit_audio_queue(1, None), Some(0));
     }
 }

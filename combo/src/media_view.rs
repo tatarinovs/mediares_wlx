@@ -249,7 +249,10 @@ impl MediaView {
             self.seek_preview = None;
         }
         match &mut self.content {
-            Content::Video(v) => v.set_resume(options.resume, options.resume_threshold),
+            Content::Video(v) => {
+                v.set_resume(options.resume, options.resume_threshold);
+                v.set_deinterlace(options.deinterlace);
+            }
             Content::Audio(a) => a.set_replay_gain(options.replay_gain),
         }
     }

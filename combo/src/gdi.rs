@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, FillRect, IntersectClipRect, Polygon, SelectClipRgn,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DRAW_TEXT_FORMAT, FW_BOLD, FW_NORMAL,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PS_NULL, SRCCOPY, TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, IntersectClipRect,
+    Polygon, SelectClipRgn, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_QUALITY,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    NULL_PEN, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -105,18 +106,25 @@ pub fn contains(r: &RECT, x: i32, y: i32) -> bool {
 }
 
 pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
-    FillRect(dc, &r, solid_brush(color).0);
+    let brush = windows::Win32::Graphics::Gdi::GetStockObject(DC_BRUSH);
+    let old = SetDCBrushColor(dc, COLORREF(color));
+    FillRect(dc, &r, HBRUSH(brush.0));
+    if old.0 != 0xFFFF_FFFF {
+        let _ = SetDCBrushColor(dc, old);
+    }
 }
 
 /// A filled polygon without an outline.
 pub unsafe fn polygon(dc: HDC, points: &[POINT], color: u32) {
-    let brush = solid_brush(color);
-    let pen = GdiObject(CreatePen(PS_NULL, 0, COLORREF(0)));
-    let old_brush = SelectObject(dc, brush.0.into());
-    let old_pen = SelectObject(dc, pen.0.into());
+    let old_color = SetDCBrushColor(dc, COLORREF(color));
+    let old_brush = SelectObject(dc, windows::Win32::Graphics::Gdi::GetStockObject(DC_BRUSH));
+    let old_pen = SelectObject(dc, windows::Win32::Graphics::Gdi::GetStockObject(NULL_PEN));
     let _ = Polygon(dc, points);
     SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
+    if old_color.0 != 0xFFFF_FFFF {
+        let _ = SetDCBrushColor(dc, old_color);
+    }
 }
 
 /// Text in `r` with a transparent background; `font` (if any) is selected for the call only.
@@ -141,6 +149,59 @@ pub unsafe fn text(
     if let Some(old) = old {
         SelectObject(dc, old);
     }
+}
+
+/// Renders into a top-down 32bpp DIB section and returns an opaque BGRA image if `draw` returns
+/// `true`.
+pub unsafe fn render_to_dib(
+    width: u32,
+    height: u32,
+    draw: impl FnOnce(HDC) -> bool,
+) -> Option<crate::image_cache::DecodedImage> {
+    let h = i32::try_from(height).ok().filter(|&h| h > 0)?;
+    i32::try_from(width).ok().filter(|&w| w > 0)?;
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let mut bits = std::ptr::null_mut();
+    let Ok(bitmap) = CreateDIBSection(
+        Some(dc),
+        &bitmap_info(width, -h),
+        DIB_RGB_COLORS,
+        &mut bits,
+        None,
+        0,
+    ) else {
+        let _ = DeleteDC(dc);
+        return None;
+    };
+    let old = SelectObject(dc, bitmap.into());
+    let keep = draw(dc);
+    let len = width as usize * height as usize * 4;
+    let mut pixels = Vec::new();
+    if keep && !bits.is_null() && GdiFlush().as_bool() && pixels.try_reserve_exact(len).is_ok() {
+        pixels.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), len));
+    }
+    SelectObject(dc, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    if pixels.is_empty() {
+        return None;
+    }
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    Some(crate::image_cache::DecodedImage {
+        id: crate::image_cache::DecodedImage::next_id(),
+        width,
+        height,
+        full: (width, height),
+        bgra: pixels,
+        is_preview: false,
+        pages: 1,
+        exif: None,
+    })
 }
 
 /// Header of a 32-bit BGRA DIB; negative `height` means top-down rows.

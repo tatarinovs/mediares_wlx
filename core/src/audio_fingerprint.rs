@@ -188,18 +188,24 @@ fn fast_fingerprint_audio_with(
                         p.backend = "symphonia";
                         p.mode = "fallback_seq";
                     }
+                    drop(decoder);
                     return analyze_sequential::<FastSequential>(path, cancelled);
                 }
                 Err(AudioError::Unsupported) => {}
                 Err(e) => return Err(e),
             }
         } else {
-            if let Some(p) = prof.as_deref_mut() {
-                p.backend = "symphonia";
-                p.mode = "short";
+            match analyze_source::<FastSequential>(&mut decoder, cancelled) {
+                Ok(res) => {
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.backend = "symphonia";
+                        p.mode = "short";
+                    }
+                    return Ok(res);
+                }
+                Err(AudioError::Unsupported) => {}
+                Err(e) => return Err(e),
             }
-            drop(decoder);
-            return analyze_sequential::<FastSequential>(path, cancelled);
         }
     }
     let mut reader = MfAudioReader::open(path).ok_or(AudioError::Unsupported)?;
@@ -606,7 +612,12 @@ fn analyze_source_seek(
         cancelled,
         false,
     )?;
-    if tail_frames == 0 || tail_frames >= max_tail_frames || tail_start < tail_target_sec - 15.0 {
+    let tail_end = tail_start + tail_frames as f64 / rate as f64;
+    if tail_frames == 0
+        || tail_frames >= max_tail_frames
+        || tail_start < tail_target_sec - 15.0
+        || tail_end + 0.25 < expected
+    {
         return Ok(SeekProbe::FallbackSequential);
     }
 
@@ -1320,6 +1331,25 @@ mod tests {
         assert_eq!(fp_clean, fp_padded);
         assert!(seq_clean.starts_with("80s_"), "{seq_clean}");
         assert_eq!(seq_clean, seq_padded);
+    }
+
+    #[test]
+    fn fast_fingerprint_rejects_long_file_truncated_near_end() {
+        let rate = 11_025u32;
+        let declared_sec = 80u32;
+        let actual_frames = rate * 70; // 10 s missing at the end, inside the 15 s tail probe window
+        let path = crate::test_util::pcm16_wav("long-trunc", rate, 1, actual_frames, |i| {
+            ((2.0 * PI * 440.0 * i as f32 / rate as f32).sin() * 12000.0) as i16
+        });
+        let mut bytes = std::fs::read(&path).unwrap();
+        let declared_data = rate * declared_sec * 2;
+        bytes[4..8].copy_from_slice(&(36 + declared_data).to_le_bytes());
+        bytes[40..44].copy_from_slice(&declared_data.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let res = fast_fingerprint_audio(&path, &|| false);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(res, Err(AudioError::Invalid)), "{res:?}");
     }
 
     #[test]

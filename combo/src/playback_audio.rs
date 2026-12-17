@@ -144,32 +144,28 @@ impl AudioPlayer {
     /// decoded or played (the previous track keeps playing then). The file decoded ahead that
     /// already follows on is taken over as it plays.
     pub fn open(&mut self, path: &Path) -> bool {
-        if let Some((ahead, track)) = self.pending.take() {
-            let playing = track.state.started.load(Ordering::Acquire);
-            if playing && crate::state::same_path(&ahead, path) {
+        if let Some((ahead, track)) = &self.pending {
+            if track.state.started.load(Ordering::Acquire)
+                && crate::state::same_path(ahead, path)
+            {
+                let (_, track) = self.pending.take().unwrap();
                 self.track = Some(track);
                 self.levels.paused.store(false, Ordering::Relaxed);
                 return true;
             }
-            // Not taken: the render thread must not go on with it.
-            track.state.stopped.store(true, Ordering::Relaxed);
-            self.next_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
         }
         let Some((track, chunks)) = start_track(path, true, 1.0) else {
             return false;
         };
         let (channels, rate) = track.format;
         let state = track.state.clone();
-        self.next_slot = Arc::new(Mutex::new(None));
+        let next_slot = Arc::new(Mutex::new(None));
 
         let source = TrackSource {
             levels: self.levels.clone(),
             state: state.clone(),
             chunks,
-            next: self.next_slot.clone(),
+            next: next_slot.clone(),
             channels: channels as usize,
             rate,
             buf: Vec::new(),
@@ -188,6 +184,15 @@ impl AudioPlayer {
             return false;
         }
 
+        if let Some((_, pending)) = self.pending.take() {
+            // Not taken: the render thread must not go on with it.
+            pending.state.stopped.store(true, Ordering::Relaxed);
+        }
+        self.next_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.next_slot = next_slot;
         self.track = Some(track);
         self.levels.paused.store(false, Ordering::Relaxed);
         true
@@ -488,6 +493,9 @@ impl Stream {
     /// gone.
     unsafe fn render(&self, source: &mut TrackSource) -> bool {
         WaitForSingleObject(self.event, 200);
+        if source.state.stopped.load(Ordering::Relaxed) {
+            return false;
+        }
         let Ok(padding) = self.client.GetCurrentPadding() else {
             return false;
         };
@@ -580,6 +588,9 @@ impl TrackSource {
 
     /// Decides whether the next frame comes from decoded data (true) or is silence.
     fn next_frame_has_data(&mut self) -> bool {
+        if self.levels.paused.load(Ordering::Relaxed) {
+            return false;
+        }
         let mut epoch = self.state.epoch.load(Ordering::Acquire);
         if self.buf_epoch != epoch {
             self.buf.clear();
@@ -598,6 +609,7 @@ impl TrackSource {
                         self.state.ended.store(true, Ordering::Relaxed);
                         return false;
                     }
+                    Ok(chunk) if chunk.samples.is_empty() => continue,
                     Ok(chunk) => {
                         self.buf = chunk.samples;
                         self.pos = 0;
@@ -611,7 +623,7 @@ impl TrackSource {
                 }
             }
         }
-        !self.levels.paused.load(Ordering::Relaxed) && !self.buf.is_empty()
+        !self.buf.is_empty()
     }
 
     /// The track ended: switches to the one decoded ahead, if there is one still wanted.
@@ -683,5 +695,100 @@ mod tests {
         assert!(!player.cancel_preload());
         assert!(!state.stopped.load(Ordering::Relaxed));
         assert!(player.pending.is_some());
+    }
+
+    #[test]
+    fn paused_track_does_not_consume_eof_or_switch_to_next() {
+        let levels = Arc::new(Levels {
+            paused: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+        });
+        let current_state = TrackState::new(true, 1.0);
+        let (tx, chunks) = mpsc::sync_channel(4);
+        tx.send(Chunk {
+            epoch: 0,
+            start: 0.0,
+            samples: Vec::new(),
+            end: true,
+        })
+        .unwrap();
+
+        let next_state = TrackState::new(false, 1.0);
+        let (_next_tx, next_chunks) = mpsc::sync_channel(1);
+        let next = Arc::new(Mutex::new(Some(NextTrack {
+            state: next_state.clone(),
+            chunks: next_chunks,
+        })));
+
+        let mut source = TrackSource {
+            levels: levels.clone(),
+            state: current_state.clone(),
+            chunks,
+            next: next.clone(),
+            channels: 2,
+            rate: 44100,
+            buf: Vec::new(),
+            pos: 0,
+            buf_epoch: 0,
+            buf_start: 0.0,
+            frames_played: 0,
+        };
+
+        let mut out = [1.0f32; 4];
+        source.fill(&mut out);
+        assert_eq!(out, [0.0; 4]);
+        assert!(!current_state.ended.load(Ordering::Relaxed));
+        assert!(!next_state.started.load(Ordering::Relaxed));
+        assert!(next.lock().unwrap().is_some());
+
+        // Unpausing consumes the pending EOF and switches cleanly.
+        levels.paused.store(false, Ordering::Relaxed);
+        source.fill(&mut out);
+        assert!(current_state.ended.load(Ordering::Relaxed));
+        assert!(next_state.started.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn empty_chunk_before_audio_does_not_insert_silence() {
+        let levels = Arc::new(Levels {
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+        });
+        let state = TrackState::new(true, 1.0);
+        let (tx, chunks) = mpsc::sync_channel(4);
+        tx.send(Chunk {
+            epoch: 0,
+            start: 0.0,
+            samples: Vec::new(),
+            end: false,
+        })
+        .unwrap();
+        tx.send(Chunk {
+            epoch: 0,
+            start: 0.0,
+            samples: vec![0.5, -0.5],
+            end: false,
+        })
+        .unwrap();
+
+        let mut source = TrackSource {
+            levels,
+            state,
+            chunks,
+            next: Arc::new(Mutex::new(None)),
+            channels: 2,
+            rate: 44100,
+            buf: Vec::new(),
+            pos: 0,
+            buf_epoch: 0,
+            buf_start: 0.0,
+            frames_played: 0,
+        };
+
+        let mut out = [0.0f32; 2];
+        source.fill(&mut out);
+        assert_eq!(out, [0.5, -0.5]);
     }
 }

@@ -296,7 +296,13 @@ pub unsafe fn copy_to_clipboard(owner: HWND, img: &DecodedImage, file: Option<&P
     let sequence = ok.then(|| GetClipboardSequenceNumber());
     let _ = CloseClipboard();
     if let Some(sequence) = sequence {
-        cleanup_exports(&temp_dir(), file, SystemTime::now(), Some(sequence));
+        let dir = temp_dir();
+        let file = file.map(Path::to_path_buf);
+        let _ = std::thread::Builder::new()
+            .name("mediares-clip-cleanup".into())
+            .spawn(move || {
+                cleanup_exports(&dir, file.as_deref(), SystemTime::now(), Some(sequence))
+            });
     }
     ok
 }

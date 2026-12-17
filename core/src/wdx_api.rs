@@ -1311,7 +1311,12 @@ macro_rules! export_content_plugin {
             dps: *mut $crate::tc_api::ContentDefaultParamStruct,
         ) {
             $crate::ffi::guard((), || unsafe {
-                if let Some(dps) = dps.as_ref() {
+                if !dps.is_null()
+                    && *(dps as *const i32)
+                        >= ::std::mem::size_of::<$crate::tc_api::ContentDefaultParamStruct>()
+                            as i32
+                {
+                    let dps = &*dps;
                     // Bound the C string even if a host omits its trailing NUL.
                     if dps.default_ini_name.contains(&0) {
                         if let Some(ini) = $crate::ffi::pstr_to_path(dps.default_ini_name.as_ptr())

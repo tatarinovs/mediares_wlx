@@ -168,15 +168,27 @@ fn save_flag(path: &Path, key: PCWSTR, value: bool) {
 /// created with the mark; one in another encoding (older versions, a hand edit) is converted
 /// once, read as UTF-8 if it is valid UTF-8 and in the ANSI code page otherwise.
 fn prepare_unicode(ini: &Path) {
-    let bytes = match std::fs::read(ini) {
-        Ok(bytes) => bytes,
+    use std::io::{Read, Seek, SeekFrom};
+
+    let bytes = match std::fs::File::open(ini) {
+        Ok(mut file) => {
+            let mut bom = [0u8; 2];
+            if file.read_exact(&mut bom).is_ok() && bom == [0xFF, 0xFE] {
+                return;
+            }
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return;
+            }
+            let mut bytes = Vec::new();
+            if file.read_to_end(&mut bytes).is_err() {
+                return;
+            }
+            bytes
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         // Unreadable now (locked...): left alone rather than risk its content.
         Err(_) => return,
     };
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return;
-    }
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let text = match std::str::from_utf8(body) {
         Ok(text) => text.to_owned(),
@@ -677,6 +689,17 @@ impl ViewerConfig {
             })
             .count()
             == 0
+    }
+}
+
+#[cfg(test)]
+impl FolderPlaylistVisibility {
+    pub(crate) fn test_audio() -> Self {
+        Self {
+            audio: true,
+            photo: false,
+            video: false,
+        }
     }
 }
 

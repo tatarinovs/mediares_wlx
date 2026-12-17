@@ -17,17 +17,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClassNameW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    PeekMessageW, PostMessageW, SetCursor, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, HMENU, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
-    SW_PARENTCLOSING, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TRACK_POPUP_MENU_FLAGS, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, SetCursor,
+    SetTimer, SetWindowTextW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_STYLE, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_SIZEALL, MSG, PM_NOREMOVE, PM_REMOVE, SW_PARENTCLOSING, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS,
+    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
+    WS_CHILD, WS_CLIPCHILDREN,
 };
 
 use mediares_core::tc_api::{
@@ -651,7 +650,9 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                     live.audio_tags = Some(a.tags.clone());
                 }
             }
-            let cleared = exif_dialog::show_info(dialog::modal_owner(hwnd), &path, live);
+            let cleared = access::suspend(hwnd, || {
+                exif_dialog::show_info(dialog::modal_owner(hwnd), &path, live)
+            });
             // The OSD shows camera fields read before; the state may be gone with the window.
             if let (true, Some(state)) = (cleared, get_live_state(hwnd)) {
                 if state.media.is_none() && state.file_path == path {
@@ -667,7 +668,9 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         }
         Command::ShowSettings => {
             let current = state.config.clone();
-            let new_config = settings_dialog::show(dialog::modal_owner(hwnd), &current);
+            let new_config = access::suspend(hwnd, || {
+                settings_dialog::show(dialog::modal_owner(hwnd), &current)
+            });
             if let (Some(config), Some(state)) = (new_config, get_live_state(hwnd)) {
                 state.apply_config(config);
                 refresh(state);
@@ -797,7 +800,9 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                         tr("The path is set in Settings (S)."),
                     )
                 };
-                file_actions::show_error(dialog::modal_owner(hwnd), &text);
+                access::suspend(hwnd, || {
+                    file_actions::show_error(dialog::modal_owner(hwnd), &text)
+                });
             }
         }
         Command::ShowInFolder => {
@@ -820,14 +825,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                     .as_ref()
                     .filter(|_| state.is_animated() || mediares_core::icons::handles(&path))
                     .cloned();
-                if let Some(target) = save_as::save_as(
-                    dialog::modal_owner(hwnd),
-                    &path,
-                    page,
-                    transform,
-                    auto_rotate,
-                    displayed_image.as_deref(),
-                ) {
+                if let Some(target) = access::suspend(hwnd, || {
+                    save_as::save_as(
+                        dialog::modal_owner(hwnd),
+                        &path,
+                        page,
+                        transform,
+                        auto_rotate,
+                        displayed_image.as_deref(),
+                    )
+                }) {
                     if let Some(state) = get_live_state(hwnd) {
                         state.show_toast(format!(
                             "{}: {}",
@@ -843,9 +850,9 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 .and_then(|a| a.cover_for_save())
             {
                 let path = state.file_path.clone();
-                if let Some(target) =
+                if let Some(target) = access::suspend(hwnd, || {
                     save_as::save_cover(dialog::modal_owner(hwnd), &path, bytes, &img)
-                {
+                }) {
                     if let Some(media) = get_live_state(hwnd).and_then(|s| s.media.as_mut()) {
                         media.show_status(format!(
                             "{}: {}",
@@ -970,9 +977,8 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 Command::MoveAudioQueueDown => Some(true),
                 _ => None,
             };
-            let selected = state.edit_audio_queue(index, direction);
-            refresh(state);
-            if let Some(selected) = selected {
+            if let Some(selected) = state.edit_audio_queue(index, direction) {
+                refresh(state);
                 state.folder_playlist.select_entry(selected);
             }
         }
@@ -1132,48 +1138,7 @@ unsafe fn select_video_audio_track(state: &mut ViewerState, id: i64) {
     }
 }
 
-struct PopupMenu(HMENU);
-
-impl PopupMenu {
-    unsafe fn new() -> Option<Self> {
-        CreatePopupMenu().ok().map(Self)
-    }
-
-    unsafe fn item(&self, id: u32, label: &str, checked: bool) {
-        let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(
-            self.0,
-            flags,
-            id as usize,
-            &HSTRING::from(label.replace('&', "&&")),
-        );
-    }
-
-    unsafe fn submenu(&self, label: &str, sub: Self) {
-        let label = HSTRING::from(label.replace('&', "&&"));
-        let handle = sub.0;
-        if AppendMenuW(self.0, MF_POPUP, handle.0 as usize, &label).is_ok() {
-            // DestroyMenu on the parent also destroys attached submenus.
-            std::mem::forget(sub);
-        }
-    }
-
-    unsafe fn separator(&self) {
-        let _ = AppendMenuW(self.0, MF_SEPARATOR, 0, PCWSTR::null());
-    }
-
-    unsafe fn track(self, owner: HWND, at: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
-        TrackPopupMenu(self.0, flags, at.x, at.y, Some(0), owner, None).0 as u32
-    }
-}
-
-impl Drop for PopupMenu {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
-}
+use crate::dialog::PopupMenu;
 
 unsafe fn show_audio_track_menu(hwnd: HWND) {
     let Some(state) = get_state(hwnd) else { return };
@@ -1199,7 +1164,7 @@ unsafe fn show_audio_track_menu(hwnd: HWND) {
         );
     }
     let (at, flags) = track_menu_position(anchor);
-    let id = menu.track(hwnd, at, flags);
+    let id = access::suspend(hwnd, || menu.track(hwnd, at, flags));
 
     if let Some(track) = id
         .checked_sub(AUDIO_TRACK_CMD_BASE)
@@ -1243,11 +1208,7 @@ unsafe fn subtitle_track_menu(tracks: &[SubtitleTrack], base: u32) -> Option<Pop
         tracks.iter().all(|track| !track.selected),
     );
     for (i, track) in tracks.iter().enumerate() {
-        menu.item(
-            base + 1 + i as u32,
-            &track.label.replace('&', "&&"),
-            track.selected,
-        );
+        menu.item(base + 1 + i as u32, &track.label, track.selected);
     }
     menu.separator();
     menu.item(
@@ -1294,7 +1255,7 @@ unsafe fn show_subtitle_track_menu(hwnd: HWND) {
     if let Some(fs) = state.overlay.as_mut() {
         fs.reveal_cursor(hwnd);
     }
-    let id = menu.track(hwnd, at, flags);
+    let id = access::suspend(hwnd, || menu.track(hwnd, at, flags));
     if id == Command::NextSubtitleTrack as u32 {
         if get_live_state(hwnd).is_some_and(|state| state.file_path == path) {
             execute(hwnd, Command::NextSubtitleTrack);
@@ -1476,11 +1437,13 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
             None => menu.separator(),
         }
     }
-    let id = menu.track(
-        hwnd,
-        screen,
-        TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-    );
+    let id = access::suspend(hwnd, || {
+        menu.track(
+            hwnd,
+            screen,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        )
+    });
 
     if subtitle_path.is_some_and(|path| {
         select_subtitle_from_menu(hwnd, &path, &subtitle_tracks, subtitle_cmd_base, id)
@@ -2431,6 +2394,12 @@ mod tests {
         // Player keys of video only don't act on audio either.
         let faster = Command::from_key(0xDD, false, false, true, false).expect("mapped");
         assert!(faster.available(true, true) && !faster.available(true, false));
+
+        // Home/End work on video and audio, not only images.
+        let home = Command::from_key(0x24, false, false, false, false).expect("mapped");
+        let end = Command::from_key(0x23, false, false, false, false).expect("mapped");
+        assert!(home.available(true, true) && home.available(true, false));
+        assert!(end.available(true, true) && end.available(true, false));
     }
 
     #[test]

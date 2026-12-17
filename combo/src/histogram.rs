@@ -16,11 +16,17 @@ const MARGIN: i32 = 12;
 
 pub struct Histogram {
     pub image_id: u64,
+    #[cfg(test)]
     pub r: [u32; 256],
+    #[cfg(test)]
     pub g: [u32; 256],
+    #[cfg(test)]
     pub b: [u32; 256],
+    #[cfg(test)]
     pub luma: [u32; 256],
+    #[cfg(test)]
     pub peak: u32,
+    chart: Vec<u8>,
 }
 
 impl Histogram {
@@ -50,15 +56,83 @@ impl Histogram {
                 .unwrap_or(1)
                 .max(1)
         };
+        let chart = render_chart(&r, &g, &b, &luma, peak);
         Self {
             image_id: img.id,
+            #[cfg(test)]
             r,
+            #[cfg(test)]
             g,
+            #[cfg(test)]
             b,
+            #[cfg(test)]
             luma,
+            #[cfg(test)]
             peak,
+            chart,
         }
     }
+}
+
+/// Pre-renders the 256x96 top-down BGRA chart bitmap once per image decode instead of every paint.
+fn render_chart(
+    r: &[u32; 256],
+    g: &[u32; 256],
+    b: &[u32; 256],
+    luma: &[u32; 256],
+    peak: u32,
+) -> Vec<u8> {
+    let mut bgra = vec![0x18u8; CHART_W * CHART_H * 4];
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    // Vertical quarter guide lines at 25%, 50%, 75%.
+    for gx in [64usize, 128, 192] {
+        for y in 0..CHART_H {
+            let i = (y * CHART_W + gx) * 4;
+            bgra[i] = 0x28;
+            bgra[i + 1] = 0x28;
+            bgra[i + 2] = 0x28;
+        }
+    }
+
+    let peak = f64::from(peak.max(1));
+    let bar_h = |count: u32| -> usize {
+        ((f64::from(count) / peak).min(1.0) * (CHART_H as f64 - 1.0)).round() as usize
+    };
+    let mut prev_luma_y: Option<usize> = None;
+    for x in 0..CHART_W {
+        let rh = bar_h(r[x]);
+        let gh = bar_h(g[x]);
+        let bh = bar_h(b[x]);
+        for dy in 0..rh.max(gh).max(bh) {
+            let y = CHART_H - 1 - dy;
+            let i = (y * CHART_W + x) * 4;
+            if dy < bh {
+                bgra[i] = bgra[i].saturating_add(0xA0);
+            }
+            if dy < gh {
+                bgra[i + 1] = bgra[i + 1].saturating_add(0xA0);
+            }
+            if dy < rh {
+                bgra[i + 2] = bgra[i + 2].saturating_add(0xA0);
+            }
+        }
+        let lh = bar_h(luma[x]);
+        let ly = CHART_H - 1 - lh;
+        let (y0, y1) = match prev_luma_y {
+            Some(py) => (py.min(ly), py.max(ly)),
+            None => (ly, ly),
+        };
+        for y in y0..=y1 {
+            let i = (y * CHART_W + x) * 4;
+            bgra[i] = 0xF0;
+            bgra[i + 1] = 0xF0;
+            bgra[i + 2] = 0xF0;
+        }
+        prev_luma_y = Some(ly);
+    }
+    bgra
 }
 
 pub unsafe fn draw(dc: HDC, hist: &Histogram, client: RECT, scale: f32, loading_visible: bool) {
@@ -104,58 +178,6 @@ pub unsafe fn draw(dc: HDC, hist: &Histogram, client: RECT, scale: f32, loading_
     SelectObject(dc, old_pen);
     let _ = DeleteObject(pen.into());
 
-    // Render 256x96 top-down BGRA chart buffer.
-    let mut bgra = vec![0x18u8; CHART_W * CHART_H * 4];
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-    // Vertical quarter guide lines at 25%, 50%, 75%.
-    for gx in [64usize, 128, 192] {
-        for y in 0..CHART_H {
-            let i = (y * CHART_W + gx) * 4;
-            bgra[i] = 0x28;
-            bgra[i + 1] = 0x28;
-            bgra[i + 2] = 0x28;
-        }
-    }
-
-    let peak = f64::from(hist.peak.max(1));
-    let bar_h = |count: u32| -> usize {
-        ((f64::from(count) / peak).min(1.0) * (CHART_H as f64 - 1.0)).round() as usize
-    };
-    let mut prev_luma_y: Option<usize> = None;
-    for x in 0..CHART_W {
-        let rh = bar_h(hist.r[x]);
-        let gh = bar_h(hist.g[x]);
-        let bh = bar_h(hist.b[x]);
-        for dy in 0..rh.max(gh).max(bh) {
-            let y = CHART_H - 1 - dy;
-            let i = (y * CHART_W + x) * 4;
-            if dy < bh {
-                bgra[i] = bgra[i].saturating_add(0xA0);
-            }
-            if dy < gh {
-                bgra[i + 1] = bgra[i + 1].saturating_add(0xA0);
-            }
-            if dy < rh {
-                bgra[i + 2] = bgra[i + 2].saturating_add(0xA0);
-            }
-        }
-        let lh = bar_h(hist.luma[x]);
-        let ly = CHART_H - 1 - lh;
-        let (y0, y1) = match prev_luma_y {
-            Some(py) => (py.min(ly), py.max(ly)),
-            None => (ly, ly),
-        };
-        for y in y0..=y1 {
-            let i = (y * CHART_W + x) * 4;
-            bgra[i] = 0xF0;
-            bgra[i + 1] = 0xF0;
-            bgra[i + 2] = 0xF0;
-        }
-        prev_luma_y = Some(ly);
-    }
-
     let dst_w = box_rect.right - box_rect.left - pad * 2;
     let dst_h = box_rect.bottom - box_rect.top - pad * 2;
     let bmi = gdi::bitmap_info(CHART_W as u32, -(CHART_H as i32));
@@ -170,7 +192,7 @@ pub unsafe fn draw(dc: HDC, hist: &Histogram, client: RECT, scale: f32, loading_
         0,
         CHART_W as i32,
         CHART_H as i32,
-        Some(bgra.as_ptr() as *const _),
+        Some(hist.chart.as_ptr() as *const _),
         &bmi,
         DIB_RGB_COLORS,
         SRCCOPY,

@@ -318,13 +318,6 @@ impl KeyframeIndex {
             });
         };
         let mut data = sample_bytes(&sample).unwrap_or_default();
-        if !codec.is_key_frame(&data) {
-            return Some(Frame {
-                time,
-                key: false,
-                data: None,
-            });
-        }
         let mut complete = true;
         while let Some(next) = next_sample(&self.reader) {
             if next.GetSampleTime().is_ok() {
@@ -337,6 +330,13 @@ impl KeyframeIndex {
                 break;
             }
             data.extend(sample_bytes(&next).unwrap_or_default());
+        }
+        if !codec.is_key_frame(&data) {
+            return Some(Frame {
+                time,
+                key: false,
+                data: None,
+            });
         }
         Some(Frame {
             time,

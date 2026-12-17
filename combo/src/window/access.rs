@@ -4,6 +4,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 #[derive(Default)]
 struct Active {
@@ -62,6 +63,47 @@ pub(super) unsafe fn run<R>(hwnd: HWND, fallback: R, work: impl FnOnce() -> R) -
         }
     }
     let _exit = Exit(hwnd);
+    work()
+}
+
+/// Temporarily releases exclusive viewer access across modal dialogs or popup menus so paints,
+/// timers, and Quick View `ListLoadNext` work normally while the modal loop runs.
+pub(super) unsafe fn suspend<R>(hwnd: HWND, work: impl FnOnce() -> R) -> R {
+    let key = hwnd.0 as isize;
+    let saved_ptr = crate::get_window_long_ptr(hwnd, GWLP_USERDATA);
+    let suspended = if saved_ptr != 0 {
+        ACTIVE.with_borrow_mut(|a| a.remove(&key))
+    } else {
+        None
+    };
+    struct Restore {
+        hwnd: HWND,
+        key: isize,
+        saved_ptr: isize,
+        active: Option<Active>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(mut active) = self.active.take() {
+                unsafe {
+                    if IsWindow(Some(self.hwnd)).as_bool()
+                        && crate::get_window_long_ptr(self.hwnd, GWLP_USERDATA) == self.saved_ptr
+                    {
+                        active.bounds = get_state(self.hwnd).and_then(|s| s.fullscreen);
+                        ACTIVE.with_borrow_mut(|a| {
+                            a.entry(self.key).or_insert(active);
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _restore = Restore {
+        hwnd,
+        key,
+        saved_ptr,
+        active: suspended,
+    };
     work()
 }
 
@@ -211,6 +253,40 @@ mod tests {
             assert!(
                 PeekMessageW(&mut message, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool()
             );
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn suspend_temporarily_allows_reentrant_access_while_live() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let state = Box::into_raw(Box::new(crate::state::ViewerState::test_stub(
+                std::path::PathBuf::from("a.png"),
+            )));
+            crate::set_window_long_ptr(hwnd, GWLP_USERDATA, state as isize);
+            run(hwnd, (), || {
+                assert_eq!(run(hwnd, 99, || 1), 99);
+                let inner = suspend(hwnd, || run(hwnd, 99, || 42));
+                assert_eq!(inner, 42);
+                assert_eq!(run(hwnd, 99, || 1), 99);
+            });
+            crate::set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(state));
             DestroyWindow(hwnd).unwrap();
         }
     }

@@ -9,7 +9,6 @@ use mediares_core::image::{DynamicImage, RgbaImage};
 use mediares_core::video_frame::FrameGrabber;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, DIB_RGB_COLORS,
     DT_BOTTOM, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -136,7 +135,7 @@ fn frames(
     let fit = (CELL_WIDTH, CELL_WIDTH);
     let shot = |frame: RgbaImage, time| (to_bgra(DynamicImage::ImageRgba8(frame), 0, false), time);
     if let Some(grabber) = FrameGrabber::open(video) {
-        return times
+        let frames: Option<Vec<Option<Shot>>> = times
             .iter()
             .map(|&t| {
                 if cancelled() {
@@ -144,7 +143,11 @@ fn frames(
                 }
                 Some(grabber.frame_at(t, Some(fit)).map(|(f, t)| shot(f, t)))
             })
-            .collect::<Option<Vec<_>>>();
+            .collect();
+        let frames = frames?;
+        if frames.iter().any(Option::is_some) {
+            return Some(frames);
+        }
     }
     if !crate::playback_mpv::available() || duration <= 0.0 {
         return None;
@@ -163,112 +166,71 @@ unsafe fn compose(video: &Path, info: &SheetInfo, frames: &[Option<Shot>]) -> Op
     let first = &frames.iter().flatten().next()?.0;
     let (fw, fh) = (first.width, first.height);
     let (columns, rows) = (info.columns as i32, info.rows as i32);
-    let cell = (CELL_WIDTH as i32, (CELL_WIDTH * fh / fw.max(1)) as i32);
+    let cell = (CELL_WIDTH as i32, ((CELL_WIDTH * fh / fw.max(1)) as i32).max(1));
     let width = 2 * MARGIN + columns * cell.0 + (columns - 1) * GAP;
     let height = HEADER + MARGIN + rows * cell.1 + (rows - 1) * GAP;
     if !mediares_core::image_decode::valid_dimensions(width as u32, height as u32) {
         return None;
     }
 
-    let dc = CreateCompatibleDC(None);
-    if dc.is_invalid() {
-        return None;
-    }
-    let bmi = gdi::bitmap_info(width as u32, -height);
-    let mut bits = std::ptr::null_mut();
-    let Ok(bitmap) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-        let _ = DeleteDC(dc);
-        return None;
-    };
-    if bits.is_null() {
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
-        return None;
-    }
-    let old = SelectObject(dc, bitmap.into());
-    gdi::fill(dc, gdi::rect(width, height), BACKGROUND);
+    gdi::render_to_dib(width as u32, height as u32, |dc| {
+        gdi::fill(dc, gdi::rect(width, height), BACKGROUND);
 
-    let title_font = gdi::create_font("Segoe UI", -20, true);
-    let font = gdi::create_font("Segoe UI", -14, false);
-    let label_font = gdi::create_font("Segoe UI", -15, true);
-    let name = video.file_name().unwrap_or_default().to_string_lossy();
-    let line = |top: i32, bottom: i32| RECT {
-        left: MARGIN,
-        top,
-        right: width - MARGIN,
-        bottom,
-    };
-    let flags = DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-    gdi::text(dc, line(10, 36), &name, Some(title_font.0), TEXT, flags);
-    gdi::text(
-        dc,
-        line(38, HEADER),
-        &info.details,
-        Some(font.0),
-        MUTED,
-        flags,
-    );
+        let title_font = gdi::create_font("Segoe UI", -20, true);
+        let font = gdi::create_font("Segoe UI", -14, false);
+        let label_font = gdi::create_font("Segoe UI", -15, true);
+        let name = video.file_name().unwrap_or_default().to_string_lossy();
+        let line = |top: i32, bottom: i32| RECT {
+            left: MARGIN,
+            top,
+            right: width - MARGIN,
+            bottom,
+        };
+        let flags = DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        gdi::text(dc, line(10, 36), &name, Some(title_font.0), TEXT, flags);
+        gdi::text(
+            dc,
+            line(38, HEADER),
+            &info.details,
+            Some(font.0),
+            MUTED,
+            flags,
+        );
 
-    for (i, shot) in frames.iter().enumerate() {
-        let (col, row) = (i as i32 % columns, i as i32 / columns);
-        let x = MARGIN + col * (cell.0 + GAP);
-        let y = HEADER + row * (cell.1 + GAP);
-        let Some((frame, time)) = shot else {
-            continue;
-        };
-        // Frames all have the video's shape: each fills its cell, small videos enlarged. Not
-        // smoothed: that is Direct2D's, kept for the viewer's thread.
-        let cell_rect = RECT {
-            left: x,
-            top: y,
-            right: x + cell.0,
-            bottom: y + cell.1,
-        };
-        draw_fitted(dc, frame, cell_rect, false);
-        // The time, bottom right, with a shadow.
-        let label = format_time(*time);
-        let at = RECT {
-            right: cell_rect.right - 6,
-            bottom: cell_rect.bottom - 4,
-            ..cell_rect
-        };
-        let shadow = RECT {
-            left: at.left + 1,
-            top: at.top + 1,
-            right: at.right + 1,
-            bottom: at.bottom + 1,
-        };
-        let flags = DT_RIGHT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX;
-        gdi::text(dc, shadow, &label, Some(label_font.0), 0, flags);
-        gdi::text(dc, at, &label, Some(label_font.0), TEXT, flags);
-    }
-
-    let len = width as usize * height as usize * 4;
-    let mut pixels = Vec::new();
-    if windows::Win32::Graphics::Gdi::GdiFlush().as_bool() && pixels.try_reserve_exact(len).is_ok()
-    {
-        pixels.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), len));
-    }
-    SelectObject(dc, old);
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(dc);
-    if pixels.is_empty() {
-        return None;
-    }
-    pixels
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .for_each(|px| px[3] = 255);
-    Some(DecodedImage {
-        id: DecodedImage::next_id(),
-        width: width as u32,
-        height: height as u32,
-        full: (width as u32, height as u32),
-        bgra: pixels,
-        is_preview: false,
-        pages: 1,
-        exif: None,
+        for (i, shot) in frames.iter().enumerate() {
+            let (col, row) = (i as i32 % columns, i as i32 / columns);
+            let x = MARGIN + col * (cell.0 + GAP);
+            let y = HEADER + row * (cell.1 + GAP);
+            let Some((frame, time)) = shot else {
+                continue;
+            };
+            // Frames all have the video's shape: each fills its cell, small videos enlarged. Not
+            // smoothed: that is Direct2D's, kept for the viewer's thread.
+            let cell_rect = RECT {
+                left: x,
+                top: y,
+                right: x + cell.0,
+                bottom: y + cell.1,
+            };
+            draw_fitted(dc, frame, cell_rect, false);
+            // The time, bottom right, with a shadow.
+            let label = format_time(*time);
+            let at = RECT {
+                right: cell_rect.right - 6,
+                bottom: cell_rect.bottom - 4,
+                ..cell_rect
+            };
+            let shadow = RECT {
+                left: at.left + 1,
+                top: at.top + 1,
+                right: at.right + 1,
+                bottom: at.bottom + 1,
+            };
+            let flags = DT_RIGHT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX;
+            gdi::text(dc, shadow, &label, Some(label_font.0), 0, flags);
+            gdi::text(dc, at, &label, Some(label_font.0), TEXT, flags);
+        }
+        true
     })
 }
 

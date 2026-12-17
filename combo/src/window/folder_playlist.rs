@@ -120,6 +120,8 @@ struct Appearance {
     thumb: gdi::Brush,
     font: gdi::Font,
     current_row: Option<usize>,
+    last_top: i32,
+    last_count: usize,
     resize_anchor: Option<i32>,
     scroll_anchor: Option<i32>,
     wheel_rest: i32,
@@ -147,6 +149,8 @@ impl Appearance {
             thumb: gdi::solid_brush(blend(38)),
             font: gdi::create_font("Segoe UI", -layout.px(14), false),
             current_row: None,
+            last_top: -1,
+            last_count: usize::MAX,
             resize_anchor: None,
             scroll_anchor: None,
             wheel_rest: 0,
@@ -196,7 +200,7 @@ impl Appearance {
                 bottom: top + h as i32,
             };
             if let Some(Some(image)) = self.previews.get(&row) {
-                crate::image_view::draw_fitted(dc, image, preview, true);
+                crate::image_view::draw_fitted(dc, image, preview, false);
             } else {
                 gdi::fill(dc, preview, self.current);
             }
@@ -1078,82 +1082,94 @@ unsafe extern "system" fn list_proc(
     id: usize,
     viewer: usize,
 ) -> LRESULT {
-    let viewer = HWND(viewer as *mut _);
-    match (msg, wp.0) {
-        (WM_KEYDOWN, key @ (0x2E | 0x26 | 0x28)) if key == 0x2E || super::ctrl_down() => {
-            use super::Command::*;
-            let cmd = match key {
-                0x26 => MoveAudioQueueUp,
-                0x28 => MoveAudioQueueDown,
-                _ => RemoveFromAudioQueue,
-            };
-            let _ = PostMessageW(
-                Some(viewer),
-                super::WM_OVERLAY_COMMAND,
-                WPARAM(cmd as usize),
-                LPARAM(0),
-            );
-            return LRESULT(0);
-        }
-        (WM_KEYDOWN, 0x0D) => {
-            if lp.0 & (1 << 30) == 0 {
+    mediares_core::ffi::guard(LRESULT(0), || unsafe {
+        let viewer = HWND(viewer as *mut _);
+        match (msg, wp.0) {
+            (WM_KEYDOWN, key @ (0x2E | 0x26 | 0x28)) if key == 0x2E || super::ctrl_down() => {
+                use super::Command::*;
+                let cmd = match key {
+                    0x26 => MoveAudioQueueUp,
+                    0x28 => MoveAudioQueueDown,
+                    _ => RemoveFromAudioQueue,
+                };
                 let _ = PostMessageW(
                     Some(viewer),
-                    WM_COMMAND,
-                    WPARAM((LBN_DBLCLK as usize) << 16),
-                    LPARAM(hwnd.0 as isize),
+                    super::WM_OVERLAY_COMMAND,
+                    WPARAM(cmd as usize),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            (WM_KEYDOWN, 0x0D) => {
+                if lp.0 & (1 << 30) == 0 {
+                    let _ = PostMessageW(
+                        Some(viewer),
+                        WM_COMMAND,
+                        WPARAM((LBN_DBLCLK as usize) << 16),
+                        LPARAM(hwnd.0 as isize),
+                    );
+                }
+                return LRESULT(0);
+            }
+            (WM_KEYDOWN, 0x1B) => {
+                let _ = SetFocus(Some(viewer));
+                let _ = PostMessageW(Some(viewer), msg, wp, lp);
+                return LRESULT(0);
+            }
+            (WM_KEYDOWN, key @ (0x09 | 0x4C))
+                if (key == 0x09 && !super::ctrl_down())
+                    || (key == 0x4C && super::ctrl_down() && !super::shift_down()) =>
+            {
+                let _ = PostMessageW(
+                    Some(viewer),
+                    super::navigation_keys::WM_PLAYLIST_KEY,
+                    wp,
+                    lp,
+                );
+                return LRESULT(0);
+            }
+            (WM_PAINT, _) => {
+                let result = DefSubclassProc(hwnd, msg, wp, lp);
+                if let Ok(host) = GetParent(hwnd) {
+                    if let Some(style) = appearance(host) {
+                        let top = SendMessageW(hwnd, LB_GETTOPINDEX, None, None).0 as i32;
+                        let count = style.names.len();
+                        if top != style.last_top || count != style.last_count {
+                            style.last_top = top;
+                            style.last_count = count;
+                            let _ = InvalidateRect(Some(host), None, false);
+                        }
+                        if style.layout.photos() {
+                            let _ = PostMessageW(
+                                Some(viewer),
+                                WM_FOLDER_PREVIEWS,
+                                WPARAM(hwnd.0 as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                return result;
+            }
+            (WM_MOUSEWHEEL, _) => {
+                scroll_wheel(hwnd, wp);
+                return LRESULT(0);
+            }
+            (WM_MOUSEMOVE, _) => {
+                let _ = PostMessageW(
+                    Some(viewer),
+                    WM_FOLDER_MOUSEMOVE,
+                    WPARAM(hwnd.0 as usize),
+                    LPARAM(0),
                 );
             }
-            return LRESULT(0);
-        }
-        (WM_KEYDOWN, 0x1B) => {
-            let _ = SetFocus(Some(viewer));
-            let _ = PostMessageW(Some(viewer), msg, wp, lp);
-            return LRESULT(0);
-        }
-        (WM_KEYDOWN, key @ (0x09 | 0x4C))
-            if (key == 0x09 && !super::ctrl_down())
-                || (key == 0x4C && super::ctrl_down() && !super::shift_down()) =>
-        {
-            let _ = PostMessageW(
-                Some(viewer),
-                super::navigation_keys::WM_PLAYLIST_KEY,
-                wp,
-                lp,
-            );
-            return LRESULT(0);
-        }
-        (WM_PAINT, _) => {
-            let result = DefSubclassProc(hwnd, msg, wp, lp);
-            if let Ok(host) = GetParent(hwnd) {
-                let _ = InvalidateRect(Some(host), None, false);
+            (WM_NCDESTROY, _) => {
+                let _ = RemoveWindowSubclass(hwnd, Some(list_proc), id);
             }
-            let _ = PostMessageW(
-                Some(viewer),
-                WM_FOLDER_PREVIEWS,
-                WPARAM(hwnd.0 as usize),
-                LPARAM(0),
-            );
-            return result;
+            _ => {}
         }
-        (WM_MOUSEWHEEL, _) => {
-            scroll_wheel(hwnd, wp);
-            return LRESULT(0);
-        }
-        (WM_MOUSEMOVE, _) => {
-            let _ = PostMessageW(
-                Some(viewer),
-                WM_FOLDER_MOUSEMOVE,
-                WPARAM(hwnd.0 as usize),
-                LPARAM(0),
-            );
-        }
-        (WM_NCDESTROY, _) => {
-            let _ = RemoveWindowSubclass(hwnd, Some(list_proc), id);
-        }
-        _ => {}
-    }
-    DefSubclassProc(hwnd, msg, wp, lp)
+        DefSubclassProc(hwnd, msg, wp, lp)
+    })
 }
 
 #[cfg(test)]

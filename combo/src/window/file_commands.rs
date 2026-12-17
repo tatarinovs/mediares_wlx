@@ -20,7 +20,7 @@ pub(crate) unsafe fn delete_current(hwnd: HWND) {
         return;
     }
     let owner = dialog::modal_owner(hwnd);
-    if confirm && !file_actions::confirm_delete(owner, &path) {
+    if confirm && !access::suspend(hwnd, || file_actions::confirm_delete(owner, &path)) {
         return;
     }
     let Some(state) = get_live_state(hwnd) else {
@@ -28,7 +28,7 @@ pub(crate) unsafe fn delete_current(hwnd: HWND) {
     };
     // A player keeps its file open: close it first.
     let had_player = state.media.take().is_some();
-    let deleted = file_actions::recycle(owner, &path);
+    let deleted = access::suspend(hwnd, || file_actions::recycle(owner, &path));
     let Some(state) = get_live_state(hwnd) else {
         return;
     };
@@ -61,21 +61,27 @@ pub(crate) unsafe fn save_rotation(hwnd: HWND) {
     let owner = dialog::modal_owner(hwnd);
     let path = state.file_path.clone();
     if state.transform.flip_h {
-        file_actions::show_error(
-            owner,
-            tr("Lossless save supports rotation only.\nUse Save as (Ctrl+S) for a flipped photo."),
-        );
+        access::suspend(hwnd, || {
+            file_actions::show_error(
+                owner,
+                tr("Lossless save supports rotation only.\nUse Save as (Ctrl+S) for a flipped photo."),
+            );
+        });
         return;
     }
     if state.transform.quarter_turns == 0 {
-        file_actions::show_error(owner, tr("Turn the photo with L / R first."));
+        access::suspend(hwnd, || {
+            file_actions::show_error(owner, tr("Turn the photo with L / R first."));
+        });
         return;
     }
     if !is_jpeg(&path) {
-        file_actions::show_error(
-            owner,
-            tr("Lossless rotation can be written to JPEG only.\nFor other formats use Save as (Ctrl+S)."),
-        );
+        access::suspend(hwnd, || {
+            file_actions::show_error(
+                owner,
+                tr("Lossless rotation can be written to JPEG only.\nFor other formats use Save as (Ctrl+S)."),
+            );
+        });
         return;
     }
     // With auto-rotation off the screen shows the stored pixels, so the turn counts from them.
@@ -87,27 +93,36 @@ pub(crate) unsafe fn save_rotation(hwnd: HWND) {
     };
     let orientation = mediares_core::orientation::turned(current, state.transform.quarter_turns);
     if let Err(e) = mediares_core::orientation::set_jpeg_orientation(&path, orientation) {
-        file_actions::show_error(
-            owner,
-            &format!(
-                "{}:\n{}\n\n{}",
-                tr("Could not save the rotation"),
-                path.display(),
-                e
-            ),
-        );
+        access::suspend(hwnd, || {
+            file_actions::show_error(
+                owner,
+                &format!(
+                    "{}:\n{}\n\n{}",
+                    tr("Could not save the rotation"),
+                    path.display(),
+                    e
+                ),
+            );
+        });
         return;
     }
+    crate::image_cache::invalidate_path(&path);
+    mediares_core::cache::invalidate_image(&path);
+    let Some(state) = get_live_state(hwnd) else {
+        return;
+    };
     if auto_rotate {
         // The file now shows upright by itself; the turned picture stays until it is re-read.
         state.reload();
         state.show_toast(tr("Rotation saved"));
         refresh(state);
     } else {
-        file_actions::show_error(
-            owner,
-            tr("Rotation saved. Auto-rotation by EXIF is off in Settings, so the photo is shown here without it."),
-        );
+        access::suspend(hwnd, || {
+            file_actions::show_error(
+                owner,
+                tr("Rotation saved. Auto-rotation by EXIF is off in Settings, so the photo is shown here without it."),
+            );
+        });
     }
 }
 
@@ -130,10 +145,12 @@ pub(crate) unsafe fn set_wallpaper(hwnd: HWND) {
         snapshot::save_png(&img, &target).then_some(target)
     };
     if !source.is_some_and(|s| file_actions::set_wallpaper(&s)) {
-        file_actions::show_error(
-            dialog::modal_owner(hwnd),
-            tr("Could not set the desktop background."),
-        );
+        access::suspend(hwnd, || {
+            file_actions::show_error(
+                dialog::modal_owner(hwnd),
+                tr("Could not set the desktop background."),
+            );
+        });
     }
 }
 
@@ -164,12 +181,14 @@ pub(crate) unsafe fn print(hwnd: HWND, printer: Option<&str>, margins: Option<RE
         },
         transform: state.transform,
     });
-    crate::print::print(
-        dialog::modal_owner(hwnd),
-        picture,
-        source,
-        &name,
-        printer,
-        margins,
-    )
+    access::suspend(hwnd, || {
+        crate::print::print(
+            dialog::modal_owner(hwnd),
+            picture,
+            source,
+            &name,
+            printer,
+            margins,
+        )
+    })
 }

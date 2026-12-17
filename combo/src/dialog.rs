@@ -4,7 +4,7 @@
 //! them to the DPI of the window they go into.
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, COLOR_BTNFACE, HBRUSH, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
@@ -13,12 +13,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetAncestor, GetDlgItem, GetMessageW,
-    GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW,
-    IsWindow, PostQuitMessage, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GA_ROOT, GW_OWNER, HMENU, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_KEYDOWN, WM_SETFONT, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetAncestor, GetDlgItem, GetMessageW, GetWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsChild, IsDialogMessageW, IsWindow, PostQuitMessage, SendMessageW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GA_ROOT, GW_OWNER, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SW_SHOW, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_KEYDOWN,
+    WM_SETFONT, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::gdi::{self, Font};
@@ -250,4 +252,47 @@ pub unsafe fn combo_add(window: HWND, text: &str) {
         None,
         Some(LPARAM(text.as_ptr() as isize)),
     );
+}
+
+pub struct PopupMenu(HMENU);
+
+impl PopupMenu {
+    pub unsafe fn new() -> Option<Self> {
+        CreatePopupMenu().ok().map(Self)
+    }
+
+    pub unsafe fn item(&self, id: u32, label: &str, checked: bool) {
+        let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(
+            self.0,
+            flags,
+            id as usize,
+            &HSTRING::from(label.replace('&', "&&")),
+        );
+    }
+
+    pub unsafe fn submenu(&self, label: &str, sub: Self) {
+        let label = HSTRING::from(label.replace('&', "&&"));
+        let handle = sub.0;
+        if AppendMenuW(self.0, MF_POPUP, handle.0 as usize, &label).is_ok() {
+            // DestroyMenu on the parent also destroys attached submenus.
+            std::mem::forget(sub);
+        }
+    }
+
+    pub unsafe fn separator(&self) {
+        let _ = AppendMenuW(self.0, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
+    pub unsafe fn track(self, owner: HWND, at: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
+        TrackPopupMenu(self.0, flags, at.x, at.y, Some(0), owner, None).0 as u32
+    }
+}
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
 }

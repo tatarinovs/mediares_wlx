@@ -158,6 +158,10 @@ thread_local! {
 }
 
 impl FileKey {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn for_path(path: &Path) -> Option<Self> {
         let scoped = SCOPED_KEY.with_borrow(|k| k.as_ref().filter(|k| k.path == path).cloned());
         scoped.or_else(|| Self::stat(path))
@@ -352,7 +356,7 @@ impl<V: Clone> FileCache<V> {
                 return Some(value);
             }
         }
-        let value = compute(path)?;
+        let value = with_known_file_key(Some(key.clone()), || compute(path))?;
         // An editor may have saved the file while a decoder was reading it. Do not attach
         // the result to either version; the next call must read the file again.
         let verified = VERIFIED_KEY.with_borrow_mut(|v| v.take());
@@ -407,6 +411,15 @@ impl<V: Clone> FileCache<V> {
         let mut lru = self.lock();
         lru.map.clear();
         lru.bytes = 0;
+    }
+
+    fn remove_path(&self, path: &Path) {
+        let mut lru = self.lock();
+        let before = lru.map.len();
+        lru.map.retain(|k, _| k.path != path);
+        if lru.map.len() != before {
+            lru.bytes = lru.map.values().map(|(_, _, bytes)| bytes).sum();
+        }
     }
 }
 
@@ -612,6 +625,10 @@ impl<T: crate::disk_cache::DiskValue> MetaCache<T> {
 
     fn clear(&self) {
         self.0.clear();
+    }
+
+    fn remove_path(&self, path: &Path) {
+        self.0.remove_path(path);
     }
 }
 
@@ -821,6 +838,17 @@ pub fn is_video_tags_cached(path: &Path) -> bool {
 
 pub(crate) fn cached_video_tags(path: &Path) -> Option<Arc<crate::video_tags::VideoTags>> {
     video_tags_cache().0.peek(path).map(|(tags, _)| tags)
+}
+
+/// Drops cached image metadata and analysis for `path` (e.g. after editing EXIF in place).
+pub fn invalidate_image(path: &Path) {
+    get_cache().0.remove_path(path);
+    exif_cache().remove_path(path);
+    image_extra_cache().remove_path(path);
+    tiff_pages_cache().remove_path(path);
+    image_size_cache().remove_path(path);
+    pixel_format_cache().remove_path(path);
+    sharpness_cache().remove_path(path);
 }
 
 /// Empties every cache (the plugin is being unloaded).

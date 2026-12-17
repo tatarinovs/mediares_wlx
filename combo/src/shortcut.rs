@@ -52,8 +52,18 @@ impl MediaEntry {
 
     pub fn resolve_allowed_content(
         path: PathBuf,
+        allowed: impl FnMut(&Path) -> bool,
+        probe_extensionless: bool,
+    ) -> Option<Self> {
+        let mut resolver = LinkResolver::default();
+        Self::resolve_allowed_content_with(path, allowed, probe_extensionless, &mut resolver)
+    }
+
+    pub fn resolve_allowed_content_with(
+        path: PathBuf,
         mut allowed: impl FnMut(&Path) -> bool,
         probe_extensionless: bool,
+        resolver: &mut LinkResolver,
     ) -> Option<Self> {
         if !allowed(&path) {
             return None;
@@ -71,7 +81,7 @@ impl MediaEntry {
                 shortcut: None,
             });
         }
-        let target = read_link(&path)?;
+        let target = resolver.read(&path)?;
         if !allowed(&target) {
             return None;
         }
@@ -154,21 +164,49 @@ impl Drop for StaComScope {
     }
 }
 
-/// Read a shell link's filesystem target without invoking its command or arguments.
-fn read_link(path: &Path) -> Option<PathBuf> {
-    let _com = StaComScope::new();
-    let mut buf = vec![0u16; 32768];
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
-        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+/// Reusable STA COM session, `IShellLinkW` / `IPersistFile`, and path buffer for batch `.lnk`
+/// resolution. Lazy-initialized on the first shortcut so scans without shortcuts pay nothing.
+#[derive(Default)]
+pub struct LinkResolver {
+    // Declared before `com` so COM interfaces drop before `CoUninitialize`.
+    link: Option<(IShellLinkW, IPersistFile)>,
+    com: Option<StaComScope>,
+    buf: Vec<u16>,
+    failed: bool,
+}
+
+impl LinkResolver {
+    /// Reads a shell link's filesystem target without invoking its command or arguments.
+    fn read(&mut self, path: &Path) -> Option<PathBuf> {
+        if self.failed {
+            return None;
+        }
+        if self.link.is_none() {
+            let com = StaComScope::new();
+            let pair = unsafe {
+                CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                    .ok()
+                    .and_then(|link| link.cast::<IPersistFile>().ok().map(|file| (link, file)))
+            };
+            let Some(pair) = pair else {
+                self.failed = true;
+                return None;
+            };
+            self.com = Some(com);
+            self.link = Some(pair);
+            self.buf.resize(32768, 0);
+        }
+        let (link, file) = self.link.as_ref()?;
+        unsafe {
+            file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+            link.GetPath(&mut self.buf, std::ptr::null_mut(), 0).ok()?;
+        }
+        let len = self.buf.iter().position(|&c| c == 0)?;
+        if len == 0 {
+            return None;
+        }
+        Some(path.parent()?.join(OsString::from_wide(&self.buf[..len])))
     }
-    let len = buf.iter().position(|&c| c == 0)?;
-    if len == 0 {
-        return None;
-    }
-    Some(path.parent()?.join(OsString::from_wide(&buf[..len])))
 }
 
 #[cfg(test)]
