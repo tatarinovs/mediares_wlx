@@ -166,6 +166,8 @@ impl Player {
             } else {
                 Some((VideoMeta::default(), false))
             }
+        } else if path.extension().is_none() {
+            None
         } else {
             // Cached properties do not prove that MF can open the source now.
             probe_video_source(path)
@@ -500,8 +502,11 @@ impl VideoView {
         let (mut info, mut write_sharing) = Player::probe_meta(path)?;
         let surface = Surface::new(viewer, true)?;
         let player = Player::new(surface.0, viewer)?;
-        if matches!(player, Player::Mf(_)) && playback_mpv::available() {
-            (info, write_sharing) = probe_video_source(path)?;
+        if matches!(player, Player::Mf(_)) {
+            path.extension()?;
+            if playback_mpv::available() {
+                (info, write_sharing) = probe_video_source(path)?;
+            }
         }
         transport_bar::restore_audio_level(&*player);
         let deferred = defer_initial_video && matches!(player, Player::Mpv(_));
@@ -565,11 +570,16 @@ impl VideoView {
         let Some(player) = Player::new(surface.0, self.viewer) else {
             return false;
         };
-        if matches!(player, Player::Mf(_)) && playback_mpv::available() {
-            let Some(source) = probe_video_source(path) else {
+        if matches!(player, Player::Mf(_)) {
+            if path.extension().is_none() {
                 return false;
-            };
-            (info, write_sharing) = source;
+            }
+            if playback_mpv::available() {
+                let Some(source) = probe_video_source(path) else {
+                    return false;
+                };
+                (info, write_sharing) = source;
+            }
         }
         self.remember_position();
         self.loupe_end();

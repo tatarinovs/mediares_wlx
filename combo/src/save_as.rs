@@ -16,7 +16,7 @@ use mediares_core::image::codecs::png::PngEncoder;
 use mediares_core::image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 use mediares_core::image_decode::decode_oriented;
 use mediares_core::jpeg::with_exif;
-use mediares_core::probe::{probe_file, MediaType};
+use mediares_core::probe::{probe_file_or_content, MediaType};
 use mediares_core::raw_preview::extract_raw_preview;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
@@ -141,7 +141,7 @@ fn write_to(
     transform: ViewTransform,
     auto_rotate: bool,
 ) -> io::Result<()> {
-    let kind = probe_file(source);
+    let kind = probe_file_or_content(source);
     if transform.is_identity() {
         if kind == MediaType::StandardImage && copy_matching(source, format, out)? {
             return Ok(());

@@ -154,7 +154,7 @@ pub(crate) unsafe fn print(hwnd: HWND, printer: Option<&str>, margins: Option<RE
         .unwrap_or_default();
     let source = (picture.pages > 1 && state.media.is_none()).then(|| crate::print::Source {
         path: state.file_path.clone(),
-        kind: mediares_core::probe::probe_file(&state.file_path),
+        kind: state.current_kind(),
         options: crate::image_cache::DecodeOptions {
             auto_rotate: state.config.auto_rotate_exif,
             background: state.config.photo_background,

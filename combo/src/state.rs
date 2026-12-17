@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mediares_core::image_decode::{header_looks_decodable, may_have_pages};
-use mediares_core::probe::{probe_file, MediaGroup, MediaType};
+use mediares_core::probe::{probe_file, probe_file_or_content, MediaGroup, MediaType};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -149,11 +149,11 @@ enum Prepared {
 }
 
 impl ViewerState {
-    /// Loads `path` into the viewer window `hwnd`; `None` if it cannot be displayed.
+    /// Loads `entry` into the viewer window `hwnd`; `None` if it cannot be displayed.
     pub fn new(
         hwnd: HWND,
         lister: HWND,
-        path: &Path,
+        entry: MediaEntry,
         config: ViewerConfig,
         start_fullscreen: bool,
         standalone: bool,
@@ -212,7 +212,7 @@ impl ViewerState {
             osd_font: None,
             _cache_hold: image_cache::ViewerHold::new(),
         };
-        let opened = state.set_file(path);
+        let opened = state.set_entry(entry);
         state.defer_initial_video = false;
         opened.then_some(state)
     }
@@ -220,12 +220,21 @@ impl ViewerState {
     /// Switches to `path`, resetting the view. Returns whether it could be displayed. An M3U
     /// playlist replaces the file list with its entries and shows the first one.
     pub fn set_file(&mut self, path: &Path) -> bool {
-        let Some(entry) = MediaEntry::resolve(path.to_path_buf()) else {
+        let Some(entry) = MediaEntry::resolve_viewer(path.to_path_buf()) else {
             return false;
         };
+        self.set_entry(entry)
+    }
+
+    fn set_entry(&mut self, entry: MediaEntry) -> bool {
+        if entry.kind == MediaType::Unsupported {
+            return false;
+        }
         if entry.kind == MediaType::Playlist {
             return self.open_playlist(entry);
         }
+        let path = entry.source().to_path_buf();
+        let probe_extensionless = path.extension().is_none();
         self.dir_revision = self.dir_revision.wrapping_add(1);
         self.playlist_scan = None;
         if self.playlist.take().is_some() {
@@ -234,7 +243,7 @@ impl ViewerState {
         match self
             .dir_files
             .iter()
-            .position(|e| same_path(e.source(), path))
+            .position(|e| same_path(e.source(), &path))
         {
             Some(pos) => {
                 self.dir_files[pos] = entry;
@@ -248,8 +257,12 @@ impl ViewerState {
                 // new file too, so it is not started over (one full listing per keypress on a
                 // slow share otherwise).
                 let skip = self.config.skip_raw_twins;
-                if !self.scan.as_ref().is_some_and(|s| s.covers(path, skip)) {
-                    self.scan = Some(DirScan::start(path, skip, self.hwnd));
+                if !self
+                    .scan
+                    .as_ref()
+                    .is_some_and(|s| s.covers(&path, skip, probe_extensionless))
+                {
+                    self.scan = Some(DirScan::start(&path, skip, probe_extensionless, self.hwnd));
                 }
             }
         }
@@ -437,11 +450,19 @@ impl ViewerState {
         image_cache::prefetch(self.prefetch_candidates());
     }
 
+    pub(crate) fn current_kind(&self) -> MediaType {
+        self.dir_files
+            .get(self.current_idx)
+            .filter(|entry| same_path(&entry.target, &self.file_path))
+            .map(|entry| entry.kind)
+            .unwrap_or_else(|| probe_file_or_content(&self.file_path))
+    }
+
     fn show(&mut self, path: &Path) -> bool {
         self.file_path = path.to_path_buf();
         self.page = 0;
         self.pages = 1;
-        self.pages_known = !may_have_pages(path, probe_file(path));
+        self.pages_known = !may_have_pages(path, self.current_kind());
         self.show_page()
     }
 
@@ -589,13 +610,18 @@ impl ViewerState {
         if self.page != 0 || self.animation.is_some() {
             return;
         }
-        let is_gif = mediares_core::probe::has_extension(&self.file_path, &["gif"])
-            && mediares_core::image_decode::is_animated_gif(&self.file_path);
-        let is_apng = mediares_core::probe::has_extension(&self.file_path, &["png", "apng"])
-            && mediares_core::image_decode::is_animated_png(&self.file_path);
-        let is_webp = mediares_core::probe::has_extension(&self.file_path, &["webp"])
-            && mediares_core::image_decode::is_animated_webp(&self.file_path);
-        if is_gif || is_apng || is_webp {
+        let animated = if self.file_path.extension().is_none() {
+            mediares_core::image_decode::is_animated_image(&self.file_path)
+        } else {
+            let is_gif = mediares_core::probe::has_extension(&self.file_path, &["gif"])
+                && mediares_core::image_decode::is_animated_gif(&self.file_path);
+            let is_apng = mediares_core::probe::has_extension(&self.file_path, &["png", "apng"])
+                && mediares_core::image_decode::is_animated_png(&self.file_path);
+            let is_webp = mediares_core::probe::has_extension(&self.file_path, &["webp"])
+                && mediares_core::image_decode::is_animated_webp(&self.file_path);
+            is_gif || is_apng || is_webp
+        };
+        if animated {
             let exif = self.image.as_ref().and_then(|img| img.exif.clone());
             let orientation = if self.config.auto_rotate_exif {
                 exif.as_ref()
@@ -705,7 +731,7 @@ impl ViewerState {
             return Some(group);
         }
         if self.config.separate_media_types {
-            return probe_file(&self.file_path).group();
+            return self.current_kind().group();
         }
         None
     }
@@ -800,7 +826,7 @@ impl ViewerState {
     fn request_whole(&mut self) {
         let fitted = self.image.as_ref().is_some_and(|img| !img.is_whole());
         if fitted && self.whole_upright.is_none() && self.whole_pending.is_none() {
-            let kind = probe_file(&self.file_path);
+            let kind = self.current_kind();
             self.whole_pending =
                 image_cache::request_whole(&self.file_path, kind, self.decode_options(), self.hwnd);
         }
@@ -817,7 +843,7 @@ impl ViewerState {
             let whole = match self.whole_pending.take() {
                 Some(ticket) => ticket.finish()?,
                 None => {
-                    let kind = probe_file(&self.file_path);
+                    let kind = self.current_kind();
                     let options = self.decode_options();
                     Arc::new(image_cache::decode_whole(&self.file_path, kind, options)?)
                 }
@@ -1088,10 +1114,14 @@ impl ViewerState {
         let old = self.decode_options();
         let separate_changed = config.separate_media_types != self.config.separate_media_types;
         if config.skip_raw_twins != self.config.skip_raw_twins && self.playlist.is_none() {
-            self.scan = self
-                .dir_files
-                .get(self.current_idx)
-                .map(|e| DirScan::start(e.source(), config.skip_raw_twins, self.hwnd));
+            self.scan = self.dir_files.get(self.current_idx).map(|e| {
+                DirScan::start(
+                    e.source(),
+                    config.skip_raw_twins,
+                    e.source().extension().is_none(),
+                    self.hwnd,
+                )
+            });
         }
         self.set_queue(config.queue);
         if config.replay_gain != self.config.replay_gain || separate_changed {
@@ -1166,7 +1196,7 @@ impl ViewerState {
     }
 
     pub fn deletion_path(&self) -> Option<&Path> {
-        if probe_file(&self.file_path) == MediaType::Playlist {
+        if self.current_kind() == MediaType::Playlist {
             return None;
         }
         let entry = self.dir_files.get(self.current_idx)?;
@@ -1227,7 +1257,7 @@ impl ViewerState {
 
     fn load_media_prepared(&mut self, prepared: Option<Prepared>) {
         let options = self.decode_options();
-        let kind = probe_file(&self.file_path);
+        let kind = self.current_kind();
         self.file_size = std::fs::metadata(&self.file_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1310,11 +1340,18 @@ impl ViewerState {
     /// Pictures to warm up, most likely next first: the page that turning on in the direction
     /// of the last move shows, then neighbouring photos, two ahead in that direction and one
     /// behind.
-    fn prefetch_candidates(&self) -> Vec<(PathBuf, DecodeOptions)> {
+    fn prefetch_candidates(&self) -> Vec<(PathBuf, MediaType, DecodeOptions)> {
         let options = self.decode_options();
+        let current_kind = self.current_kind();
         let mut pictures: Vec<_> = self
             .adjacent_page(self.forward)
-            .map(|page| (self.file_path.clone(), DecodeOptions { page, ..options }))
+            .map(|page| {
+                (
+                    self.file_path.clone(),
+                    current_kind,
+                    DecodeOptions { page, ..options },
+                )
+            })
             .into_iter()
             .collect();
         let indices = neighbor_indices(
@@ -1328,7 +1365,10 @@ impl ViewerState {
             indices
                 .into_iter()
                 .filter(|&i| self.dir_files[i].kind.is_image_kind())
-                .map(|i| (self.dir_files[i].target.clone(), first_page)),
+                .map(|i| {
+                    let entry = &self.dir_files[i];
+                    (entry.target.clone(), entry.kind, first_page)
+                }),
         );
         pictures
     }
@@ -1602,14 +1642,21 @@ fn scan_playlist_tail(
 struct DirScan {
     file: PathBuf,
     skip_raw_twins: bool,
+    probe_extensionless: bool,
     files: Mutex<Option<Vec<MediaEntry>>>,
 }
 
 impl DirScan {
-    fn start(file: &Path, skip_raw_twins: bool, notify: HWND) -> Arc<Self> {
+    fn start(
+        file: &Path,
+        skip_raw_twins: bool,
+        probe_extensionless: bool,
+        notify: HWND,
+    ) -> Arc<Self> {
         let scan = Arc::new(DirScan {
             file: file.to_path_buf(),
             skip_raw_twins,
+            probe_extensionless,
             files: Mutex::new(None),
         });
         let hwnd = notify.0 as isize;
@@ -1617,7 +1664,8 @@ impl DirScan {
             let (result, file) = (Arc::downgrade(&scan), file.to_path_buf());
             move || {
                 let cancelled = || result.strong_count() == 0;
-                let files = scan_directory_media(&file, skip_raw_twins, &cancelled);
+                let files =
+                    scan_directory_media(&file, skip_raw_twins, probe_extensionless, &cancelled);
                 let Some(result) = result.upgrade() else {
                     return;
                 };
@@ -1639,9 +1687,11 @@ impl DirScan {
         scan
     }
 
-    /// Whether this listing has `file`'s folder, as listed with `skip_raw_twins`.
-    fn covers(&self, file: &Path, skip_raw_twins: bool) -> bool {
+    /// Whether this listing has `file`'s folder, as listed with `skip_raw_twins` and
+    /// `probe_extensionless`.
+    fn covers(&self, file: &Path, skip_raw_twins: bool, probe_extensionless: bool) -> bool {
         self.skip_raw_twins == skip_raw_twins
+            && self.probe_extensionless == probe_extensionless
             && match (self.file.parent(), file.parent()) {
                 (Some(a), Some(b)) => same_path(a, b),
                 _ => false,
@@ -1660,6 +1710,7 @@ impl DirScan {
 fn scan_directory_media(
     current_file: &Path,
     skip_raw_twins: bool,
+    probe_extensionless: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Vec<MediaEntry> {
     let Some(entries) = current_file
@@ -1677,7 +1728,7 @@ fn scan_directory_media(
             e.file_type()
                 .is_ok_and(|t| t.is_file() || t.is_symlink() && e.path().is_file())
         })
-        .filter_map(|e| MediaEntry::resolve_allowed(e.path(), &mut allowed))
+        .filter_map(|e| MediaEntry::resolve_allowed_content(e.path(), &mut allowed, probe_extensionless))
         .filter(|e| is_viewable(e.kind))
         .collect();
     if cancelled() {
@@ -1698,12 +1749,12 @@ fn drop_raw_twins(files: &mut Vec<MediaEntry>, keep: &Path) {
     let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase());
     let developed: std::collections::HashSet<String> = files
         .iter()
-        .filter(|p| probe_file(p.source()) == MediaType::StandardImage)
+        .filter(|p| p.kind == MediaType::StandardImage)
         .filter_map(|p| stem(p.source()))
         .collect();
     files.retain(|entry| {
         let p = entry.source();
-        probe_file(p) != MediaType::RawImage
+        entry.kind != MediaType::RawImage
             || same_path(p, keep)
             || !stem(p).is_some_and(|s| developed.contains(&s))
     });
@@ -1864,5 +1915,29 @@ mod tests {
             index_after_delete(&no_more_videos, 1, Some(MediaGroup::Video)),
             None
         );
+    }
+
+    #[test]
+    fn scan_directory_media_probes_extensionless_only_when_requested() {
+        let dir = std::env::temp_dir().join(format!("mediares_dir_scan_extless_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("photo.png");
+        let extless_png = dir.join("cached_photo");
+        let extless_txt = dir.join("README");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+        std::fs::write(&named, png).unwrap();
+        std::fs::write(&extless_png, png).unwrap();
+        std::fs::write(&extless_txt, b"plain readme text").unwrap();
+
+        let without_extless = scan_directory_media(&named, false, false, &|| false);
+        assert_eq!(without_extless.len(), 1);
+        assert_eq!(without_extless[0].source(), named);
+
+        let with_extless = scan_directory_media(&extless_png, false, true, &|| false);
+        let found: Vec<_> = with_extless.iter().map(|e| e.source().to_path_buf()).collect();
+        assert_eq!(found, vec![extless_png.clone(), named.clone()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

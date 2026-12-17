@@ -750,6 +750,9 @@ fn with_fallback<T>(
     mf: MetaReader<T>,
     pick: fn(&MetaFallback) -> MetaReader<T>,
 ) -> Option<T> {
+    if path.extension().is_none() {
+        return META_FALLBACK.get().map(pick).and_then(|fallback| fallback(path));
+    }
     let Some(fallback) = META_FALLBACK.get().map(pick) else {
         return mf(path);
     };

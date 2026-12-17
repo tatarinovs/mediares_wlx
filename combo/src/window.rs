@@ -87,6 +87,11 @@ unsafe fn register_class() {
 /// Creates the viewer for `path`, or returns `None` (so TC tries other plugins) if it can't be
 /// displayed.
 pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Option<HWND> {
+    let entry = crate::shortcut::MediaEntry::resolve_viewer(path.to_path_buf())?;
+    if entry.kind == mediares_core::probe::MediaType::Unsupported {
+        return None;
+    }
+
     register_class();
 
     let mut rc = RECT::default();
@@ -114,7 +119,7 @@ pub unsafe fn create_viewer(lister: HWND, path: &Path, show_flags: i32) -> Optio
     let standalone = !is_quick_view(lister);
     let start_fullscreen = config.start_fullscreen && standalone;
     let Some(mut state) =
-        ViewerState::new(hwnd, lister, path, config, start_fullscreen, standalone).map(Box::new)
+        ViewerState::new(hwnd, lister, entry, config, start_fullscreen, standalone).map(Box::new)
     else {
         let _ = DestroyWindow(hwnd);
         return None;

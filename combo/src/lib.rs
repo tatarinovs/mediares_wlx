@@ -138,7 +138,7 @@ pub(crate) fn init_formats() {
     });
 }
 
-/// Photos, video, audio and M3U playlists.
+/// Photos, video, audio, M3U playlists, and extensionless files (checked by content).
 pub(crate) fn wlx_detect_string() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     init_formats();
@@ -151,7 +151,7 @@ pub(crate) fn wlx_detect_string() -> &'static str {
             MediaType::Audio,
             MediaType::Playlist,
         ]);
-        format!("MULTIMEDIA & (EXT=\"LNK\" | {})", exts)
+        format!("MULTIMEDIA & (EXT=\"\" | EXT=\"LNK\" | {})", exts)
     })
 }
 
@@ -353,5 +353,17 @@ unsafe fn load_next(
     match path {
         Some(p) if window::load_next(parent, list_win, &p, show_flags) => LISTPLUGIN_OK,
         _ => LISTPLUGIN_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wlx_detect_string_includes_extensionless_and_fits_tc_limit() {
+        let s = wlx_detect_string();
+        assert!(s.contains("EXT=\"\""));
+        assert!(s.len() < 2048);
     }
 }

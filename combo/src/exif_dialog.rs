@@ -13,7 +13,7 @@ use mediares_core::exif::{read_exif, ExifInfo};
 use mediares_core::image_decode::PixelFormat;
 use mediares_core::image_meta::ImageExtraMeta;
 use mediares_core::mf_audio::AudioStreamMeta;
-use mediares_core::probe::{probe_file, MediaType};
+use mediares_core::probe::{probe_file_or_content, MediaType};
 use mediares_core::video_frame::{detect_video_container, VideoMeta};
 use mediares_core::video_tags::VideoTags;
 use windows::core::HSTRING;
@@ -23,10 +23,10 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetDlgItem, MessageBoxW, MoveWindow, PostMessageW, PostThreadMessageW,
-    SetDlgItemTextW, ShowWindow, BS_DEFPUSHBUTTON, DC_HASDEFID, DM_GETDEFID,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL, IDOK, IDYES, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, SW_HIDE, SW_SHOWNA, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WS_BORDER,
-    WS_TABSTOP, WS_VSCROLL,
+    SetDlgItemTextW, ShowWindow, BS_DEFPUSHBUTTON, DC_HASDEFID, DM_GETDEFID, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL, IDOK, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_YESNO, SW_HIDE, SW_SHOWNA, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WS_BORDER, WS_TABSTOP,
+    WS_VSCROLL,
 };
 
 use crate::dialog;
@@ -125,14 +125,14 @@ pub unsafe fn show_info(owner: HWND, file_path: &Path, live: LiveInfo) -> bool {
 }
 
 fn read_metadata(path: &Path, live: LiveInfo) -> Metadata {
-    let kind = probe_file(path);
+    let kind = probe_file_or_content(path);
     let details = if kind == MediaType::Video {
-        let meta = live.video_meta.or_else(|| {
-            get_video_meta(path).map(|m| (*m).clone())
-        });
-        let tags = live.video_tags.or_else(|| {
-            get_video_tags(path).map(|t| (*t).clone())
-        });
+        let meta = live
+            .video_meta
+            .or_else(|| get_video_meta(path).map(|m| (*m).clone()));
+        let tags = live
+            .video_tags
+            .or_else(|| get_video_tags(path).map(|t| (*t).clone()));
         MediaDetails::Video {
             container: detect_video_container(path),
             meta,
@@ -275,9 +275,7 @@ unsafe fn show_metadata(hwnd: HWND, data: &Data) {
         return;
     };
     let (place, jpeg) = match &metadata.details {
-        MediaDetails::Photo { exif, jpeg, .. } => {
-            (exif.as_ref().and_then(ExifInfo::gps), *jpeg)
-        }
+        MediaDetails::Photo { exif, jpeg, .. } => (exif.as_ref().and_then(ExifInfo::gps), *jpeg),
         _ => (None, false),
     };
     data.place.set(place);
@@ -393,7 +391,10 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                 rows.push((tr("Resolution"), format!("{w} x {h}")));
             }
             if let Some(p) = pixel {
-                rows.push((tr("Bit depth"), format!("{} {}", p.bits_per_channel, tr("bit"))));
+                rows.push((
+                    tr("Bit depth"),
+                    format!("{} {}", p.bits_per_channel, tr("bit")),
+                ));
                 if p.alpha {
                     rows.push((tr("Alpha channel"), tr("Yes").to_string()));
                 }
@@ -429,7 +430,10 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                     rows.push((tr("Resolution"), format!("{} x {}", m.width, m.height)));
                 }
                 if m.frame_rate > 0.0 {
-                    rows.push((tr("Frames per second"), osd_template::format_fps(m.frame_rate)));
+                    rows.push((
+                        tr("Frames per second"),
+                        osd_template::format_fps(m.frame_rate),
+                    ));
                 }
                 if m.duration_sec > 0.0 {
                     rows.push((tr("Duration"), format_time(m.duration_sec)));
@@ -614,12 +618,19 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
     }
 
     let mut text = if rows.is_empty() && ai_params.is_none() {
-        format!("{}\r\n", tr("No metadata found, or the format is not supported."))
+        format!(
+            "{}\r\n",
+            tr("No metadata found, or the format is not supported.")
+        )
     } else {
         format_aligned(&rows)
     };
     if let Some(ai) = ai_params {
-        text.push_str(&format!("\r\n--- {} ---\r\n{}\r\n", tr("AI generation parameters"), ai));
+        text.push_str(&format!(
+            "\r\n--- {} ---\r\n{}\r\n",
+            tr("AI generation parameters"),
+            ai
+        ));
     }
     text.push_str(&format!("\r\n--- {} ---\r\n", tr("File path")));
     text.push_str(&file_path.to_string_lossy());

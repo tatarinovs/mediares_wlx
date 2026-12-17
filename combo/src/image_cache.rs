@@ -18,7 +18,7 @@ use mediares_core::cache::FileKey;
 use mediares_core::exif::ExifInfo;
 use mediares_core::image::DynamicImage;
 use mediares_core::image_decode::{decode_bytes, decode_oriented_cancellable, page_count};
-use mediares_core::probe::{probe_file, MediaType};
+use mediares_core::probe::MediaType;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -270,7 +270,7 @@ pub fn decode_whole(path: &Path, kind: MediaType, options: DecodeOptions) -> Opt
 
 /// Replaces the prefetch queue with `pictures` (most wanted first: the next page of the file,
 /// neighbouring files); stale requests from earlier navigation are dropped.
-pub fn prefetch(pictures: Vec<(PathBuf, DecodeOptions)>) {
+pub fn prefetch(pictures: Vec<(PathBuf, MediaType, DecodeOptions)>) {
     let pool = pool();
     let mut q = pool.lock();
     q.prefetch = pictures.into();
@@ -378,13 +378,13 @@ enum Next {
     Job(Arc<Job>),
     /// A neighbour to prefetch: its file is looked up outside the queue lock (slow on network
     /// drives), then it becomes a job unless it is done or under way by then.
-    Prefetch(PathBuf, DecodeOptions),
+    Prefetch(PathBuf, MediaType, DecodeOptions),
 }
 
 #[derive(Default)]
 struct Queue {
     foreground: VecDeque<Arc<Job>>,
-    prefetch: VecDeque<(PathBuf, DecodeOptions)>,
+    prefetch: VecDeque<(PathBuf, MediaType, DecodeOptions)>,
     /// Whole pictures of the photos on screen: run alone, when nothing else is queued or running.
     whole: VecDeque<Arc<Job>>,
     in_flight: Vec<Arc<Job>>,
@@ -420,15 +420,14 @@ impl Queue {
         }
         self.prefetch
             .pop_front()
-            .map(|(path, options)| Next::Prefetch(path, options))
+            .map(|(path, kind, options)| Next::Prefetch(path, kind, options))
     }
 
     /// A job for a prefetch (keyed outside the lock), unless it is already done or running.
-    fn prefetch_job(&self, path: PathBuf, key: Key) -> Option<Arc<Job>> {
+    fn prefetch_job(&self, path: PathBuf, kind: MediaType, key: Key) -> Option<Arc<Job>> {
         if self.in_flight.iter().any(|job| job.key == key) || cache().contains(&key) {
             return None;
         }
-        let kind = probe_file(&path);
         Some(Job::new(key, path, kind, self.generation))
     }
 }
@@ -478,11 +477,12 @@ fn worker_loop() {
             let job = loop {
                 match q.next_job() {
                     Some(Next::Job(job)) => break job,
-                    Some(Next::Prefetch(path, options)) => {
+                    Some(Next::Prefetch(path, kind, options)) => {
                         drop(q);
                         let file = FileKey::for_path(&path);
                         q = pool.lock();
-                        let job = file.and_then(|file| q.prefetch_job(path, Key { file, options }));
+                        let job =
+                            file.and_then(|file| q.prefetch_job(path, kind, Key { file, options }));
                         if let Some(job) = job {
                             break job;
                         }
@@ -853,9 +853,9 @@ mod tests {
     fn take(q: &mut Queue) -> Option<Arc<Job>> {
         match q.next_job()? {
             Next::Job(job) => Some(job),
-            Next::Prefetch(path, options) => {
+            Next::Prefetch(path, kind, options) => {
                 let file = FileKey::for_path(&path)?;
-                q.prefetch_job(path, Key { file, options })
+                q.prefetch_job(path, kind, Key { file, options })
             }
         }
     }
@@ -968,7 +968,7 @@ mod tests {
         shown.lock_notify().push(1);
         let mut q = Queue {
             in_flight: vec![shown.clone()],
-            prefetch: [(file("src/lib.rs"), options)].into(),
+            prefetch: [(file("src/lib.rs"), MediaType::StandardImage, options)].into(),
             workers: 3,
             ..Queue::default()
         };
@@ -1034,7 +1034,7 @@ mod tests {
         let neighbour = job("src/lib.rs", options);
         let mut q = Queue {
             whole: [whole.clone()].into(),
-            prefetch: [(file("src/lib.rs"), options)].into(),
+            prefetch: [(file("src/lib.rs"), MediaType::StandardImage, options)].into(),
             workers: 3,
             ..Queue::default()
         };

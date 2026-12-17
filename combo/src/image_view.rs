@@ -458,7 +458,7 @@ pub unsafe fn paint(
             draw_fitted(dc, &prev, area, state.config.smooth_zoom);
         } else if state.load_failed {
             let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
-            let kind = mediares_core::probe::probe_file(&state.file_path);
+            let kind = state.current_kind();
             gdi::text(
                 dc,
                 area,
@@ -486,7 +486,11 @@ pub unsafe fn paint(
         }
         if state.show_histogram {
             if let Some(img) = state.image.clone() {
-                if state.histogram.as_ref().is_none_or(|h| h.image_id != img.id) {
+                if state
+                    .histogram
+                    .as_ref()
+                    .is_none_or(|h| h.image_id != img.id)
+                {
                     state.histogram = Some(crate::histogram::Histogram::compute(&img));
                 }
                 if let Some(hist) = &state.histogram {
@@ -1336,7 +1340,13 @@ mod tests {
             }
         );
         assert_eq!(px.hex(), "#786E64");
-        assert_eq!(sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (9, 20)), None);
-        assert_eq!(sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (18, 28)), None);
+        assert_eq!(
+            sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (9, 20)),
+            None
+        );
+        assert_eq!(
+            sample_pixel_at(&img, (4, 4), 2.0, (10.0, 20.0), (18, 28)),
+            None
+        );
     }
 }

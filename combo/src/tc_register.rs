@@ -8,10 +8,10 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::System::WindowsProgramming::{
     GetPrivateProfileStringW, WritePrivateProfileStringW,
 };
-use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::i18n::tr;
 
@@ -155,7 +155,9 @@ impl DetectSync {
     }
 
     pub fn replaces_custom_rule(&self) -> bool {
-        self.targets.iter().any(|target| target.replaces_custom_rule)
+        self.targets
+            .iter()
+            .any(|target| target.replaces_custom_rule)
     }
 
     pub fn skip_custom_rules(&mut self) {
@@ -404,7 +406,6 @@ fn detect_extensions(detect: &str) -> Option<(Range<usize>, BTreeSet<String>)> {
             let (field, value) = clause.split_once('=')?;
             let ext = value.trim().strip_prefix('"')?.strip_suffix('"')?;
             (field.trim().eq_ignore_ascii_case("EXT")
-                && !ext.is_empty()
                 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
             .then(|| ext.to_ascii_uppercase())
         })
@@ -593,6 +594,19 @@ mod tests {
         assert_eq!(
             detect_update(r#"(EXT="MP4") & SIZE>0"#, r#"EXT="MP4" | EXT="M2TS""#),
             Some((r#"(EXT="MP4" | EXT="M2TS") & SIZE>0"#.to_string(), false))
+        );
+
+        let with_empty = r#"MULTIMEDIA & (EXT="" | EXT="LNK" | EXT="MP4")"#;
+        assert_eq!(
+            detect_update(&format!("{base}{filter}"), with_empty),
+            Some((format!("{with_empty}{filter}"), false))
+        );
+        assert_eq!(
+            detect_update(
+                r#"MULTIMEDIA & (ext="mp4" | EXT="" | EXT="LNK")"#,
+                with_empty
+            ),
+            None
         );
     }
 

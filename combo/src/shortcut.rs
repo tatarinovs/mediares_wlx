@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use mediares_core::probe::{probe_file, MediaGroup, MediaType};
+use mediares_core::probe::{probe_file, probe_file_or_content, MediaGroup, MediaType};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{
@@ -41,12 +41,30 @@ impl MediaEntry {
         Self::resolve_allowed(path, |_| true)
     }
 
-    pub fn resolve_allowed(path: PathBuf, mut allowed: impl FnMut(&Path) -> bool) -> Option<Self> {
+    /// Resolves a path for the viewer, inspecting file content when it has no extension.
+    pub fn resolve_viewer(path: PathBuf) -> Option<Self> {
+        Self::resolve_allowed_content(path, |_| true, true)
+    }
+
+    pub fn resolve_allowed(path: PathBuf, allowed: impl FnMut(&Path) -> bool) -> Option<Self> {
+        Self::resolve_allowed_content(path, allowed, false)
+    }
+
+    pub fn resolve_allowed_content(
+        path: PathBuf,
+        mut allowed: impl FnMut(&Path) -> bool,
+        probe_extensionless: bool,
+    ) -> Option<Self> {
         if !allowed(&path) {
             return None;
         }
+        let probe = if probe_extensionless {
+            probe_file_or_content
+        } else {
+            probe_file
+        };
         if !is_shortcut(&path) {
-            let kind = probe_file(&path);
+            let kind = probe(&path);
             return Some(Self {
                 target: path,
                 kind,
@@ -57,7 +75,7 @@ impl MediaEntry {
         if !allowed(&target) {
             return None;
         }
-        let kind = probe_file(&target);
+        let kind = probe(&target);
         if kind == MediaType::Unsupported {
             return None;
         }
