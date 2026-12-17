@@ -10,16 +10,17 @@ use std::path::Path;
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, E_FAIL};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSourceReader,
-    MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Subtitle, MFMediaType_Video,
-    MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION, MF_OBJECT_INVALID, MF_PD_DURATION,
-    MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ, MF_SD_LANGUAGE, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE,
+    IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
+    IMFSourceReader, MF2DBuffer_LockFlags_Read, MFMediaType_Audio, MFMediaType_Subtitle,
+    MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_ROTATION,
+    MF_OBJECT_INVALID, MF_PD_AUDIO_ENCODING_BITRATE, MF_PD_DURATION,
+    MF_PD_VIDEO_ENCODING_BITRATE, MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ, MF_SD_LANGUAGE,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -59,6 +60,10 @@ pub struct VideoMeta {
     pub codec: Option<String>,
     /// Whole file (size / duration), kbit/s.
     pub bitrate_kbps: Option<u32>,
+    /// First video stream, kbit/s.
+    pub video_bitrate_kbps: Option<u32>,
+    /// First audio stream, kbit/s (`None` when there is no audio track or it is unknown).
+    pub audio_bitrate_kbps: Option<u32>,
     /// `None` when there is no audio track.
     pub audio_codec: Option<String>,
     pub audio_channels: Option<u32>,
@@ -232,11 +237,40 @@ pub(crate) unsafe fn duration_sec(reader: &IMFSourceReader) -> f64 {
     duration_hns(reader) as f64 / HNS_PER_SEC
 }
 
+/// Converts bits per second to rounded kbit/s (`None` if zero).
+pub fn bps_to_kbps(bps: u64) -> Option<u32> {
+    (bps > 0)
+        .then(|| ((bps as f64 / 1000.0).round().min(u32::MAX as f64)) as u32)
+        .filter(|&k| k > 0)
+}
+
+/// Average bitrate from a byte count and duration in seconds, kbit/s.
+pub fn bytes_duration_to_kbps(bytes: u64, duration_sec: f64) -> Option<u32> {
+    (bytes > 0 && duration_sec.is_finite() && duration_sec >= 0.1)
+        .then(|| {
+            ((bytes as f64 * 8.0 / 1000.0 / duration_sec)
+                .round()
+                .min(u32::MAX as f64)) as u32
+        })
+        .filter(|&k| k > 0)
+}
+
 /// Average bitrate of the whole file (size / duration), kbit/s.
 pub(crate) fn file_bitrate_kbps(path: &Path, duration_sec: f64) -> Option<u32> {
     let size = crate::cache::scoped_file_size(path).unwrap_or(0);
     (duration_sec >= 1.0 && size > 0)
         .then(|| (size as f64 * 8.0 / 1000.0 / duration_sec).round() as u32)
+}
+
+unsafe fn audio_type_bitrate_kbps(mt: &IMFMediaType) -> Option<u32> {
+    mt.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+        .ok()
+        .and_then(|b| bps_to_kbps(u64::from(b) * 8))
+        .or_else(|| {
+            mt.GetUINT32(&MF_MT_AVG_BITRATE)
+                .ok()
+                .and_then(|b| bps_to_kbps(u64::from(b)))
+        })
 }
 
 /// Reads [`VideoMeta`] from the native media types of the first video and audio streams.
@@ -247,7 +281,15 @@ pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
 /// Checks that Media Foundation can open the video and reports whether it needed write sharing.
 pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
     let _com = mf_scope()?;
-    unsafe {
+    let (
+        mut meta,
+        write_sharing,
+        has_audio,
+        video_streams,
+        audio_streams,
+        mut all_audio_bitrates_known,
+        mut audio_bitrates_sum_kbps,
+    ) = unsafe {
         let (reader, write_sharing) = open_reader_with_sharing(path, STREAM, false).ok()?;
         let video = reader.GetNativeMediaType(STREAM, 0).ok()?;
         let frame_size = video.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
@@ -258,8 +300,11 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
         let audio = reader
             .GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0)
             .ok();
+        let mut video_streams = 0u32;
         let mut audio_streams = 0u32;
         let mut first_audio_idx = None;
+        let mut audio_bitrates_sum_kbps = 0u64;
+        let mut all_audio_bitrates_known = true;
         let mut subtitle_streams = 0u32;
         let mut first_sub_idx = None;
         for idx in 0u32..64 {
@@ -267,11 +312,18 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
                 break;
             };
             match mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() {
+                Some(g) if g == MFMediaType_Video => {
+                    video_streams += 1;
+                }
                 Some(g) if g == MFMediaType_Audio => {
                     if first_audio_idx.is_none() {
                         first_audio_idx = Some(idx);
                     }
                     audio_streams += 1;
+                    match audio_type_bitrate_kbps(&mt) {
+                        Some(kbps) => audio_bitrates_sum_kbps += u64::from(kbps),
+                        None => all_audio_bitrates_known = false,
+                    }
                 }
                 Some(g) if g == MFMediaType_Subtitle => {
                     if first_sub_idx.is_none() {
@@ -297,6 +349,41 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
         let audio_lang = stream_lang(first_audio_idx);
         let subtitle_lang = stream_lang(first_sub_idx);
         let positive = |v: windows::core::Result<u32>| v.ok().filter(|&v| v > 0);
+        let pd_u32 = |key: &GUID| {
+            reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, key)
+                .ok()
+                .and_then(|v| PropVariant(v).u32())
+        };
+        let video_bitrate_kbps = video
+            .GetUINT32(&MF_MT_AVG_BITRATE)
+            .ok()
+            .and_then(|b| bps_to_kbps(u64::from(b)))
+            .or_else(|| {
+                (video_streams <= 1)
+                    .then(|| {
+                        pd_u32(&MF_PD_VIDEO_ENCODING_BITRATE)
+                            .and_then(|b| bps_to_kbps(u64::from(b)))
+                    })
+                    .flatten()
+            });
+        let has_audio = audio.is_some();
+        let audio_bitrate_kbps = audio.as_ref().and_then(|a| {
+            audio_type_bitrate_kbps(a).or_else(|| {
+                (audio_streams <= 1)
+                    .then(|| {
+                        pd_u32(&MF_PD_AUDIO_ENCODING_BITRATE)
+                            .and_then(|b| bps_to_kbps(u64::from(b)))
+                    })
+                    .flatten()
+            })
+        });
+        if audio_streams == 1 && !all_audio_bitrates_known {
+            if let Some(kbps) = audio_bitrate_kbps {
+                all_audio_bitrates_known = true;
+                audio_bitrates_sum_kbps = u64::from(kbps);
+            }
+        }
         let meta = VideoMeta {
             width: (frame_size >> 32) as u32,
             height: frame_size as u32,
@@ -311,6 +398,8 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
                 .ok()
                 .and_then(|g| video_codec_name(&g)),
             bitrate_kbps: file_bitrate_kbps(path, duration_sec),
+            video_bitrate_kbps,
+            audio_bitrate_kbps,
             audio_codec: audio
                 .as_ref()
                 .and_then(|a| a.GetGUID(&MF_MT_SUBTYPE).ok())
@@ -331,8 +420,57 @@ pub fn probe_video_source(path: &Path) -> Option<(VideoMeta, bool)> {
             subtitle_streams: Some(subtitle_streams),
             subtitle_lang,
         };
-        Some((meta, write_sharing))
+        (
+            meta,
+            write_sharing,
+            has_audio,
+            video_streams,
+            audio_streams,
+            all_audio_bitrates_known,
+            audio_bitrates_sum_kbps,
+        )
+    };
+
+    let mut tags_audio_streams = None;
+    if (meta.video_bitrate_kbps.is_none() || (has_audio && meta.audio_bitrate_kbps.is_none()))
+        && crate::video_tags::has_tag_reader(path)
+    {
+        if let Some(tags) = crate::cache::get_video_tags(path) {
+            tags_audio_streams = tags.audio_streams;
+            meta.video_bitrate_kbps = meta.video_bitrate_kbps.or(tags.video_bitrate_kbps);
+            if has_audio {
+                meta.audio_bitrate_kbps = meta.audio_bitrate_kbps.or(tags.audio_bitrate_kbps);
+            }
+        }
+        if (meta.video_bitrate_kbps.is_none() || (has_audio && meta.audio_bitrate_kbps.is_none()))
+            && crate::video_tags::is_mp4_container(path)
+        {
+            if let Some((vb, ab)) = crate::video_tags::mp4_track_bitrates(path) {
+                meta.video_bitrate_kbps = meta.video_bitrate_kbps.or(vb);
+                if has_audio {
+                    meta.audio_bitrate_kbps = meta.audio_bitrate_kbps.or(ab);
+                }
+            }
+        }
     }
+    if audio_streams == 1 && !all_audio_bitrates_known {
+        if let Some(kbps) = meta.audio_bitrate_kbps {
+            all_audio_bitrates_known = true;
+            audio_bitrates_sum_kbps = u64::from(kbps);
+        }
+    }
+    if meta.video_bitrate_kbps.is_none()
+        && video_streams == 1
+        && all_audio_bitrates_known
+        && tags_audio_streams.is_none_or(|n| n == audio_streams)
+    {
+        if let Some(total) = meta.bitrate_kbps {
+            if u64::from(total) > audio_bitrates_sum_kbps {
+                meta.video_bitrate_kbps = Some((u64::from(total) - audio_bitrates_sum_kbps) as u32);
+            }
+        }
+    }
+    Some((meta, write_sharing))
 }
 
 /// Most MF subtypes are `XXXXXXXX-0000-0010-8000-00AA00389B71`, with a FOURCC (video) or a WAVE
@@ -540,9 +678,7 @@ fn turned_size((w, h): (u32, u32), rotation: u32) -> (u32, u32) {
 }
 
 /// `MF_MT_PIXEL_ASPECT_RATIO` of a media type (numerator << 32 | denominator); 1:1 if absent.
-pub(crate) unsafe fn pixel_aspect(
-    media_type: &windows::Win32::Media::MediaFoundation::IMFMediaType,
-) -> (u32, u32) {
+pub(crate) unsafe fn pixel_aspect(media_type: &IMFMediaType) -> (u32, u32) {
     match media_type.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) {
         Ok(packed) if packed >> 32 != 0 && packed as u32 != 0 => {
             ((packed >> 32) as u32, packed as u32)
@@ -1036,5 +1172,26 @@ mod tests {
             .dhash(),
             None
         );
+    }
+
+    #[test]
+    fn bitrate_conversions_and_avi_probe() {
+        assert_eq!(bps_to_kbps(0), None);
+        assert_eq!(bps_to_kbps(400), None);
+        assert_eq!(bps_to_kbps(500), Some(1));
+        assert_eq!(bps_to_kbps(11_498_750), Some(11_499));
+        assert_eq!(bps_to_kbps(u64::MAX), Some(u32::MAX));
+
+        assert_eq!(bytes_duration_to_kbps(0, 10.0), None);
+        assert_eq!(bytes_duration_to_kbps(1000, 0.05), None);
+        assert_eq!(bytes_duration_to_kbps(1000, f64::NAN), None);
+        assert_eq!(bytes_duration_to_kbps(125_000, 1.0), Some(1000));
+
+        let path = blocks_video("bitrate_probe", 5);
+        let meta = probe_video_meta(&path).expect("probe avi");
+        let _ = std::fs::remove_file(&path);
+        assert!(meta.bitrate_kbps.is_some());
+        assert!(meta.video_bitrate_kbps.is_some());
+        assert_eq!(meta.audio_bitrate_kbps, None);
     }
 }

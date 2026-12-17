@@ -414,8 +414,10 @@ Video:
   Video_Container                Container format: MP4, Matroska, WebM, AVI, MOV...
   Video_HDR                      Dynamic range: HDR10 (PQ), HLG or SDR
   Video_Rotation                 Clockwise turn applied on playback (phone videos): 0, 90...
-  Video_Bitrate_kbps             Bitrate, kbps
+  Video_Bitrate_kbps             Total file bitrate, kbps
+  Video_Stream_Bitrate_kbps      Video stream bitrate, kbps
   Video_Audio_Codec              Audio codec: AAC, AC-3...
+  Video_Audio_Bitrate_kbps       Audio stream bitrate, kbps
   Video_Audio_Channels           Number of audio channels
   Video_Audio_Sample_Rate_Hz     Audio sample rate, Hz
   Video_Audio_Streams            Number of audio tracks

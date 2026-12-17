@@ -23,6 +23,8 @@ pub struct VideoTags {
     pub audio_lang: Option<String>,
     pub subtitle_streams: Option<u32>,
     pub subtitle_lang: Option<String>,
+    pub video_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: Option<u32>,
 }
 
 impl VideoTags {
@@ -75,6 +77,50 @@ fn container(path: &Path) -> Option<Container> {
 /// Whether tags are parsed for this file's container (by extension; nothing is read).
 pub fn has_tag_reader(path: &Path) -> bool {
     container(path).is_some()
+}
+
+pub(crate) fn is_mp4_container(path: &Path) -> bool {
+    matches!(container(path), Some(Container::Mp4))
+}
+
+/// Parses an integer bits-per-second string (e.g. Matroska `BPS` tag) into kbit/s.
+pub fn parse_bps_str(s: &str) -> Option<u32> {
+    s.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(crate::video_frame::bps_to_kbps)
+}
+
+/// Parses a Matroska statistics `DURATION` tag (`HH:MM:SS` or `HH:MM:SS.fffffffff`) into seconds.
+pub fn parse_mkv_duration(s: &str) -> Option<f64> {
+    let mut parts = s.trim().split(':');
+    let (Some(h), Some(m), Some(sec), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if h.is_empty()
+        || m.is_empty()
+        || sec.is_empty()
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+        || !sec.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        || !sec.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let h: u64 = h.parse().ok()?;
+    let m: u64 = m.parse().ok().filter(|&m| m < 60)?;
+    let sec: f64 = sec.parse().ok().filter(|&s: &f64| s.is_finite() && (0.0..60.0).contains(&s))?;
+    let total = h as f64 * 3600.0 + m as f64 * 60.0 + sec;
+    (total > 0.0 && total.is_finite()).then_some(total)
+}
+
+/// Track bitrates computed from MP4 `stsz` and `mdhd` for the first video and audio tracks.
+pub(crate) fn mp4_track_bitrates(path: &Path) -> Option<(Option<u32>, Option<u32>)> {
+    let file = File::open(path).ok()?;
+    let mut r = BufReader::new(file);
+    read_mp4_track_bitrates(&mut r)
 }
 
 /// Some(empty) means the supported container was read successfully without tags.
@@ -245,6 +291,156 @@ fn parse_mp4_mdhd_lang(mdhd: &[u8]) -> Option<String> {
     (s != "und").then_some(s)
 }
 
+fn parse_mp4_mdhd_duration(mdhd: &[u8]) -> Option<f64> {
+    let version = *mdhd.first()?;
+    let (timescale, duration) = match version {
+        0 => {
+            let ts = u32::from_be_bytes(mdhd.get(12..16)?.try_into().ok()?);
+            let dur = u32::from_be_bytes(mdhd.get(16..20)?.try_into().ok()?);
+            (ts, u64::from(dur))
+        }
+        1 => {
+            let ts = u32::from_be_bytes(mdhd.get(20..24)?.try_into().ok()?);
+            let dur = u64::from_be_bytes(mdhd.get(24..32)?.try_into().ok()?);
+            (ts, dur)
+        }
+        _ => return None,
+    };
+    (timescale > 0 && duration > 0).then(|| duration as f64 / f64::from(timescale))
+}
+
+fn parse_mp4_stsz_bytes<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    is_audio: bool,
+) -> Option<u64> {
+    let len = end.checked_sub(start)?;
+    if len < 12 {
+        return None;
+    }
+    let mut hdr = [0u8; 12];
+    r.seek(SeekFrom::Start(start)).ok()?;
+    r.read_exact(&mut hdr).ok()?;
+    let sample_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let sample_count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if sample_size > 0 {
+        if is_audio && sample_size <= 4 {
+            return None;
+        }
+        return u64::from(sample_size)
+            .checked_mul(u64::from(sample_count))
+            .filter(|&b| b > 0);
+    }
+    if sample_count == 0 || sample_count > 4_000_000 || u64::from(sample_count) * 4 > len - 12 {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut remaining = sample_count as usize * 4;
+    let mut buf = [0u8; 16384];
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let aligned = chunk & !3;
+        r.read_exact(&mut buf[..aligned]).ok()?;
+        for entry in buf[..aligned].as_chunks::<4>().0 {
+            total = total.checked_add(u64::from(u32::from_be_bytes(*entry)))?;
+        }
+        remaining -= aligned;
+    }
+    (total > 0).then_some(total)
+}
+
+fn read_mp4_track_bitrates<R: Read + Seek>(r: &mut R) -> Option<(Option<u32>, Option<u32>)> {
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    let top = mp4_boxes(r, 0, len)?;
+    if !top
+        .first()
+        .is_some_and(|(kind, _, _)| matches!(kind, b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat"))
+    {
+        return None;
+    }
+    let (_, moov_start, moov_end) = *top.iter().find(|(kind, _, _)| kind == b"moov")?;
+    let moov_children = mp4_boxes(r, moov_start, moov_end)?;
+    let mut seen_video = false;
+    let mut seen_audio = false;
+    let mut video_kbps = None;
+    let mut audio_kbps = None;
+    for (_, trak_start, trak_end) in moov_children
+        .into_iter()
+        .filter(|(kind, _, _)| kind == b"trak")
+    {
+        if seen_video && seen_audio {
+            break;
+        }
+        let Some(trak_boxes) = mp4_boxes(r, trak_start, trak_end) else {
+            continue;
+        };
+        let Some((_, mdia_start, mdia_end)) =
+            trak_boxes.into_iter().find(|(kind, _, _)| kind == b"mdia")
+        else {
+            continue;
+        };
+        let Some(mdia_boxes) = mp4_boxes(r, mdia_start, mdia_end) else {
+            continue;
+        };
+        let mut handler = None;
+        let mut duration_sec = None;
+        let mut minf_span = None;
+        for (kind, s, e) in mdia_boxes {
+            if kind == *b"hdlr" && e - s <= 4096 {
+                let mut hdlr = vec![0u8; (e - s) as usize];
+                if r.seek(SeekFrom::Start(s)).is_ok() && r.read_exact(&mut hdlr).is_ok() {
+                    handler = hdlr
+                        .get(8..12)
+                        .and_then(|code| <[u8; 4]>::try_from(code).ok());
+                }
+            } else if kind == *b"mdhd" && e - s <= 256 {
+                let mut mdhd = vec![0u8; (e - s) as usize];
+                if r.seek(SeekFrom::Start(s)).is_ok() && r.read_exact(&mut mdhd).is_ok() {
+                    duration_sec = parse_mp4_mdhd_duration(&mdhd);
+                }
+            } else if kind == *b"minf" {
+                minf_span = Some((s, e));
+            }
+        }
+        let is_video = matches!(handler.as_ref(), Some(b"vide")) && !seen_video;
+        let is_audio = matches!(handler.as_ref(), Some(b"soun")) && !seen_audio;
+        if !is_video && !is_audio {
+            continue;
+        }
+        if is_video {
+            seen_video = true;
+        } else {
+            seen_audio = true;
+        }
+        let (Some(dur), Some((minf_s, minf_e))) = (duration_sec, minf_span) else {
+            continue;
+        };
+        let Some(minf_boxes) = mp4_boxes(r, minf_s, minf_e) else {
+            continue;
+        };
+        let Some((_, stbl_s, stbl_e)) = minf_boxes.into_iter().find(|(kind, _, _)| kind == b"stbl")
+        else {
+            continue;
+        };
+        let Some(stbl_boxes) = mp4_boxes(r, stbl_s, stbl_e) else {
+            continue;
+        };
+        let Some((_, stsz_s, stsz_e)) = stbl_boxes.into_iter().find(|(kind, _, _)| kind == b"stsz")
+        else {
+            continue;
+        };
+        let kbps = parse_mp4_stsz_bytes(r, stsz_s, stsz_e, is_audio)
+            .and_then(|bytes| crate::video_frame::bytes_duration_to_kbps(bytes, dur));
+        if is_video {
+            video_kbps = kbps;
+        } else {
+            audio_kbps = kbps;
+        }
+    }
+    Some((video_kbps, audio_kbps))
+}
+
 /// `udta` holds iTunes-style `meta/ilst` items, QuickTime `©xxx` text atoms, or 3GPP `titl`/`auth`...
 fn parse_udta(udta: &[u8], tags: &mut VideoTags) {
     for (kind, payload) in mp4_children(udta) {
@@ -368,14 +564,16 @@ const TITLE: u32 = 0x7BA9;
 const TAGS: u32 = 0x1254_C367;
 const TAG: u32 = 0x7373;
 const TARGETS: u32 = 0x63C0;
-/// Tags aimed at one track, edition, chapter or attachment — not about the file as a whole.
-const TARGET_UIDS: [u32; 4] = [0x63C5, 0x63C9, 0x63C4, 0x63C6];
+const TAG_TRACK_UID: u32 = 0x63C5;
+/// Targets aimed at an edition, chapter or attachment — not global and not per-track statistics.
+const OTHER_TARGET_UIDS: [u32; 3] = [0x63C9, 0x63C4, 0x63C6];
 const SIMPLE_TAG: u32 = 0x67C8;
 const TAG_NAME: u32 = 0x45A3;
 const TAG_STRING: u32 = 0x4487;
 const CLUSTER: u32 = 0x1F43_B675;
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
+const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
 const VIDEO_TRACK: u64 = 1;
 const AUDIO_TRACK: u64 = 2;
@@ -457,6 +655,13 @@ fn utf8(data: &[u8]) -> Option<String> {
     clean(&String::from_utf8_lossy(data))
 }
 
+#[derive(Default)]
+struct MkvTrackStats {
+    video_uid: Option<u64>,
+    audio_uid: Option<u64>,
+    track_bitrates: Vec<(u64, u32)>,
+}
+
 fn read_matroska<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
     if read_id(r)? != EBML {
         return None;
@@ -480,6 +685,7 @@ fn read_matroska<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
     r.seek(SeekFrom::Start(segment_start)).ok()?;
 
     let mut tags = VideoTags::default();
+    let mut stats = MkvTrackStats::default();
     // Read in place or found through the SeekHead, for Info, Tags, Tracks and Chapters.
     const WANTED: [u32; 4] = [INFO, TAGS, TRACKS, CHAPTERS];
     let mut seen = [false; 4];
@@ -515,7 +721,7 @@ fn read_matroska<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
                     }
                 } else if let Some(i) = slot(id) {
                     seen[i] = true;
-                    parse_element(id, &data, &mut tags);
+                    parse_element(id, &data, &mut tags, &mut stats);
                 }
             }
             _ => {
@@ -530,17 +736,31 @@ fn read_matroska<R: Read + Seek>(r: &mut R) -> Option<VideoTags> {
         }
         if let Some(at) = at[i] {
             let data = read_element_at(r, at, want)?;
-            parse_element(want, &data, &mut tags);
+            parse_element(want, &data, &mut tags, &mut stats);
         }
+    }
+    if let Some(uid) = stats.video_uid {
+        tags.video_bitrate_kbps = stats
+            .track_bitrates
+            .iter()
+            .find(|&&(u, _)| u == uid)
+            .map(|&(_, kbps)| kbps);
+    }
+    if let Some(uid) = stats.audio_uid {
+        tags.audio_bitrate_kbps = stats
+            .track_bitrates
+            .iter()
+            .find(|&&(u, _)| u == uid)
+            .map(|&(_, kbps)| kbps);
     }
     Some(tags)
 }
 
-fn parse_element(id: u32, data: &[u8], tags: &mut VideoTags) {
+fn parse_element(id: u32, data: &[u8], tags: &mut VideoTags, stats: &mut MkvTrackStats) {
     match id {
         INFO => parse_info(data, tags),
-        TAGS => parse_tags(data, tags),
-        TRACKS => parse_tracks(data, tags),
+        TAGS => parse_tags(data, tags, stats),
+        TRACKS => parse_tracks(data, tags, stats),
         CHAPTERS => parse_chapters(data, tags),
         _ => {}
     }
@@ -555,7 +775,7 @@ fn add_subtitle(tags: &mut VideoTags, language: impl FnOnce() -> Option<String>)
 }
 
 /// Transfer characteristics, and counts and first languages of audio and subtitle tracks.
-fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
+fn parse_tracks(data: &[u8], tags: &mut VideoTags, stats: &mut MkvTrackStats) {
     let video = children(data)
         .filter(|(id, _)| *id == TRACK_ENTRY)
         .find(|(_, entry)| {
@@ -571,6 +791,7 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
         .find(|(id, _)| *id == TRANSFER_CHARACTERISTICS)
         .map(|(_, v)| uint(v));
 
+    let mut video_seen = false;
     let mut audio_streams = 0u32;
     let mut audio_lang = None;
     tags.subtitle_streams = None;
@@ -579,6 +800,12 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
         let track_type = children(entry)
             .find(|(id, _)| *id == TRACK_TYPE)
             .map(|(_, v)| uint(v));
+        let track_uid = || {
+            children(entry)
+                .find(|(id, _)| *id == TRACK_UID)
+                .map(|(_, v)| uint(v))
+                .filter(|&uid| uid != 0)
+        };
         let language = || {
             let lang = children(entry)
                 .find(|(id, _)| *id == MKV_LANGUAGE_IETF)
@@ -591,10 +818,17 @@ fn parse_tracks(data: &[u8], tags: &mut VideoTags) {
             lang.filter(|l| !l.eq_ignore_ascii_case("und"))
         };
         match track_type {
+            Some(VIDEO_TRACK) => {
+                if !video_seen {
+                    video_seen = true;
+                    stats.video_uid = track_uid();
+                }
+            }
             Some(AUDIO_TRACK) => {
                 audio_streams += 1;
                 if audio_streams == 1 {
                     audio_lang = language();
+                    stats.audio_uid = track_uid();
                 }
             }
             Some(SUBTITLE_TRACK) => add_subtitle(tags, language),
@@ -671,15 +905,58 @@ fn parse_info(info: &[u8], tags: &mut VideoTags) {
     }
 }
 
-fn parse_tags(data: &[u8], tags: &mut VideoTags) {
+fn parse_tags(data: &[u8], tags: &mut VideoTags, stats: &mut MkvTrackStats) {
     for (_, tag) in children(data).filter(|(id, _)| *id == TAG) {
-        let about_part = children(tag)
-            .filter(|(id, _)| *id == TARGETS)
-            .flat_map(|(_, targets)| children(targets))
-            .any(|(id, uid)| TARGET_UIDS.contains(&id) && uint(uid) != 0);
-        if about_part {
+        let mut track_uids = Vec::new();
+        let mut other_target = false;
+        for (_, targets) in children(tag).filter(|(id, _)| *id == TARGETS) {
+            for (id, uid) in children(targets) {
+                if id == TAG_TRACK_UID {
+                    let uid = uint(uid);
+                    if uid != 0 && !track_uids.contains(&uid) {
+                        track_uids.push(uid);
+                    }
+                } else if OTHER_TARGET_UIDS.contains(&id) && uint(uid) != 0 {
+                    other_target = true;
+                }
+            }
+        }
+        if other_target {
             continue;
         }
+        if track_uids.is_empty() {
+            for (_, simple) in children(tag).filter(|(id, _)| *id == SIMPLE_TAG) {
+                let mut name = None;
+                let mut value = None;
+                for (id, data) in children(simple) {
+                    match id {
+                        TAG_NAME => name = utf8(data),
+                        TAG_STRING => value = utf8(data),
+                        _ => {}
+                    }
+                }
+                let (Some(name), Some(value)) = (name, value) else {
+                    continue;
+                };
+                let slot = match name.to_ascii_uppercase().as_str() {
+                    "TITLE" => &mut tags.title,
+                    "ARTIST" | "LEAD_PERFORMER" => &mut tags.artist,
+                    "DIRECTOR" => &mut tags.director,
+                    "DATE_RELEASED" | "DATE_RECORDED" | "DATE" => &mut tags.date,
+                    "GENRE" => &mut tags.genre,
+                    "COMMENT" | "DESCRIPTION" | "SUMMARY" | "SYNOPSIS" => &mut tags.comment,
+                    _ => continue,
+                };
+                fill(slot, Some(value));
+            }
+            continue;
+        }
+        let mut exact_bps = None;
+        let mut lang_bps = None;
+        let mut exact_bytes = None;
+        let mut lang_bytes = None;
+        let mut exact_duration = None;
+        let mut lang_duration = None;
         for (_, simple) in children(tag).filter(|(id, _)| *id == SIMPLE_TAG) {
             let mut name = None;
             let mut value = None;
@@ -693,16 +970,36 @@ fn parse_tags(data: &[u8], tags: &mut VideoTags) {
             let (Some(name), Some(value)) = (name, value) else {
                 continue;
             };
-            let slot = match name.to_ascii_uppercase().as_str() {
-                "TITLE" => &mut tags.title,
-                "ARTIST" | "LEAD_PERFORMER" => &mut tags.artist,
-                "DIRECTOR" => &mut tags.director,
-                "DATE_RELEASED" | "DATE_RECORDED" | "DATE" => &mut tags.date,
-                "GENRE" => &mut tags.genre,
-                "COMMENT" | "DESCRIPTION" | "SUMMARY" | "SYNOPSIS" => &mut tags.comment,
-                _ => continue,
-            };
-            fill(slot, Some(value));
+            let upper = name.to_ascii_uppercase();
+            if upper == "BPS" {
+                exact_bps = exact_bps.or_else(|| parse_bps_str(&value));
+            } else if upper.starts_with("BPS-") {
+                lang_bps = lang_bps.or_else(|| parse_bps_str(&value));
+            } else if upper == "NUMBER_OF_BYTES" {
+                exact_bytes =
+                    exact_bytes.or_else(|| value.trim().parse::<u64>().ok().filter(|&b| b > 0));
+            } else if upper.starts_with("NUMBER_OF_BYTES-") {
+                lang_bytes =
+                    lang_bytes.or_else(|| value.trim().parse::<u64>().ok().filter(|&b| b > 0));
+            } else if upper == "DURATION" {
+                exact_duration = exact_duration.or_else(|| parse_mkv_duration(&value));
+            } else if upper.starts_with("DURATION-") {
+                lang_duration = lang_duration.or_else(|| parse_mkv_duration(&value));
+            }
+        }
+        let bytes = exact_bytes.or(lang_bytes);
+        let duration = exact_duration.or(lang_duration);
+        let kbps = exact_bps.or(lang_bps).or_else(|| {
+            bytes
+                .zip(duration)
+                .and_then(|(b, d)| crate::video_frame::bytes_duration_to_kbps(b, d))
+        });
+        if let Some(kbps) = kbps {
+            for uid in track_uids {
+                if !stats.track_bitrates.iter().any(|&(u, _)| u == uid) {
+                    stats.track_bitrates.push((uid, kbps));
+                }
+            }
         }
     }
 }
@@ -1066,5 +1363,209 @@ mod tests {
         let mp4_tags = read_mp4(&mut Cursor::new(mp4(0))).unwrap();
         assert_eq!(mp4_tags.audio_streams, Some(2));
         assert_eq!(mp4_tags.audio_lang, None);
+    }
+
+    #[test]
+    fn matroska_track_bitrates_and_duration_parsing() {
+        assert_eq!(parse_mkv_duration("00:00:10"), Some(10.0));
+        assert_eq!(parse_mkv_duration("01:02:03.500000000"), Some(3723.5));
+        assert_eq!(parse_mkv_duration("00:00:00.000000000"), None);
+        assert_eq!(parse_mkv_duration("00:60:00"), None);
+        assert_eq!(parse_mkv_duration("00:01:60"), None);
+        assert_eq!(parse_mkv_duration("01:02"), None);
+        assert_eq!(parse_mkv_duration("+00:00:10"), None);
+
+        let seek_head = |id: u32, pos: u64| {
+            el(
+                SEEK_HEAD,
+                &el(
+                    SEEK,
+                    &cat(&[
+                        el(SEEK_ID, &id.to_be_bytes()),
+                        el(SEEK_POSITION, &pos.to_be_bytes()),
+                    ]),
+                ),
+            )
+        };
+        let tracks = el(
+            TRACKS,
+            &cat(&[
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[el(TRACK_TYPE, &[1]), el(TRACK_UID, &101u64.to_be_bytes())]),
+                ),
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[el(TRACK_TYPE, &[2]), el(TRACK_UID, &202u64.to_be_bytes())]),
+                ),
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[el(TRACK_TYPE, &[2]), el(TRACK_UID, &203u64.to_be_bytes())]),
+                ),
+            ]),
+        );
+        // Tags before Tracks: video uses BPS-eng + BPS (BPS wins), first audio uses
+        // NUMBER_OF_BYTES + DURATION fallback; track GENRE must not leak to global tags.
+        let tags_before = el(
+            TAGS,
+            &cat(&[
+                el(
+                    TAG,
+                    &cat(&[
+                        el(TARGETS, &el(TAG_TRACK_UID, &101u64.to_be_bytes())),
+                        simple("BPS-eng", "999000"),
+                        simple("BPS", "4500000"),
+                        simple("GENRE", "не то"),
+                    ]),
+                ),
+                el(
+                    TAG,
+                    &cat(&[
+                        el(TARGETS, &el(TAG_TRACK_UID, &202u64.to_be_bytes())),
+                        simple("NUMBER_OF_BYTES", "250000"),
+                        simple("DURATION", "00:00:10.000000000"),
+                    ]),
+                ),
+                el(
+                    TAG,
+                    &cat(&[
+                        el(TARGETS, &el(TAG_TRACK_UID, &203u64.to_be_bytes())),
+                        simple("BPS-rus", "384000"),
+                    ]),
+                ),
+            ]),
+        );
+        let mkv = file(&cat(&[tags_before, tracks, el(CLUSTER, &[0; 8])]));
+        let parsed = read_matroska(&mut Cursor::new(mkv)).unwrap();
+        assert_eq!(parsed.video_bitrate_kbps, Some(4500));
+        assert_eq!(parsed.audio_bitrate_kbps, Some(200));
+        assert_eq!(parsed.genre, None);
+
+        // Tags located after Clusters via SeekHead.
+        let tracks_only = el(
+            TRACKS,
+            &cat(&[
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[el(TRACK_TYPE, &[1]), el(TRACK_UID, &11u64.to_be_bytes())]),
+                ),
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[el(TRACK_TYPE, &[2]), el(TRACK_UID, &22u64.to_be_bytes())]),
+                ),
+            ]),
+        );
+        let tags_after = el(
+            TAGS,
+            &cat(&[
+                el(
+                    TAG,
+                    &cat(&[
+                        el(TARGETS, &el(TAG_TRACK_UID, &11u64.to_be_bytes())),
+                        simple("BPS-eng", "8200000"),
+                    ]),
+                ),
+                el(
+                    TAG,
+                    &cat(&[
+                        el(TARGETS, &el(TAG_TRACK_UID, &22u64.to_be_bytes())),
+                        simple("BPS", "192000"),
+                    ]),
+                ),
+            ]),
+        );
+        let cluster = el(CLUSTER, &[0; 32]);
+        let pos = (seek_head(TAGS, 0).len() + tracks_only.len() + cluster.len()) as u64;
+        let mkv_seek = file(&cat(&[
+            seek_head(TAGS, pos),
+            tracks_only,
+            cluster,
+            tags_after,
+        ]));
+        let parsed_seek = read_matroska(&mut Cursor::new(mkv_seek)).unwrap();
+        assert_eq!(parsed_seek.video_bitrate_kbps, Some(8200));
+        assert_eq!(parsed_seek.audio_bitrate_kbps, Some(192));
+    }
+
+    #[test]
+    fn mp4_stsz_track_bitrates() {
+        let mdhd_v0 = |ts: u32, dur: u32| {
+            let mut buf = vec![0u8; 24];
+            buf[12..16].copy_from_slice(&ts.to_be_bytes());
+            buf[16..20].copy_from_slice(&dur.to_be_bytes());
+            mp4_box(b"mdhd", &buf)
+        };
+        let mdhd_v1 = |ts: u32, dur: u64| {
+            let mut buf = vec![0u8; 32];
+            buf[0] = 1;
+            buf[20..24].copy_from_slice(&ts.to_be_bytes());
+            buf[24..32].copy_from_slice(&dur.to_be_bytes());
+            mp4_box(b"mdhd", &buf)
+        };
+        let hdlr = |kind: &[u8; 4]| {
+            let mut buf = vec![0u8; 12];
+            buf[8..12].copy_from_slice(kind);
+            mp4_box(b"hdlr", &buf)
+        };
+        let stsz_var = |sizes: &[u32]| {
+            let mut buf = vec![0u8; 12 + sizes.len() * 4];
+            buf[8..12].copy_from_slice(&(sizes.len() as u32).to_be_bytes());
+            for (i, s) in sizes.iter().enumerate() {
+                buf[12 + i * 4..16 + i * 4].copy_from_slice(&s.to_be_bytes());
+            }
+            mp4_box(b"stsz", &buf)
+        };
+        let stsz_fixed = |size: u32, count: u32| {
+            let mut buf = vec![0u8; 12];
+            buf[4..8].copy_from_slice(&size.to_be_bytes());
+            buf[8..12].copy_from_slice(&count.to_be_bytes());
+            mp4_box(b"stsz", &buf)
+        };
+        let trak = |mdhd: Vec<u8>, kind: &[u8; 4], stsz: Vec<u8>| {
+            mp4_box(
+                b"trak",
+                &mp4_box(
+                    b"mdia",
+                    &cat(&[mdhd, hdlr(kind), mp4_box(b"minf", &mp4_box(b"stbl", &stsz))]),
+                ),
+            )
+        };
+
+        // Video: v1 mdhd (10s), 2_500_000 bytes -> 2000 kbps.
+        // Audio: v0 mdhd (10s), fixed sample_size=512 * 312 = 159_744 bytes -> 128 kbps.
+        let mp4 = cat(&[
+            mp4_box(b"ftyp", b"isom"),
+            mp4_box(
+                b"moov",
+                &cat(&[
+                    trak(
+                        mdhd_v1(1000, 10_000),
+                        b"vide",
+                        stsz_var(&[1_000_000, 1_500_000]),
+                    ),
+                    trak(mdhd_v0(48_000, 480_000), b"soun", stsz_fixed(512, 312)),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            read_mp4_track_bitrates(&mut Cursor::new(mp4)),
+            Some((Some(2000), Some(128)))
+        );
+
+        // QuickTime PCM audio with sample_size == 1 is skipped.
+        let qt_pcm = cat(&[
+            mp4_box(b"ftyp", b"qt  "),
+            mp4_box(
+                b"moov",
+                &cat(&[
+                    trak(mdhd_v0(1000, 10_000), b"vide", stsz_fixed(100_000, 10)),
+                    trak(mdhd_v0(48_000, 480_000), b"soun", stsz_fixed(1, 480_000)),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            read_mp4_track_bitrates(&mut Cursor::new(qt_pcm)),
+            Some((Some(800), None))
+        );
     }
 }

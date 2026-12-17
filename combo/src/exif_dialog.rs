@@ -446,8 +446,14 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                 if let Some(kbps) = m.bitrate_kbps {
                     rows.push((tr("Bitrate"), format!("{kbps} {}", tr("kbps"))));
                 }
+                if let Some(kbps) = m.video_bitrate_kbps {
+                    rows.push((tr("Video bitrate"), format!("{kbps} {}", tr("kbps"))));
+                }
                 if let Some(ac) = &m.audio_codec {
                     rows.push((tr("Audio codec"), ac.clone()));
+                }
+                if let Some(kbps) = m.audio_bitrate_kbps {
+                    rows.push((tr("Audio bitrate"), format!("{kbps} {}", tr("kbps"))));
                 }
                 if let Some(ch) = m.audio_channels {
                     rows.push((tr("Audio channels"), osd_template::channels(ch)));
@@ -869,6 +875,8 @@ mod tests {
                     frame_rate: 24.0,
                     codec: Some("HEVC".into()),
                     bitrate_kbps: Some(8000),
+                    video_bitrate_kbps: Some(7800),
+                    audio_bitrate_kbps: Some(192),
                     audio_codec: Some("AAC".into()),
                     audio_channels: Some(2),
                     audio_sample_rate: Some(48000),
@@ -887,6 +895,8 @@ mod tests {
         assert!(video.contains("Matroska"));
         assert!(video.contains("1920 x 1080"));
         assert!(video.contains("HDR10"));
+        assert!(video.contains("7800"));
+        assert!(video.contains("192"));
         assert!(video.contains("1. Russian"));
 
         let audio = format_details(

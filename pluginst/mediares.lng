@@ -93,3 +93,5 @@ Image_Pages=‘ото Ч число страниц
 Video_Subtitle_Streams=¬идео Ч число дорожек субтитров
 Video_Subtitle_Lang=¬идео Ч €зык субтитров
 Audio_Has_Lyrics=ћузыка Ч есть текст песни
+Video_Stream_Bitrate_kbps=¬идео Ч битрейт видеопотока, кбит/с
+Video_Audio_Bitrate_kbps=¬идео Ч битрейт звука, кбит/с

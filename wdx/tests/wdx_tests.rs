@@ -36,7 +36,7 @@ fn field(name: &str) -> i32 {
 #[test]
 fn test_supported_fields_enumeration() {
     let fields: Vec<(String, i32)> = (0..).map_while(field_info).collect();
-    assert_eq!(fields.len(), 91);
+    assert_eq!(fields.len(), 93);
     let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
     // Hashes for duplicate search come first.
     assert_eq!(
@@ -55,7 +55,7 @@ fn test_supported_fields_enumeration() {
     assert_eq!(names.last(), Some(&"Plugin_Version"));
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 91, "names are unique");
+    assert_eq!(names.len(), 93, "names are unique");
 
     for (name, kind) in [
         ("Image_dHash", FT_STRINGW),
@@ -80,6 +80,8 @@ fn test_supported_fields_enumeration() {
         ("Image_Pages", FT_NUMERIC_32),
         ("Video_Subtitle_Streams", FT_NUMERIC_32),
         ("Video_Subtitle_Lang", FT_STRINGW),
+        ("Video_Stream_Bitrate_kbps", FT_NUMERIC_32),
+        ("Video_Audio_Bitrate_kbps", FT_NUMERIC_32),
         ("Audio_Has_Lyrics", FT_BOOLEAN),
     ] {
         assert_eq!(field_info(field(name)).unwrap().1, kind, "{}", name);
@@ -804,7 +806,9 @@ fn test_video_meta_fields_delay_and_scope() {
         "Video_Frame_Rate",
         "Video_Codec",
         "Video_Bitrate_kbps",
+        "Video_Stream_Bitrate_kbps",
         "Video_Audio_Codec",
+        "Video_Audio_Bitrate_kbps",
         "Video_Audio_Channels",
         "Video_Audio_Sample_Rate_Hz",
     ] {

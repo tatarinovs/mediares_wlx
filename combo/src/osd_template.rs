@@ -100,8 +100,10 @@ pub const VIDEO_FIELDS: FieldGroups = &[
             f("fps", n("Frames per second")),
             f("codec", n("Video codec")),
             f("hwdec", n("Video decoding mode")),
-            f("bitrate", n("Bitrate, kbps")),
+            f("bitrate", n("Total bitrate, kbps")),
+            f("video_bitrate", n("Video bitrate, kbps")),
             f("audio_codec", n("Audio codec")),
+            f("audio_bitrate", n("Audio bitrate, kbps")),
             f("channels", n("Audio channels")),
             f("sample_rate", n("Sample rate, Hz")),
         ],
@@ -218,11 +220,17 @@ pub const VIDEO_TAG_KEYS: &[&str] = &["title", "artist", "director", "year", "ge
 /// Stream and tag fields of a video; `""` when unknown. `None`: not such a field.
 pub fn video_field(meta: Option<&VideoMeta>, tags: &VideoTags, key: &str) -> Option<String> {
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
-    let num = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+    let num = |v: Option<u32>| {
+        v.filter(|&v| v > 0)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
     Some(match key {
         "codec" => meta.map(|m| text(&m.codec)).unwrap_or_default(),
         "bitrate" => num(meta.and_then(|m| m.bitrate_kbps)),
+        "video_bitrate" => num(meta.and_then(|m| m.video_bitrate_kbps)),
         "audio_codec" => meta.map(|m| text(&m.audio_codec)).unwrap_or_default(),
+        "audio_bitrate" => num(meta.and_then(|m| m.audio_bitrate_kbps)),
         "channels" => meta
             .and_then(|m| m.audio_channels)
             .map(channels)
@@ -544,6 +552,9 @@ mod tests {
     fn video_values() {
         let meta = VideoMeta {
             codec: Some("HEVC".into()),
+            bitrate_kbps: Some(8000),
+            video_bitrate_kbps: Some(7808),
+            audio_bitrate_kbps: Some(192),
             audio_channels: Some(2),
             ..Default::default()
         };
@@ -552,12 +563,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(video_field(Some(&meta), &tags, "codec").unwrap(), "HEVC");
+        assert_eq!(video_field(Some(&meta), &tags, "bitrate").unwrap(), "8000");
+        assert_eq!(
+            video_field(Some(&meta), &tags, "video_bitrate").unwrap(),
+            "7808"
+        );
+        assert_eq!(
+            video_field(Some(&meta), &tags, "audio_bitrate").unwrap(),
+            "192"
+        );
         assert_eq!(
             video_field(Some(&meta), &tags, "channels").unwrap(),
             "стерео"
         );
         assert_eq!(video_field(None, &tags, "title").unwrap(), "Фильм");
         assert_eq!(video_field(None, &tags, "bitrate").unwrap(), "");
+        assert_eq!(video_field(None, &tags, "video_bitrate").unwrap(), "");
+        assert_eq!(video_field(None, &tags, "audio_bitrate").unwrap(), "");
+        let zero_meta = VideoMeta {
+            bitrate_kbps: Some(0),
+            video_bitrate_kbps: Some(0),
+            audio_bitrate_kbps: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(video_field(Some(&zero_meta), &tags, "bitrate").unwrap(), "");
+        assert_eq!(
+            video_field(Some(&zero_meta), &tags, "video_bitrate").unwrap(),
+            ""
+        );
+        assert_eq!(
+            video_field(Some(&zero_meta), &tags, "audio_bitrate").unwrap(),
+            ""
+        );
         assert_eq!(video_field(None, &tags, "name"), None);
         assert_eq!(format_date("2019"), "2019");
         assert_eq!(format_date("2015-04-16"), "16.04.2015");

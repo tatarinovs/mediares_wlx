@@ -422,8 +422,10 @@ Total Commander умеет искать дубликаты по полю пла�
   Video_Container                Контейнер: MP4, Matroska, WebM, AVI, MOV...
   Video_HDR                      Динамический диапазон: HDR10 (PQ), HLG или SDR
   Video_Rotation                 Поворот при показе по часовой стрелке (видео с телефона): 0, 90...
-  Video_Bitrate_kbps             Битрейт, кбит/с
+  Video_Bitrate_kbps             Битрейт файла, кбит/с
+  Video_Stream_Bitrate_kbps      Битрейт видеопотока, кбит/с
   Video_Audio_Codec              Кодек звука: AAC, AC-3...
+  Video_Audio_Bitrate_kbps       Битрейт звука, кбит/с
   Video_Audio_Channels           Число каналов звука
   Video_Audio_Sample_Rate_Hz     Частота звука, Гц
   Video_Audio_Streams            Количество аудиодорожек

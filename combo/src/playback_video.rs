@@ -52,8 +52,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MFMediaType_Audio, MFARGB, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
     MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SD_LANGUAGE, MF_SD_STREAM_NAME,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AVG_BITRATE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SD_LANGUAGE,
+    MF_SD_STREAM_NAME,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -856,6 +856,7 @@ impl VideoPlayer {
                 language: stream_language(ex, i),
                 codec: stream_audio_codec(ex, i),
                 channels: stream_audio_channels(ex, i),
+                bitrate_kbps: stream_audio_bitrate(ex, i),
                 selected,
             });
         }
@@ -881,7 +882,9 @@ impl VideoPlayer {
             .try_for_each(|t| ex.SetStreamSelection(t.id as u32, t.id == chosen.id))
             .and_then(|()| ex.ApplyStreamSelections());
         if changed.is_err()
-            || !ex.GetStreamSelection(chosen.id as u32).is_ok_and(|on| on.as_bool())
+            || !ex
+                .GetStreamSelection(chosen.id as u32)
+                .is_ok_and(|on| on.as_bool())
         {
             for track in tracks {
                 let _ = ex.SetStreamSelection(track.id as u32, track.selected);
@@ -919,6 +922,7 @@ pub struct AudioTrack {
     pub language: Option<String>,
     pub codec: Option<String>,
     pub channels: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
     pub selected: bool,
 }
 
@@ -1001,7 +1005,13 @@ impl AudioTrack {
         {
             return None;
         }
-        Some(primary.chars().take(3).collect::<String>().to_ascii_uppercase())
+        Some(
+            primary
+                .chars()
+                .take(3)
+                .collect::<String>()
+                .to_ascii_uppercase(),
+        )
     }
 
     /// Compact badge text for the transport-bar track button; `None` when fewer than 2 tracks.
@@ -1059,6 +1069,19 @@ unsafe fn stream_audio_channels(ex: &IMFMediaEngineEx, stream: u32) -> Option<u3
     )
     .u32()
     .filter(|&n| n > 0)
+}
+
+unsafe fn stream_audio_bitrate(ex: &IMFMediaEngineEx, stream: u32) -> Option<u32> {
+    ex.GetStreamAttribute(stream, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+        .ok()
+        .and_then(|v| PropVariant(v).u32())
+        .and_then(|b| mediares_core::video_frame::bps_to_kbps(u64::from(b) * 8))
+        .or_else(|| {
+            ex.GetStreamAttribute(stream, &MF_MT_AVG_BITRATE)
+                .ok()
+                .and_then(|v| PropVariant(v).u32())
+                .and_then(|b| mediares_core::video_frame::bps_to_kbps(u64::from(b)))
+        })
 }
 
 // Playback control: plain engine calls on the viewer's thread.
@@ -1176,6 +1199,7 @@ mod tests {
             language: language.map(str::to_string),
             codec: codec.map(str::to_string),
             channels,
+            bitrate_kbps: None,
             selected,
         }
     }

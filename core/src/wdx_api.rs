@@ -158,7 +158,9 @@ fields! {
     VideoDynamicRange, "Video_HDR", FT_STRINGW, "", VideoMeta, Video;
     VideoRotation, "Video_Rotation", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoBitrate, "Video_Bitrate_kbps", FT_NUMERIC_32, "", VideoMeta, Video;
+    VideoStreamBitrate, "Video_Stream_Bitrate_kbps", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioCodec, "Video_Audio_Codec", FT_STRINGW, "", VideoMeta, Video;
+    VideoAudioBitrate, "Video_Audio_Bitrate_kbps", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioChannels, "Video_Audio_Channels", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioSampleRate, "Video_Audio_Sample_Rate_Hz", FT_NUMERIC_32, "", VideoMeta, Video;
     VideoAudioStreams, "Video_Audio_Streams", FT_NUMERIC_32, "", VideoMeta, Video;
@@ -871,7 +873,9 @@ fn video_meta_value(
         }
         VideoCodec => meta.codec.clone().map(Value::Text),
         VideoBitrate => meta.bitrate_kbps.and_then(positive),
+        VideoStreamBitrate => meta.video_bitrate_kbps.and_then(positive),
         VideoAudioCodec => meta.audio_codec.clone().map(Value::Text),
+        VideoAudioBitrate => meta.audio_bitrate_kbps.and_then(positive),
         VideoAudioChannels => meta.audio_channels.map(int),
         VideoAudioSampleRate => meta.audio_sample_rate.map(int),
         VideoRotation => meta.rotation.map(int),

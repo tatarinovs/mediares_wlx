@@ -10,13 +10,14 @@
 //! The GPU shader cache is essential: without it every new player compiles the renderer's
 //! shaders again, about 250 ms before the first frame.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::core::{s, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::Media::MediaFoundation::{
@@ -27,9 +28,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
-use windows::core::{HSTRING, s};
 
 use mediares_core::audio_tags::AudioTags;
 use mediares_core::image::{DynamicImage, RgbaImage};
@@ -573,18 +573,82 @@ impl Props {
         }
     }
 
+    fn i64(&self, name: &str) -> Option<i64> {
+        unsafe { get_i64(self.api, self.handle, name) }
+    }
+
     fn f64(&self, name: &str) -> Option<f64> {
         unsafe { get_f64(self.api, self.handle, name) }
     }
 
     fn u32(&self, name: &str) -> Option<u32> {
-        unsafe { get_i64(self.api, self.handle, name) }
+        self.i64(name)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
     }
 
     fn string(&self, name: &str) -> Option<String> {
         unsafe { get_string(self.api, self.handle, name) }
+    }
+
+    fn track_bitrate_kbps(&self, prefix: &str) -> Option<u32> {
+        if let Some(kbps) = self
+            .i64(&format!("{prefix}demux-bitrate"))
+            .and_then(|v| u64::try_from(v).ok())
+            .and_then(mediares_core::video_frame::bps_to_kbps)
+        {
+            return Some(kbps);
+        }
+        if let Some(kbps) = self
+            .string(&format!("{prefix}metadata/by-key/BPS"))
+            .as_deref()
+            .and_then(mediares_core::video_tags::parse_bps_str)
+        {
+            return Some(kbps);
+        }
+        let count = self
+            .i64(&format!("{prefix}metadata/list/count"))
+            .unwrap_or(0)
+            .clamp(0, 64);
+        let mut lang_bps = None;
+        let mut exact_bytes = None;
+        let mut lang_bytes = None;
+        let mut exact_duration = None;
+        let mut lang_duration = None;
+        for i in 0..count {
+            let Some(key) = self.string(&format!("{prefix}metadata/list/{i}/key")) else {
+                continue;
+            };
+            let Some(value) = self.string(&format!("{prefix}metadata/list/{i}/value")) else {
+                continue;
+            };
+            let upper = key.to_ascii_uppercase();
+            if upper == "BPS" {
+                if let Some(kbps) = mediares_core::video_tags::parse_bps_str(&value) {
+                    return Some(kbps);
+                }
+            } else if upper.starts_with("BPS-") {
+                lang_bps = lang_bps.or_else(|| mediares_core::video_tags::parse_bps_str(&value));
+            } else if upper == "NUMBER_OF_BYTES" {
+                exact_bytes =
+                    exact_bytes.or_else(|| value.trim().parse::<u64>().ok().filter(|&b| b > 0));
+            } else if upper.starts_with("NUMBER_OF_BYTES-") {
+                lang_bytes =
+                    lang_bytes.or_else(|| value.trim().parse::<u64>().ok().filter(|&b| b > 0));
+            } else if upper == "DURATION" {
+                exact_duration = exact_duration
+                    .or_else(|| mediares_core::video_tags::parse_mkv_duration(&value));
+            } else if upper.starts_with("DURATION-") {
+                lang_duration =
+                    lang_duration.or_else(|| mediares_core::video_tags::parse_mkv_duration(&value));
+            }
+        }
+        lang_bps.or_else(|| {
+            exact_bytes
+                .or(lang_bytes)
+                .zip(exact_duration.or(lang_duration))
+                .and_then(|(b, d)| mediares_core::video_frame::bytes_duration_to_kbps(b, d))
+        })
     }
 
     /// `track-list/N/` of the first track of `kind` ("video" / "audio"); cover art isn't video.
@@ -687,11 +751,14 @@ pub fn video_meta(path: &Path) -> Option<VideoMeta> {
 /// Stream properties of the loaded file.
 fn stream_meta(probe: &Props) -> Option<VideoMeta> {
     // RealMedia and the like are often audio only: still worth the duration and codec.
-    let video = probe.track("video");
-    let mut audio_tracks = probe.tracks("audio");
-    let audio = audio_tracks.as_mut().and_then(Iterator::next);
-    let audio_streams =
-        audio_tracks.map(|tracks| tracks.count() as u32 + u32::from(audio.is_some()));
+    let mut video_tracks = probe.tracks("video");
+    let video = video_tracks.as_mut().and_then(Iterator::next);
+    let video_streams = video_tracks.map_or(0, |tracks| {
+        tracks.count() as u32 + u32::from(video.is_some())
+    });
+    let audio_list: Option<Vec<String>> = probe.tracks("audio").map(Iterator::collect);
+    let audio = audio_list.as_deref().and_then(|t| t.first()).cloned();
+    let audio_streams = audio_list.as_ref().map(|t| t.len() as u32);
     let mut sub_tracks = probe.tracks("sub");
     let sub = sub_tracks.as_mut().and_then(Iterator::next);
     let subtitle_streams =
@@ -699,6 +766,32 @@ fn stream_meta(probe: &Props) -> Option<VideoMeta> {
     if video.is_none() && audio.is_none() {
         return None;
     }
+    let mut audio_bitrate_kbps = None;
+    let mut audio_bitrates_sum_kbps = 0u64;
+    let mut all_audio_bitrates_known = true;
+    if let Some(tracks) = audio_list.as_deref() {
+        for (idx, track) in tracks.iter().enumerate() {
+            let kbps = probe.track_bitrate_kbps(track);
+            if idx == 0 {
+                audio_bitrate_kbps = kbps;
+            }
+            match kbps {
+                Some(b) => audio_bitrates_sum_kbps += u64::from(b),
+                None => all_audio_bitrates_known = false,
+            }
+        }
+    }
+    let bitrate_kbps = probe.bitrate_kbps();
+    let video_bitrate_kbps = video
+        .as_ref()
+        .and_then(|v| probe.track_bitrate_kbps(v))
+        .or_else(|| {
+            (video_streams == 1 && all_audio_bitrates_known)
+                .then_some(bitrate_kbps)
+                .flatten()
+                .filter(|&total| u64::from(total) > audio_bitrates_sum_kbps)
+                .map(|total| (u64::from(total) - audio_bitrates_sum_kbps) as u32)
+        });
     let video_prop = |name: &str| video.as_ref().map(|v| format!("{v}{name}"));
     let audio_prop = |name: &str| {
         audio
@@ -720,7 +813,9 @@ fn stream_meta(probe: &Props) -> Option<VideoMeta> {
         codec: video_prop("codec")
             .and_then(|p| probe.string(&p))
             .map(|c| codec_name(&c)),
-        bitrate_kbps: probe.bitrate_kbps(),
+        bitrate_kbps,
+        video_bitrate_kbps,
+        audio_bitrate_kbps,
         audio_codec: audio
             .as_ref()
             .and_then(|a| probe.string(&format!("{a}codec")))
@@ -957,6 +1052,18 @@ impl MpvPlayer {
         })
     }
 
+    pub fn live_video_bitrate_kbps(&self) -> Option<u32> {
+        self.get_i64("video-bitrate")
+            .and_then(|v| u64::try_from(v).ok())
+            .and_then(mediares_core::video_frame::bps_to_kbps)
+    }
+
+    pub fn live_audio_bitrate_kbps(&self) -> Option<u32> {
+        self.get_i64("audio-bitrate")
+            .and_then(|v| u64::try_from(v).ok())
+            .and_then(mediares_core::video_frame::bps_to_kbps)
+    }
+
     /// mpv presents frames itself; this only keeps the OSD text up to date.
     pub fn render(&self, osd: Option<Osd<'_>>) {
         let text = osd.map(|o| self.ass_text(&o));
@@ -980,7 +1087,7 @@ impl MpvPlayer {
     /// The OSD line as an ASS event, looking like the GDI one: top left, 1 px black shadow.
     fn ass_text(&self, osd: &Osd<'_>) -> String {
         use windows::Win32::Graphics::Gdi::{
-            FW_BOLD, GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
+            GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, FW_BOLD, TEXTMETRICW,
         };
         let mut lf = LOGFONTW::default();
         unsafe {
@@ -1089,6 +1196,10 @@ impl MpvPlayer {
     /// Audio tracks of the loaded file, in stream order.
     pub fn audio_tracks(&self) -> Vec<AudioTrack> {
         let current_aid = self.get_i64("aid");
+        let props = Props {
+            api: self.api,
+            handle: self.handle,
+        };
         let mut tracks = Vec::new();
         for (prefix, id) in self.tracks_of_type("audio") {
             let title = self.get_string(&format!("{prefix}title"));
@@ -1102,6 +1213,7 @@ impl MpvPlayer {
                 .get_i64(&format!("{prefix}demux-channel-count"))
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
+            let bitrate_kbps = props.track_bitrate_kbps(&prefix);
             let selected = match current_aid {
                 Some(aid) => aid == id,
                 None => self.get_flag(&format!("{prefix}selected")),
@@ -1113,6 +1225,7 @@ impl MpvPlayer {
                 language,
                 codec,
                 channels,
+                bitrate_kbps,
                 selected,
             });
         }
@@ -1159,7 +1272,11 @@ impl MpvPlayer {
         self.select_audio_track_at(&tracks, pos)
     }
 
-    fn select_audio_track_at(&self, tracks: &[AudioTrack], pos: usize) -> Option<(AudioTrack, usize)> {
+    fn select_audio_track_at(
+        &self,
+        tracks: &[AudioTrack],
+        pos: usize,
+    ) -> Option<(AudioTrack, usize)> {
         let mut chosen = tracks[pos].clone();
         if !self.set("aid", &chosen.id.to_string()) || self.get_i64("aid") != Some(chosen.id) {
             return None;

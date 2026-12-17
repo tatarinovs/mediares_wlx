@@ -866,6 +866,7 @@ impl VideoView {
             t.selected = t.id == track.id;
         }
         self.info.audio_codec = track.codec.clone();
+        self.info.audio_bitrate_kbps = track.bitrate_kbps;
         self.info.audio_channels = track.channels;
         self.info.audio_lang = track.language.clone();
     }
@@ -922,6 +923,32 @@ impl VideoView {
                         Player::Mpv(player) => player.decoding_mode(),
                         Player::Mf(_) => None,
                     },
+                    "video_bitrate" => Some(
+                        osd.fields
+                            .get("video_bitrate")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .or_else(|| match &self.player {
+                                Player::Mpv(player) => {
+                                    player.live_video_bitrate_kbps().map(|k| k.to_string())
+                                }
+                                Player::Mf(_) => None,
+                            })
+                            .unwrap_or_default(),
+                    ),
+                    "audio_bitrate" => Some(
+                        osd.fields
+                            .get("audio_bitrate")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .or_else(|| match &self.player {
+                                Player::Mpv(player) => {
+                                    player.live_audio_bitrate_kbps().map(|k| k.to_string())
+                                }
+                                Player::Mf(_) => None,
+                            })
+                            .unwrap_or_default(),
+                    ),
                     _ => osd.fields.get(key).cloned(),
                 });
                 self.player.render(Some(Osd {
@@ -1359,6 +1386,19 @@ impl VideoView {
                     self.error = None;
                     self.loaded = true;
                     self.audio_tracks = self.player.audio_tracks();
+                    if let Some(active) = self.audio_tracks.iter().find(|t| t.selected) {
+                        self.info.audio_codec = active
+                            .codec
+                            .clone()
+                            .or_else(|| self.info.audio_codec.take());
+                        self.info.audio_bitrate_kbps =
+                            active.bitrate_kbps.or(self.info.audio_bitrate_kbps);
+                        self.info.audio_channels = active.channels.or(self.info.audio_channels);
+                        self.info.audio_lang = active
+                            .language
+                            .clone()
+                            .or_else(|| self.info.audio_lang.take());
+                    }
                     self.refresh_subtitle_button();
                     if self.chapters.is_empty() {
                         self.chapters = self.player.chapters();

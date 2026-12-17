@@ -613,9 +613,9 @@ macro_rules! metadata {
 metadata!(crate::exif::ExifInfo, 2, 2);
 #[cfg(feature = "tags")]
 metadata!(crate::audio_tags::AudioTags, 3, 2);
-metadata!(crate::video_frame::VideoMeta, 4, 5);
+metadata!(crate::video_frame::VideoMeta, 4, 6);
 metadata!(crate::mf_audio::AudioStreamMeta, 5, 1);
-metadata!(crate::video_tags::VideoTags, 6, 4);
+metadata!(crate::video_tags::VideoTags, 6, 5);
 metadata!((u32, u32), 7, 1);
 metadata!(crate::image_decode::PixelFormat, 8, 1);
 metadata!(Vec<crate::wic_decode::TiffPage>, 9, 1);
@@ -1192,6 +1192,8 @@ impl JsonCodec for crate::video_frame::VideoMeta {
         }
         w.str_opt("codec", self.codec.as_deref());
         w.u32_opt("bitrate_kbps", self.bitrate_kbps);
+        w.u32_opt("video_bitrate_kbps", self.video_bitrate_kbps);
+        w.u32_opt("audio_bitrate_kbps", self.audio_bitrate_kbps);
         w.str_opt("audio_codec", self.audio_codec.as_deref());
         w.u32_opt("audio_channels", self.audio_channels);
         w.u32_opt("audio_sample_rate", self.audio_sample_rate);
@@ -1215,6 +1217,12 @@ impl JsonCodec for crate::video_frame::VideoMeta {
                 "frame_rate" => v.frame_rate = p.parse_f64()?,
                 "codec" => v.codec = p.parse_opt(JsonParser::parse_str)?,
                 "bitrate_kbps" => v.bitrate_kbps = p.parse_opt(JsonParser::parse_u32)?,
+                "video_bitrate_kbps" => {
+                    v.video_bitrate_kbps = p.parse_opt(JsonParser::parse_u32)?;
+                }
+                "audio_bitrate_kbps" => {
+                    v.audio_bitrate_kbps = p.parse_opt(JsonParser::parse_u32)?;
+                }
                 "audio_codec" => v.audio_codec = p.parse_opt(JsonParser::parse_str)?,
                 "audio_channels" => v.audio_channels = p.parse_opt(JsonParser::parse_u32)?,
                 "audio_sample_rate" => v.audio_sample_rate = p.parse_opt(JsonParser::parse_u32)?,
@@ -1288,6 +1296,8 @@ impl JsonCodec for crate::video_tags::VideoTags {
         w.str_opt("audio_lang", self.audio_lang.as_deref());
         w.u32_opt("sub_streams", self.subtitle_streams);
         w.str_opt("sub_lang", self.subtitle_lang.as_deref());
+        w.u32_opt("video_bitrate_kbps", self.video_bitrate_kbps);
+        w.u32_opt("audio_bitrate_kbps", self.audio_bitrate_kbps);
         w.key("chapters");
         w.buf.push('[');
         for (i, (time, name)) in self.chapters.iter().enumerate() {
@@ -1321,6 +1331,12 @@ impl JsonCodec for crate::video_tags::VideoTags {
                 "audio_lang" => v.audio_lang = p.parse_opt(JsonParser::parse_str)?,
                 "sub_streams" => v.subtitle_streams = p.parse_opt(JsonParser::parse_u32)?,
                 "sub_lang" => v.subtitle_lang = p.parse_opt(JsonParser::parse_str)?,
+                "video_bitrate_kbps" => {
+                    v.video_bitrate_kbps = p.parse_opt(JsonParser::parse_u32)?;
+                }
+                "audio_bitrate_kbps" => {
+                    v.audio_bitrate_kbps = p.parse_opt(JsonParser::parse_u32)?;
+                }
                 "chapters" => {
                     let mut chapters = Vec::new();
                     p.parse_arr(|p| {
@@ -1554,6 +1570,8 @@ mod tests {
                 frame_rate: 30000.0 / 1001.0,
                 codec: Some("HEVC".into()),
                 bitrate_kbps: Some(50000),
+                video_bitrate_kbps: Some(48500),
+                audio_bitrate_kbps: Some(640),
                 audio_codec: Some("AAC".into()),
                 audio_channels: Some(6),
                 audio_sample_rate: Some(48000),
@@ -1592,6 +1610,8 @@ mod tests {
                 audio_lang: Some("rus".into()),
                 subtitle_streams: Some(1),
                 subtitle_lang: Some("pt-BR".into()),
+                video_bitrate_kbps: Some(48500),
+                audio_bitrate_kbps: Some(640),
             },
         );
         roundtrip(&fixture, &(6000u32, 4000u32));
