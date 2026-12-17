@@ -32,7 +32,9 @@ file, no second copy is needed):
 
   1. Press F3 on any photo or video; in the viewer press S (or choose
      "Settings..." in the right-click menu).
-  2. Press "Register WDX".
+  2. Press "Register WDX" (after updating the plugin, also press "Update
+     detect string" on the "General" tab to open newly supported formats
+     and extensionless files).
   3. Restart Total Commander.
 
 If the button does not work, add it manually: "Configuration →
@@ -131,6 +133,11 @@ contain shortcuts. Thumbnails come from the target. Del moves the
 shortcut to the Recycle Bin, while saving a rotation updates the
 original file.
 
+Files without an extension are detected by content: images (JPEG,
+PNG/APNG, GIF, WebP, BMP, ICO) and — when libmpv-2.dll is present —
+video files open in the viewer (TC thumbnails and WDX fields are not
+supported for extensionless files).
+
 
 Temporary PNGs in %TEMP%\Mediares are cleaned up on viewer startup
 or another copy, once at least 24 hours old. The current file
@@ -210,6 +217,15 @@ the chapter title; chapters show as gaps in the bar.
 
 The tracks of a folder play on without gaps. Loudness can follow the
 ReplayGain tags (a setting).
+
+Folder playlist (Ctrl+L or context menu): a side panel listing files of
+the current type (audio, video, or photos with thumbnails). Double-click
+or Enter opens a file; Tab switches focus between the viewer and the
+panel. You can resize the panel by dragging its border; visibility
+(shown/hidden) is remembered separately for each media type (shown by
+default for audio). In the audio playlist, Ctrl+↑ and Ctrl+↓ reorder
+tracks and Del removes them from the queue (files on disk are untouched).
+The panel also works in full screen.
 
 
 4. FULL SCREEN, OSD, SLIDESHOW
@@ -474,6 +490,7 @@ the right-click menu. You can set:
     pixels as they are);
   * keeping the zoom on the next photo, skipping RAW files that have a
     JPEG twin;
+  * playlist thumbnail size for photos;
   * the mouse wheel: paging or zooming photos;
   * confirmation before moving to the Recycle Bin;
   * the OSD: where to show it, font size and family, color and contents;
@@ -482,11 +499,13 @@ the right-click menu. You can set:
   * auto-advance to the next file, repeat, shuffle;
   * resuming videos where they stopped, and how long they must be;
   * the frame preview over the progress bar, ReplayGain loudness;
+  * showing a placeholder when an audio track has no album cover;
   * the arrow-key seek step;
   * the format of saved frames (PNG or JPEG) and the contact sheet grid;
   * programs for "Open in editor" — separately for photos, video
     and audio;
-  * connecting the fields ("Register WDX" button).
+  * connecting the fields ("Register WDX" button) and updating the
+    detect string ("Update detect string" button).
 
 By default, mediares.ini is created next to the plugin file itself (when
 its folder is writable; otherwise Total Commander's plugin settings

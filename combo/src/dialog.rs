@@ -3,12 +3,18 @@
 //! Layouts and font sizes are written for 96 DPI; [`create_frame`], [`control`] and [`font`] scale
 //! them to the DPI of the window they go into.
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, COLOR_BTNFACE, HBRUSH, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::WindowsProgramming::GetPrivateProfileIntW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
 };
@@ -67,7 +73,7 @@ pub unsafe fn modal_owner(hwnd: HWND) -> HWND {
     GetAncestor(hwnd, GA_ROOT)
 }
 
-/// Creates a dialog frame centered over `owner`.
+/// Creates a dialog frame centered over `owner` with exact outer size.
 pub unsafe fn create_frame(
     owner: HWND,
     class: PCWSTR,
@@ -75,7 +81,45 @@ pub unsafe fn create_frame(
     width: i32,
     height: i32,
 ) -> Option<HWND> {
-    let (width, height) = (px(owner, width), px(owner, height));
+    create_frame_px(owner, class, title, px(owner, width), px(owner, height))
+}
+
+/// Creates a dialog frame centered over `owner` whose client area is `client_w × client_h` at 96 DPI.
+pub unsafe fn create_frame_client(
+    owner: HWND,
+    class: PCWSTR,
+    title: &str,
+    client_w: i32,
+    client_h: i32,
+) -> Option<HWND> {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let ex_style = WS_EX_DLGMODALFRAME;
+    let dpi = match GetDpiForWindow(owner) {
+        0 => 96,
+        d => d,
+    };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: px(owner, client_w),
+        bottom: px(owner, client_h),
+    };
+    let (width, height) = if AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi).is_ok()
+    {
+        (rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        (rc.right, rc.bottom)
+    };
+    create_frame_px(owner, class, title, width, height)
+}
+
+unsafe fn create_frame_px(
+    owner: HWND,
+    class: PCWSTR,
+    title: &str,
+    width: i32,
+    height: i32,
+) -> Option<HWND> {
     let mut rc = RECT::default();
     let (x, y) = if GetWindowRect(owner, &mut rc).is_ok() {
         (
@@ -116,6 +160,64 @@ pub unsafe fn create_frame(
     .ok()
 }
 
+/// Resolves Total Commander's `[Configuration] DarkMode` value:
+/// `1` = always on, `2` = follow Windows app mode, `0` (or anything else) = off.
+pub fn resolve_tc_dark_mode(mode: i32, system_dark: impl FnOnce() -> bool) -> bool {
+    match mode {
+        1 => true,
+        2 => system_dark(),
+        _ => false,
+    }
+}
+
+fn windows_apps_dark_mode() -> bool {
+    let mut val: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && val == 0
+}
+
+/// Returns whether Total Commander's own settings enable dark mode (`DarkMode=1` or `2` with dark Windows apps).
+pub fn tc_dark_mode() -> bool {
+    let Some(wincmd) = crate::tc_register::wincmd_ini() else {
+        return false;
+    };
+    let ini = HSTRING::from(wincmd.as_os_str());
+    let mode = unsafe { GetPrivateProfileIntW(w!("Configuration"), w!("DarkMode"), 0, &ini) };
+    resolve_tc_dark_mode(mode, windows_apps_dark_mode)
+}
+
+/// Enables or disables the dark titlebar on Windows 10/11.
+pub unsafe fn apply_dark_titlebar(hwnd: HWND, dark: bool) {
+    let value = BOOL::from(dark);
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&value as *const BOOL).cast(),
+        size_of::<BOOL>() as u32,
+    )
+    .is_err()
+    {
+        // Windows 10 builds 18985..20348 used attribute 19.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(19),
+            (&value as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
 /// Creates a child control with the given font. `style` is added to `WS_CHILD | WS_VISIBLE`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn control(
@@ -127,11 +229,27 @@ pub unsafe fn control(
     id: usize,
     font: HFONT,
 ) -> HWND {
-    control_px(
+    control_ex(parent, class, text, style, WINDOW_EX_STYLE(0), (x, y, w, h), id, font)
+}
+
+/// Creates a child control with extended window style and the given font.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn control_ex(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    ex_style: WINDOW_EX_STYLE,
+    (x, y, w, h): (i32, i32, i32, i32),
+    id: usize,
+    font: HFONT,
+) -> HWND {
+    control_ex_px(
         parent,
         class,
         text,
         style,
+        ex_style,
         (px(parent, x), px(parent, y), px(parent, w), px(parent, h)),
         id,
         font,
@@ -149,8 +267,23 @@ pub unsafe fn control_px(
     id: usize,
     font: HFONT,
 ) -> HWND {
+    control_ex_px(parent, class, text, style, WINDOW_EX_STYLE(0), (x, y, w, h), id, font)
+}
+
+/// Like [`control_ex`], for a rectangle already in pixels of `parent`'s monitor.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn control_ex_px(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    ex_style: WINDOW_EX_STYLE,
+    (x, y, w, h): (i32, i32, i32, i32),
+    id: usize,
+    font: HFONT,
+) -> HWND {
     let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
+        ex_style,
         class,
         &HSTRING::from(text),
         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
@@ -294,5 +427,19 @@ impl Drop for PopupMenu {
         unsafe {
             let _ = DestroyMenu(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_tc_dark_mode;
+
+    #[test]
+    fn tc_dark_mode_follows_only_tc_setting() {
+        assert!(!resolve_tc_dark_mode(0, || true));
+        assert!(!resolve_tc_dark_mode(-1, || true));
+        assert!(resolve_tc_dark_mode(1, || false));
+        assert!(resolve_tc_dark_mode(2, || true));
+        assert!(!resolve_tc_dark_mode(2, || false));
     }
 }

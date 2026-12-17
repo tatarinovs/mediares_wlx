@@ -668,13 +668,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
         }
         Command::ShowSettings => {
             let current = state.config.clone();
-            let new_config = access::suspend(hwnd, || {
-                settings_dialog::show(dialog::modal_owner(hwnd), &current)
+            access::suspend(hwnd, || {
+                settings_dialog::show(dialog::modal_owner(hwnd), &current, |config| {
+                    access::run(hwnd, (), || {
+                        if let Some(state) = get_live_state(hwnd) {
+                            state.apply_config(config.clone());
+                            refresh(state);
+                        }
+                    });
+                });
             });
-            if let (Some(config), Some(state)) = (new_config, get_live_state(hwnd)) {
-                state.apply_config(config);
-                refresh(state);
-            }
         }
         Command::Next | Command::Previous => {
             if state.navigate(command == Command::Next) {

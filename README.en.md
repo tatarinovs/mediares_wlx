@@ -42,13 +42,13 @@ HEIC, AVIF and JPEG XL may require codec extensions from Microsoft Store or [lib
 2. Open the archive in Total Commander and confirm installation.
 3. Select a media file and press **F3** to view it.
 
-In the WLX version, content features need separate registration: open a media file with F3, press **S**, click **“Register WDX”** and restart Total Commander.
+In the WLX version, content features need separate registration: open a media file with F3, press **S**, click **“Register WDX”** and restart Total Commander. After updating the plugin, also click **“Update detect string”** on the **General** tab so Total Commander opens newly supported formats and extensionless files with F3.
 
 You can also register them manually: **Configuration → Options → Plugins → Content plugins → Configure → Add**. Select “All files” and choose the installed `mediares.wlx64` (or `mediares.wlx`).
 
 ## Viewer
 
-The viewer (**F3** / **Ctrl+Q**) also provides thumbnails for Total Commander (photos, video frames or audio cover art) and supports Windows shortcuts (`.lnk`).
+The viewer (**F3** / **Ctrl+Q**) also provides thumbnails for Total Commander (photos, video frames or audio cover art) and supports Windows shortcuts (`.lnk`). Files without an extension are detected by content: images (JPEG, PNG/APNG, GIF, WebP, BMP, ICO) and, when [libmpv](#additional-codecs-libmpv) is present, video files (TC thumbnails and WDX fields are not supported for extensionless files).
 
 ### Photos
 
@@ -84,9 +84,9 @@ Features:
 
 ![Audio playback](docs/screenshots/audio.png)
 
-In the **F3** viewer, press **Ctrl+L** or select **Folder playlist** in the context menu to show or hide the side panel. The list shows files of the current type (audio, video or photos) and includes photo thumbnails. Double-click a row or press **Enter** on a selected row to open the file. The panel also works in full screen.
+In the **F3** viewer, press **Ctrl+L** or select **Folder playlist** in the context menu to show or hide the side panel. The list shows files of the current type (audio, video or photos) and includes photo thumbnails (their size can be adjusted on the **Photo** tab). Double-click a row or press **Enter** on a selected row to open the file, and press **Tab** to switch focus between the viewer and the panel. You can resize the panel by dragging its border; its visibility (shown/hidden) is remembered separately for each media type (shown by default for audio). The panel also works in full screen.
 
-The panel opens automatically for audio. You can change this in the video and audio settings.
+![Folder playlist](docs/screenshots/audio+pl.png)
 
 Select an audio track and press **Ctrl+↑** or **Ctrl+↓** to move it, or **Del** to remove it from the queue. Edits apply to the current viewer window and leave the files on disk. The video and audio settings also let you hide the placeholder for tracks without a cover.
 
