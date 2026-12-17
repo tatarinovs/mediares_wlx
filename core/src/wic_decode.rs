@@ -191,10 +191,13 @@ pub fn decode_gray_fitted(input: Input<'_>, fit: (u32, u32)) -> Option<(GrayImag
     let _com = ComScope::new();
     let Frame { frame, factory, .. } = &open_frame(input, 0)?;
     let (w, h) = frame_size(frame)?;
-    if w > MAX_DIMENSION || h > MAX_DIMENSION || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    if w == 0 || h == 0 {
         return None;
     }
     let (tw, th) = crate::image_decode::fitted_size((w, h), fit);
+    if !crate::image_decode::valid_dimensions(tw, th) {
+        return None;
+    }
     let mut gray = crate::image_decode::zeroed_bytes(tw as usize * th as usize)?;
     unsafe {
         let mut source: IWICBitmapSource = frame.cast().ok()?;
@@ -225,7 +228,7 @@ pub fn decode_gray_fitted(input: Input<'_>, fit: (u32, u32)) -> Option<(GrayImag
 /// Decodes frame `frame` to RGBA, fitted into `fit` (aspect kept, never enlarged) when given,
 /// along with the frame's full size (before the turn). Decoders that can (HEIF, JPEG) produce the
 /// smaller picture directly, which is several times faster than decoding it whole. The size
-/// limits apply to the full frame, so a picture is either shown at every size or not at all.
+/// limits apply to the decoded output, so oversized images can still be shown fitted to the screen.
 /// The picture is turned by the EXIF `orientation` (1..=8) on the way: the turn is a step of the
 /// decoding pipeline, so the picture is not copied once more to turn it.
 pub fn decode_turned(
@@ -237,12 +240,15 @@ pub fn decode_turned(
     let _com = ComScope::new();
     let Frame { frame, factory, .. } = &open_frame(input, frame)?;
     let (w, h) = frame_size(frame)?;
-    if w > MAX_DIMENSION || h > MAX_DIMENSION || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    if w == 0 || h == 0 {
         return None;
     }
     let (tw, th) = fit.map_or((w, h), |(fw, fh)| {
         crate::image_decode::fitted_size((w, h), (fw, fh))
     });
+    if !crate::image_decode::valid_dimensions(tw, th) {
+        return None;
+    }
     let transform = transform_for(orientation);
     let (ow, oh) = if (5..=8).contains(&orientation) {
         (th, tw)
@@ -548,5 +554,32 @@ mod tests {
             super::decode_gray_fitted(super::Input::Memory(&png), (32, 32)).expect("png gray");
         assert_eq!(full, (81, 61));
         assert_eq!(gray.width().max(gray.height()), 32);
+    }
+
+    #[test]
+    fn oversized_image_decodes_when_fitted_and_rejects_whole() {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
+        // Exceeds MAX_DIMENSION (and therefore valid_dimensions) without allocating hundreds of MB in the test.
+        let (w, h) = (super::MAX_DIMENSION + 1, 64u32);
+        let raw = vec![128u8; (w * h) as usize];
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+            .write_image(&raw, w, h, ExtendedColorType::L8)
+            .unwrap();
+
+        let input = super::Input::Memory(&png);
+        assert!(super::decode_turned(input, 0, None, 1).is_none());
+        assert!(super::decode_whole_cancellable(input, 0, &|| false).is_none());
+
+        let (fitted, full) =
+            super::decode_turned(input, 0, Some((1920, 1080)), 1).expect("fitted decode");
+        assert_eq!(full, (w, h));
+        assert!(fitted.width() <= 1920 && fitted.height() <= 1080);
+
+        let (gray, full) =
+            super::decode_gray_fitted(input, (256, 256)).expect("gray fitted decode");
+        assert_eq!(full, (w, h));
+        assert!(gray.width() <= 256 && gray.height() <= 256);
     }
 }

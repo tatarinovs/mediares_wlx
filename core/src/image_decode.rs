@@ -14,12 +14,18 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use crate::probe::MediaType;
 
 /// Largest decoded image we accept (pixels). Bounds memory inside the host process.
+#[cfg(target_pointer_width = "32")]
 pub const MAX_PIXELS: u64 = 64_000_000;
+#[cfg(not(target_pointer_width = "32"))]
+pub const MAX_PIXELS: u64 = 200_000_000;
+#[cfg(target_pointer_width = "32")]
 pub const MAX_DIMENSION: u32 = 16_384;
+#[cfg(not(target_pointer_width = "32"))]
+pub const MAX_DIMENSION: u32 = 32_768;
 #[cfg(target_pointer_width = "32")]
 const MAX_DECODER_ALLOC: u64 = 256 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
-const MAX_DECODER_ALLOC: u64 = 512 * 1024 * 1024;
+const MAX_DECODER_ALLOC: u64 = 1024 * 1024 * 1024;
 /// Encoded previews are bounded independently from their decoded dimensions.
 pub const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 
@@ -181,7 +187,11 @@ pub fn set_external_decoder(
     preferred: &'static [&'static str],
     decode: PictureDecoder,
 ) {
-    let _ = EXTERNAL.set(ExternalDecoder { extensions, preferred, decode });
+    let _ = EXTERNAL.set(ExternalDecoder {
+        extensions,
+        preferred,
+        decode,
+    });
 }
 
 fn external_for(path: &Path) -> Option<&'static ExternalDecoder> {
@@ -528,7 +538,10 @@ pub fn header_needs_codec(path: &Path) -> bool {
 pub fn header_dimensions(path: &Path) -> Option<(u32, u32)> {
     if crate::icons::handles(path) {
         let icons = crate::icons::IconFile::open(path)?;
-        let entry = icons.entries.iter().max_by_key(|e| (e.width * e.height, e.bits))?;
+        let entry = icons
+            .entries
+            .iter()
+            .max_by_key(|e| (e.width * e.height, e.bits))?;
         return Some((entry.width, entry.height));
     }
     if crate::svg::handles(path) {
@@ -892,7 +905,7 @@ mod gif_tests {
             0, 0, 0, 255, 255, 255, // GCT
             0x21, 0xF9, 4, 0, 0, 0, 0, 0, // GCE extension
             0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, // Image Descriptor #1
-            2, 2, 0x44, 0x01, 0, // LZW min=2, 2-byte sub-block, terminator
+            2, 2, 0x44, 0x01, 0,    // LZW min=2, 2-byte sub-block, terminator
             0x3B, // Trailer
         ];
         assert!(!gif_has_multiple_frames(Cursor::new(&one_frame)));
@@ -967,12 +980,7 @@ mod gif_tests {
         let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
         let mut png_bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png_bytes)
-            .write_image(
-                img.as_raw(),
-                3,
-                2,
-                image::ExtendedColorType::Rgba8,
-            )
+            .write_image(img.as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
             .unwrap();
         std::fs::write(&path, png_bytes).unwrap();
 

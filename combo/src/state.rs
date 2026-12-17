@@ -844,7 +844,10 @@ impl ViewerState {
 
     /// Queues the whole picture when zoom needs more pixels than the fitted copy provides.
     fn request_whole(&mut self) {
-        let fitted = self.image.as_ref().is_some_and(|img| !img.is_whole());
+        let fitted = self.image.as_ref().is_some_and(|img| {
+            !img.is_whole()
+                && mediares_core::image_decode::valid_dimensions(img.full.0, img.full.1)
+        });
         if fitted && self.whole_upright.is_none() && self.whole_pending.is_none() {
             let kind = self.current_kind();
             self.whole_pending =
