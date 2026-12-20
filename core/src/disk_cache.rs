@@ -617,7 +617,7 @@ metadata!(crate::video_frame::VideoMeta, 4, 6);
 metadata!(crate::mf_audio::AudioStreamMeta, 5, 1);
 metadata!(crate::video_tags::VideoTags, 6, 5);
 metadata!((u32, u32), 7, 1);
-metadata!(crate::image_decode::PixelFormat, 8, 1);
+metadata!(crate::image_decode::PixelFormat, 8, 2);
 metadata!(Vec<crate::wic_decode::TiffPage>, 9, 1);
 metadata!(crate::image_meta::ImageExtraMeta, 14, 5);
 
@@ -1380,20 +1380,27 @@ impl JsonCodec for crate::image_decode::PixelFormat {
     fn to_json(&self) -> Option<String> {
         let mut w = ObjWriter::new();
         w.u32_val("bits_per_channel", self.bits_per_channel);
+        w.u32_val("bits_per_pixel", self.bits_per_pixel);
         w.u32_val("channels", self.channels);
         w.bool_val("alpha", self.alpha);
+        w.str_opt("compression", self.compression.as_deref());
         Some(w.finish())
     }
 
     fn from_json(s: &str) -> Option<Self> {
-        let (mut bits, mut ch, mut alpha) = (0, 0, false);
-        let (mut seen_bits, mut seen_ch, mut seen_alpha) = (false, false, false);
+        let (mut bits, mut bpp, mut ch, mut alpha, mut compression) = (0, 0, 0, false, None);
+        let (mut seen_bits, mut seen_bpp, mut seen_ch, mut seen_alpha) =
+            (false, false, false, false);
         let mut p = JsonParser::new(s);
         p.parse_obj(|k, p| {
             match k {
                 "bits_per_channel" => {
                     bits = p.parse_u32()?;
                     seen_bits = true;
+                }
+                "bits_per_pixel" => {
+                    bpp = p.parse_u32()?;
+                    seen_bpp = true;
                 }
                 "channels" => {
                     ch = p.parse_u32()?;
@@ -1403,15 +1410,18 @@ impl JsonCodec for crate::image_decode::PixelFormat {
                     alpha = p.parse_bool()?;
                     seen_alpha = true;
                 }
+                "compression" => compression = p.parse_opt(JsonParser::parse_str)?,
                 _ => p.skip_value()?,
             }
             Some(())
         })?;
         p.finish()?;
-        (seen_bits && seen_ch && seen_alpha).then_some(Self {
+        (seen_bits && seen_bpp && seen_ch && seen_alpha).then_some(Self {
             bits_per_channel: bits,
+            bits_per_pixel: bpp,
             channels: ch,
             alpha,
+            compression,
         })
     }
 }
@@ -1619,8 +1629,10 @@ mod tests {
             &fixture,
             &crate::image_decode::PixelFormat {
                 bits_per_channel: 16,
+                bits_per_pixel: 64,
                 channels: 4,
                 alpha: true,
+                compression: Some("ZIP (Deflate)".into()),
             },
         );
         roundtrip(

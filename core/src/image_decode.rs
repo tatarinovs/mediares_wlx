@@ -562,13 +562,17 @@ pub fn header_dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// How a standard image stores its pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PixelFormat {
     /// 8 for most pictures; 16 for 16-bit PNG/TIFF, 10-12 for HDR HEIC/AVIF, 32 for float.
     pub bits_per_channel: u32,
+    /// Stored pixel width. This differs from bits per channel for indexed images and packed pixels.
+    pub bits_per_pixel: u32,
     pub channels: u32,
     /// Has an alpha channel (it may still be fully opaque).
     pub alpha: bool,
+    /// Compression method when it can be identified from the container header.
+    pub compression: Option<String>,
 }
 
 /// [`PixelFormat`] of a standard image from its header, without decoding. SVG has none.
@@ -584,8 +588,10 @@ pub fn header_pixel_format(path: &Path) -> Option<PixelFormat> {
     if let Some(sof) = crate::jpeg::read_frame_header(&mut file) {
         return Some(PixelFormat {
             bits_per_channel: sof.precision.into(),
+            bits_per_pixel: u32::from(sof.precision) * u32::from(sof.components),
             channels: sof.components.into(),
             alpha: false,
+            compression: header_compression(path),
         });
     }
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -596,9 +602,125 @@ pub fn header_pixel_format(path: &Path) -> Option<PixelFormat> {
     let channels = u32::from(original.channel_count());
     (channels > 0).then(|| PixelFormat {
         bits_per_channel: u32::from(original.bits_per_pixel()) / channels,
+        bits_per_pixel: stored_bits_per_pixel(path)
+            .unwrap_or_else(|| u32::from(original.bits_per_pixel())),
         channels,
         alpha: decoder.color_type().has_alpha(),
+        compression: header_compression(path),
     })
+}
+
+/// Compression name from common image headers. It reads only a bounded prefix of the file.
+pub(crate) fn header_compression(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut data = vec![0; 64 * 1024];
+    let len = file.read(&mut data).ok()?;
+    data.truncate(len);
+    let d = data.as_slice();
+    if d.starts_with(b"GIF87a") || d.starts_with(b"GIF89a") {
+        return Some("LZW".into());
+    }
+    if d.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("ZIP (Deflate)".into());
+    }
+    if d.starts_with(&[0xff, 0xd8]) {
+        let mut i = 2;
+        while i + 4 <= d.len() {
+            if d[i] != 0xff {
+                return None;
+            }
+            while i < d.len() && d[i] == 0xff {
+                i += 1;
+            }
+            let marker = *d.get(i)?;
+            i += 1;
+            if marker == 0xc2 {
+                return Some("Progressive JPEG".into());
+            }
+            if matches!(marker, 0xc0 | 0xc1 | 0xc3..=0xcf | 0xd9 | 0xda) {
+                return Some("JPEG".into());
+            }
+            if matches!(marker, 0x01 | 0xd0..=0xd7) {
+                continue;
+            }
+            let size = usize::from(u16::from_be_bytes([*d.get(i)?, *d.get(i + 1)?]));
+            if size < 2 {
+                return None;
+            }
+            i = i.checked_add(size)?;
+        }
+        return None;
+    }
+    if d.starts_with(b"II*\0") || d.starts_with(b"MM\0*") {
+        return tiff_compression(d).map(|value| {
+            match value {
+                1 => "None",
+                2 => "CCITT RLE",
+                3 => "CCITT Group 3",
+                4 => "CCITT Group 4",
+                5 => "LZW",
+                6 | 7 => "JPEG",
+                8 | 32946 => "ZIP (Deflate)",
+                32773 => "PackBits",
+                _ => return value.to_string(),
+            }
+            .to_string()
+        });
+    }
+    None
+}
+
+fn stored_bits_per_pixel(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut h = [0; 29];
+    let len = file.read(&mut h).ok()?;
+    let h = &h[..len];
+    if h.starts_with(b"\x89PNG\r\n\x1a\n") && h.len() >= 26 && &h[12..16] == b"IHDR" {
+        let depth = u32::from(h[24]);
+        let channels = match h[25] {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => return None,
+        };
+        return depth.checked_mul(channels);
+    }
+    if (h.starts_with(b"GIF87a") || h.starts_with(b"GIF89a")) && h.len() >= 11 {
+        let flags = h[10];
+        if flags & 0x80 != 0 {
+            return Some(u32::from((flags & 7) + 1));
+        }
+        return None;
+    }
+    None
+}
+
+fn tiff_compression(d: &[u8]) -> Option<u16> {
+    let little = d.starts_with(b"II");
+    let u16_at = |i: usize| -> Option<u16> {
+        let b: [u8; 2] = d.get(i..i + 2)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let b: [u8; 4] = d.get(4..8)?.try_into().ok()?;
+    let ifd = usize::try_from(if little {
+        u32::from_le_bytes(b)
+    } else {
+        u32::from_be_bytes(b)
+    })
+    .ok()?;
+    let count = usize::try_from(u16_at(ifd)?).ok()?;
+    for n in 0..count {
+        let i = ifd.checked_add(2)?.checked_add(n.checked_mul(12)?)?;
+        if u16_at(i)? == 0x0103 {
+            return u16_at(i + 8);
+        }
+    }
+    None
 }
 
 /// `img` fitted into `max_w` x `max_h` (aspect kept) by averaging, like

@@ -54,6 +54,8 @@ pub const PHOTO_FIELDS: FieldGroups = &[
             f("width", n("Width")),
             f("height", n("Height")),
             f("mp", n("Megapixels")),
+            f("bpp", n("Bits per pixel")),
+            f("compression", n("Compression")),
             f("zoom", n("Zoom, %")),
             f("preview", n("\"RAW preview\" for an embedded preview")),
             f("page_of", n("\"page 2 / 5\" in a multi-page file")),

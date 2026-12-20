@@ -395,6 +395,8 @@ Photos:
   Image_AspectRatio              Aspect ratio (Ratio 3:2, 16:9 | Decimal 1.500)
   Image_Orientation              Orientation (Text: Landscape/Portrait/Square | Short: H/V/S | Angle | EXIF)
   Image_Bit_Depth                Bits per channel: 8, 16 for 16-bit PNG/TIFF, 10-12 for HDR HEIC/AVIF
+  Image_Bits_Per_Pixel           Bits per pixel: e.g. 24 for RGB, 8 for indexed PNG/GIF
+  Image_Compression              Compression method when identifiable (LZW, ZIP/Deflate, JPEG)
   Image_Has_Alpha                Whether there is an alpha channel (PNG, WebP, TIFF...)
   Image_Is_Animated              Whether the image is animated (GIF, APNG, WebP)
   Image_Pages                    Number of pages / frames (multipage TIFF or animation)

@@ -403,6 +403,8 @@ Total Commander умеет искать дубликаты по полю пла�
   Image_AspectRatio              Пропорции (Ratio 3:2, 16:9 | Decimal 1.500)
   Image_Orientation              Ориентация (Text: Landscape/Portrait/Square | Short: H/V/S | Angle | EXIF)
   Image_Bit_Depth                Бит на канал: 8, 16 у 16-битных PNG/TIFF, 10-12 у HDR HEIC/AVIF
+  Image_Bits_Per_Pixel           Бит на пиксел: например 24 для RGB, 8 для индексированного PNG/GIF
+  Image_Compression              Метод сжатия, если его удалось определить (LZW, ZIP/Deflate, JPEG)
   Image_Has_Alpha                Есть ли канал прозрачности (PNG, WebP, TIFF...)
   Image_Is_Animated              Есть ли анимация (GIF, APNG, WebP)
   Image_Pages                    Число страниц / кадров (многостраничный TIFF или анимация)

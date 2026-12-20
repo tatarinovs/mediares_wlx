@@ -174,8 +174,10 @@ pub fn pixel_format(path: &Path) -> Option<crate::image_decode::PixelFormat> {
     };
     (channels > 0).then_some(crate::image_decode::PixelFormat {
         bits_per_channel: bits / channels,
+        bits_per_pixel: bits,
         channels,
         alpha,
+        compression: crate::image_decode::header_compression(path),
     })
 }
 

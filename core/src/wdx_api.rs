@@ -124,6 +124,8 @@ fields! {
     ImageAspectRatio, "Image_AspectRatio", FT_STRINGW, "Ratio|Decimal", ImageSize, Image;
     ImageOrientation, "Image_Orientation", FT_STRINGW, "Text|Short|Angle|EXIF", ImageOrientation, Image;
     ImageBitDepth, "Image_Bit_Depth", FT_NUMERIC_32, "", PixelFormat, StandardImage;
+    ImageBitsPerPixel, "Image_Bits_Per_Pixel", FT_NUMERIC_32, "", PixelFormat, StandardImage;
+    ImageCompression, "Image_Compression", FT_STRINGW, "", PixelFormat, StandardImage;
     ImageHasAlpha, "Image_Has_Alpha", FT_BOOLEAN, "", PixelFormat, StandardImage;
     ImageSharpness, "Image_Sharpness", FT_NUMERIC_32, "", Sharpness, Image;
     ImageDpi, "Image_DPI", FT_NUMERIC_32, "", ImageExtra, Image;
@@ -540,6 +542,8 @@ fn compute_cancelled(
                 .flatten()?;
             return Some(match field {
                 ImageBitDepth => int(format.bits_per_channel),
+                ImageBitsPerPixel => int(format.bits_per_pixel),
+                ImageCompression => return format.compression.clone().map(Value::Text),
                 _ => Value::Bool(format.alpha),
             });
         }

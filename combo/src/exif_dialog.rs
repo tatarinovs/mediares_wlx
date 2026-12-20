@@ -397,6 +397,10 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                     tr("Bit depth"),
                     format!("{} {}", p.bits_per_channel, tr("bit")),
                 ));
+                rows.push((tr("Bits per pixel"), p.bits_per_pixel.to_string()));
+                if let Some(compression) = &p.compression {
+                    rows.push((tr("Compression"), compression.clone()));
+                }
                 if p.alpha {
                     rows.push((tr("Alpha channel"), tr("Yes").to_string()));
                 }
@@ -880,8 +884,10 @@ mod tests {
                 size: Some((1024, 1024)),
                 pixel: Some(PixelFormat {
                     bits_per_channel: 8,
+                    bits_per_pixel: 32,
                     channels: 4,
                     alpha: true,
+                    compression: Some("ZIP (Deflate)".into()),
                 }),
                 jpeg: false,
             },

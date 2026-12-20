@@ -880,6 +880,7 @@ fn osd_text(state: &ViewerState, zoom: Option<i32>) -> String {
     // Page fields are empty in a file of one page, dropping their `<...>` block.
     let paged = state.pages > 1;
     let page = |text: String| if paged { text } else { String::new() };
+    let pixel = mediares_core::cache::get_pixel_format(&state.file_path);
     osd_template::render(&state.config.photo_osd, |key| {
         file(key)
             .or_else(|| osd_template::exif_field(img.exif.as_ref(), key))
@@ -896,6 +897,14 @@ fn osd_text(state: &ViewerState, zoom: Option<i32>) -> String {
                     "width" => img.full.0.to_string(),
                     "height" => img.full.1.to_string(),
                     "mp" => format!("{:.2}", img.full.0 as f64 * img.full.1 as f64 / 1_000_000.0),
+                    "bpp" => pixel
+                        .as_ref()
+                        .map(|p| p.bits_per_pixel.to_string())
+                        .unwrap_or_default(),
+                    "compression" => pixel
+                        .as_ref()
+                        .and_then(|p| p.compression.clone())
+                        .unwrap_or_default(),
                     "zoom" => zoom.map(|z| z.to_string()).unwrap_or_default(),
                     "preview" => {
                         if img.is_preview {

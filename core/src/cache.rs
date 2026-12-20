@@ -713,7 +713,7 @@ fn pixel_format_cache() -> &'static MetaCache<crate::image_decode::PixelFormat> 
 pub fn get_pixel_format(path: &Path) -> Option<crate::image_decode::PixelFormat> {
     pixel_format_cache()
         .get_or_read(path, crate::image_decode::header_pixel_format)
-        .map(|f| *f)
+        .map(|f| (*f).clone())
 }
 
 pub fn is_pixel_format_cached(path: &Path) -> bool {
