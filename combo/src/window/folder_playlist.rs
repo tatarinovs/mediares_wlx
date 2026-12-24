@@ -1088,9 +1088,9 @@ unsafe extern "system" fn list_proc(
             (WM_KEYDOWN, key @ (0x2E | 0x26 | 0x28)) if key == 0x2E || super::ctrl_down() => {
                 use super::Command::*;
                 let cmd = match key {
-                    0x26 => MoveAudioQueueUp,
-                    0x28 => MoveAudioQueueDown,
-                    _ => RemoveFromAudioQueue,
+                    0x26 => MoveQueueUp,
+                    0x28 => MoveQueueDown,
+                    _ => RemoveFromQueue,
                 };
                 let _ = PostMessageW(
                     Some(viewer),

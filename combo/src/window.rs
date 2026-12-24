@@ -971,16 +971,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             state.toggle_folder_playlist();
             refresh(state);
         }
-        Command::RemoveFromAudioQueue | Command::MoveAudioQueueUp | Command::MoveAudioQueueDown => {
+        Command::RemoveFromQueue | Command::MoveQueueUp | Command::MoveQueueDown => {
             let Some(index) = state.folder_playlist.selected_entry() else {
                 return;
             };
             let direction = match command {
-                Command::MoveAudioQueueUp => Some(false),
-                Command::MoveAudioQueueDown => Some(true),
+                Command::MoveQueueUp => Some(false),
+                Command::MoveQueueDown => Some(true),
                 _ => None,
             };
-            if let Some(selected) = state.edit_audio_queue(index, direction) {
+            if let Some(selected) = state.edit_media_queue(index, direction) {
                 refresh(state);
                 state.folder_playlist.select_entry(selected);
             }
@@ -1326,12 +1326,14 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                 && (cmd != Command::ToggleFolderPlaylist || state.folder_playlist_group().is_some())
                 && (!matches!(
                     cmd,
-                    Command::RemoveFromAudioQueue
-                        | Command::MoveAudioQueueUp
-                        | Command::MoveAudioQueueDown
-                ) || (state.enabled_folder_playlist_group()
-                    == Some(mediares_core::probe::MediaGroup::Audio)
-                    && state.folder_playlist.selected_entry().is_some()))
+                    Command::RemoveFromQueue | Command::MoveQueueUp | Command::MoveQueueDown
+                ) || (matches!(
+                    state.enabled_folder_playlist_group(),
+                    Some(
+                        mediares_core::probe::MediaGroup::Audio
+                            | mediares_core::probe::MediaGroup::Video
+                    )
+                ) && state.folder_playlist.selected_entry().is_some()))
                 && (!matches!(cmd, Command::NextPage | Command::PreviousPage) || pages)
                 && (!matches!(
                     cmd,

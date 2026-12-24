@@ -768,10 +768,12 @@ impl ViewerState {
         self.update_queue_neighbors();
     }
 
-    pub fn edit_audio_queue(&mut self, index: usize, move_forward: Option<bool>) -> Option<usize> {
-        let group = Some(MediaGroup::Audio);
-        if self.enabled_folder_playlist_group() != group
-            || self.scan.is_some()
+    pub fn edit_media_queue(&mut self, index: usize, move_forward: Option<bool>) -> Option<usize> {
+        let group = self
+            .enabled_folder_playlist_group()
+            .filter(|g| matches!(g, MediaGroup::Audio | MediaGroup::Video))?;
+        let group = Some(group);
+        if self.scan.is_some()
             || self.dir_files.get(index).and_then(MediaEntry::group) != group
         {
             return None;
@@ -802,14 +804,14 @@ impl ViewerState {
             }
             self.dir_files.remove(index);
             self.current_idx -= usize::from(index < self.current_idx);
-            let next_audio = self.dir_files[index..]
+            let next_item = self.dir_files[index..]
                 .iter()
                 .position(|e| e.group() == group)
                 .map(|off| index + off);
-            let prev_audio = self.dir_files[..index]
+            let prev_item = self.dir_files[..index]
                 .iter()
                 .rposition(|e| e.group() == group);
-            next_audio.or(prev_audio).unwrap_or(self.current_idx)
+            next_item.or(prev_item).unwrap_or(self.current_idx)
         };
         self.dir_revision = self.dir_revision.wrapping_add(1);
         self.shuffle_played.clear();
@@ -1176,6 +1178,7 @@ impl ViewerState {
             seek_preview: self.config.seek_preview,
             defer_initial_video: self.defer_initial_video,
             deinterlace: self.config.deinterlace,
+            mpv_config: self.config.mpv_config.clone(),
         }
     }
 
@@ -2097,9 +2100,39 @@ mod tests {
 
         // Removing index 1 (b.mp3) while index 0 is playing should select the new index 1 (c.mp3),
         // not jump back to current_idx (0).
-        assert_eq!(state.edit_audio_queue(1, None), Some(1));
+        assert_eq!(state.edit_media_queue(1, None), Some(1));
         assert_eq!(state.dir_files.len(), 2);
         // Removing the last entry (index 1) should select the previous audio entry (index 0).
-        assert_eq!(state.edit_audio_queue(1, None), Some(0));
+        assert_eq!(state.edit_media_queue(1, None), Some(0));
+    }
+
+    #[test]
+    fn video_queue_is_editable_and_photo_queue_is_not() {
+        let entries: Vec<_> = ["a.mp4", "b.mkv", "c.avi"]
+            .into_iter()
+            .filter_map(|p| MediaEntry::resolve(PathBuf::from(p)))
+            .collect();
+        let mut state = ViewerState::test_stub(PathBuf::from("a.mp4"));
+        state.playlist_visibility = crate::config::FolderPlaylistVisibility::test_all();
+        state.dir_files = entries;
+        state.current_idx = 0;
+
+        assert_eq!(state.edit_media_queue(2, Some(false)), Some(1));
+        assert_eq!(state.dir_files[1].source(), Path::new("c.avi"));
+        assert_eq!(state.edit_media_queue(1, Some(true)), Some(2));
+        assert_eq!(state.dir_files[2].source(), Path::new("c.avi"));
+        assert_eq!(state.edit_media_queue(1, None), Some(1));
+        assert_eq!(state.dir_files.len(), 2);
+
+        let photos: Vec<_> = ["1.jpg", "2.jpg"]
+            .into_iter()
+            .filter_map(|p| MediaEntry::resolve(PathBuf::from(p)))
+            .collect();
+        let mut photo_state = ViewerState::test_stub(PathBuf::from("1.jpg"));
+        photo_state.playlist_visibility = crate::config::FolderPlaylistVisibility::test_all();
+        photo_state.dir_files = photos;
+        photo_state.current_idx = 0;
+        assert_eq!(photo_state.edit_media_queue(1, None), None);
+        assert_eq!(photo_state.edit_media_queue(1, Some(false)), None);
     }
 }

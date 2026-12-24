@@ -421,7 +421,7 @@ pub(super) unsafe fn build_controls(
         GROUPED,
         resume,
         FIELD - GROUPED - 4,
-        tr("Resume videos longer than"),
+        tr("Resume media longer than"),
         IDC_RESUME_VIDEO,
         cfg.resume_video,
     );
@@ -550,6 +550,51 @@ pub(super) unsafe fn build_controls(
         cfg.contact_sheet_rows,
         FIELD + 84,
         IDC_CONTACT_ROWS,
+    );
+
+    let mpv = below(seeking, 4);
+    section(tr("Video rendering (libmpv)"), mpv);
+    let mpv_row = row(mpv, 0);
+    let mpv_parent = current_parent();
+    control(
+        w!("STATIC"),
+        "mpv.conf:",
+        SS_LEFT,
+        (GROUPED, mpv_row + 3, 72, 20),
+        0,
+    );
+    let mpv_edit = control_ex_font(
+        w!("EDIT"),
+        &cfg.mpv_config,
+        tab | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        (GROUPED + 78, mpv_row - 1, 238, BUTTON_HEIGHT - 2),
+        IDC_MPV_CONFIG,
+        font,
+    );
+    if dark {
+        let _ = SetWindowTheme(mpv_edit, w!("DarkMode_Explorer"), None);
+    }
+    let mpv_hint = HSTRING::from(tr("not used (built-in defaults)"));
+    SendMessageW(
+        mpv_edit,
+        EM_SETCUEBANNER,
+        Some(WPARAM(1)),
+        Some(LPARAM(mpv_hint.as_ptr() as isize)),
+    );
+    add_tip(
+        mpv_parent,
+        mpv_edit,
+        tr("Path to mpv.conf with rendering profiles and shaders (used with libmpv-2.dll)"),
+    );
+    let mpv_clear = button(GROUPED + 320, mpv_row - 1, 24, "×", IDC_CLEAR_MPV_CONFIG);
+    add_tip(mpv_parent, mpv_clear, tr("Clear (use built-in defaults)"));
+    button(
+        GROUPED + 348,
+        mpv_row - 1,
+        78,
+        tr("Browse..."),
+        IDC_BROWSE_MPV_CONFIG,
     );
 
     // Page 2: Display

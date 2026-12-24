@@ -108,6 +108,9 @@ const IDC_CLEAR_AUDIO_EDITOR: i32 = 155;
 const IDC_RESUME_SUFFIX: i32 = 156;
 const IDC_DIVIDER: i32 = 157;
 const IDC_SECTION_TITLE: i32 = 158;
+const IDC_MPV_CONFIG: i32 = 159;
+const IDC_CLEAR_MPV_CONFIG: i32 = 160;
+const IDC_BROWSE_MPV_CONFIG: i32 = 161;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -172,7 +175,7 @@ const SEEK_STEPS: &[u32] = &[2, 3, 5, 10, 15, 20, 30, 60];
 /// Minutes, as seconds.
 const RESUME_THRESHOLDS: &[u32] = &[60, 120, 180, 300, 600, 900, 1800];
 const GRID_SIZES: &[u32] = &[2, 3, 4, 5, 6, 8];
-const FONT_FAMILIES: &[&str] = &[
+const FALLBACK_FONT_FAMILIES: &[&str] = &[
     "Segoe UI",
     "Segoe UI Light",
     "Segoe UI Semibold",
@@ -312,7 +315,14 @@ pub unsafe fn show<F: FnMut(&ViewerConfig)>(
         }),
         grid_columns: with_current(GRID_SIZES, current.contact_sheet_columns, |a, b| a == b),
         grid_rows: with_current(GRID_SIZES, current.contact_sheet_rows, |a, b| a == b),
-        font_families: with_current_str(FONT_FAMILIES, &current.osd_font_name),
+        font_families: {
+            let installed = gdi::installed_fonts();
+            if installed.is_empty() {
+                with_current_str(FALLBACK_FONT_FAMILIES, &current.osd_font_name)
+            } else {
+                with_current_str(&installed, &current.osd_font_name)
+            }
+        },
         background_brush: std::cell::RefCell::new(gdi::solid_brush(current.photo_background)),
         preview_font: std::cell::RefCell::new(dialog::font(dlg, &current.osd_font_name, -14)),
         registration: std::cell::RefCell::new(Registration::find()),
@@ -364,9 +374,12 @@ fn with_current<T: Copy + PartialOrd>(
 
 /// Like [`with_current`], for the font family combo: a name not in `standard` (set in the INI by
 /// hand) is kept, compared case-insensitively.
-fn with_current_str(standard: &[&str], current: &str) -> Vec<String> {
-    let mut options: Vec<String> = standard.iter().map(ToString::to_string).collect();
-    if !options.iter().any(|o| o.eq_ignore_ascii_case(current)) {
+fn with_current_str<S: AsRef<str>>(standard: &[S], current: &str) -> Vec<String> {
+    let mut options: Vec<String> = standard
+        .iter()
+        .map(|s| s.as_ref().to_string())
+        .collect();
+    if !current.trim().is_empty() && !options.iter().any(|o| o.eq_ignore_ascii_case(current)) {
         options.push(current.to_string());
     }
     options
@@ -1124,6 +1137,7 @@ unsafe fn collect_config(dlg: HWND, ctx: &Context) -> ViewerConfig {
     cfg.photo_editor = edit_text(dlg, pages, IDC_PHOTO_EDITOR);
     cfg.video_editor = edit_text(dlg, pages, IDC_VIDEO_EDITOR);
     cfg.audio_editor = edit_text(dlg, pages, IDC_AUDIO_EDITOR);
+    cfg.mpv_config = edit_text(dlg, pages, IDC_MPV_CONFIG);
     cfg
 }
 
@@ -1157,6 +1171,7 @@ unsafe fn sync_control_states(dlg: HWND, ctx: &Context) {
         (IDC_PHOTO_EDITOR, IDC_CLEAR_PHOTO_EDITOR),
         (IDC_VIDEO_EDITOR, IDC_CLEAR_VIDEO_EDITOR),
         (IDC_AUDIO_EDITOR, IDC_CLEAR_AUDIO_EDITOR),
+        (IDC_MPV_CONFIG, IDC_CLEAR_MPV_CONFIG),
     ] {
         set_enabled(dlg, pages, clear_id, !edit_text(dlg, pages, edit_id).is_empty());
     }
@@ -1357,6 +1372,7 @@ unsafe fn reset_defaults(dlg: HWND, ctx: &Context) {
         (IDC_PHOTO_EDITOR, d.photo_editor.as_str()),
         (IDC_VIDEO_EDITOR, d.video_editor.as_str()),
         (IDC_AUDIO_EDITOR, d.audio_editor.as_str()),
+        (IDC_MPV_CONFIG, d.mpv_config.as_str()),
     ] {
         let _ = SetWindowTextW(item(dlg, pages, edit_id), &HSTRING::from(value));
     }
@@ -1433,6 +1449,36 @@ unsafe fn browse_program(dlg: HWND, pages: &Pages, edit_id: i32) {
                 format!("\"{picked}\" {args}")
             };
             let _ = SetWindowTextW(item(dlg, pages, edit_id), &HSTRING::from(text));
+            return;
+        }
+        if initial.is_empty() || CommDlgExtendedError() != FNERR_INVALIDFILENAME {
+            return;
+        }
+    }
+}
+
+unsafe fn browse_mpv_config(dlg: HWND, pages: &Pages) {
+    let current = edit_text(dlg, pages, IDC_MPV_CONFIG);
+    let filter = HSTRING::from(tr("mpv config (*.conf)\0*.conf\0All files (*.*)\0*.*\0"));
+    let title = HSTRING::from(tr("Choose mpv.conf"));
+    for initial in [current.as_str(), ""] {
+        let mut file = [0u16; 1024];
+        let name: Vec<u16> = initial.encode_utf16().take(file.len() - 1).collect();
+        file[..name.len()].copy_from_slice(&name);
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: dlg,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(file.as_mut_ptr()),
+            nMaxFile: file.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+            let picked = String::from_utf16_lossy(&file[..len]);
+            let _ = SetWindowTextW(item(dlg, pages, IDC_MPV_CONFIG), &HSTRING::from(picked));
             return;
         }
         if initial.is_empty() || CommDlgExtendedError() != FNERR_INVALIDFILENAME {
@@ -1541,6 +1587,11 @@ unsafe extern "system" fn wnd_proc(
                     IDC_CLEAR_PHOTO_EDITOR => clear_editor(hwnd, ctx, IDC_PHOTO_EDITOR),
                     IDC_CLEAR_VIDEO_EDITOR => clear_editor(hwnd, ctx, IDC_VIDEO_EDITOR),
                     IDC_CLEAR_AUDIO_EDITOR => clear_editor(hwnd, ctx, IDC_AUDIO_EDITOR),
+                    IDC_BROWSE_MPV_CONFIG => {
+                        browse_mpv_config(hwnd, &ctx.pages);
+                        sync_control_states(hwnd, ctx);
+                    }
+                    IDC_CLEAR_MPV_CONFIG => clear_editor(hwnd, ctx, IDC_MPV_CONFIG),
                     IDC_REGISTER_WDX => register_wdx(hwnd, ctx),
                     IDC_UPDATE_DETECT => update_detect_string(hwnd, ctx),
                     IDC_PHOTO_OSD => edit_osd_template(hwnd, ctx, false),
@@ -1592,12 +1643,15 @@ mod tests {
     #[test]
     fn custom_font_is_kept_case_insensitively() {
         assert_eq!(
-            with_current_str(FONT_FAMILIES, "segoe ui").len(),
-            FONT_FAMILIES.len()
+            with_current_str(FALLBACK_FONT_FAMILIES, "segoe ui").len(),
+            FALLBACK_FONT_FAMILIES.len()
         );
-        assert!(
-            with_current_str(FONT_FAMILIES, "Comic Sans MS").contains(&"Comic Sans MS".to_string())
-        );
+        assert!(with_current_str(FALLBACK_FONT_FAMILIES, "Comic Sans MS")
+            .contains(&"Comic Sans MS".to_string()));
+        let dynamic = vec!["Arial".to_string(), "Verdana".to_string()];
+        assert_eq!(with_current_str(&dynamic, "arial").len(), 2);
+        assert_eq!(with_current_str(&dynamic, "   ").len(), 2);
+        assert!(with_current_str(&dynamic, "Consolas").contains(&"Consolas".to_string()));
     }
 
     #[test]

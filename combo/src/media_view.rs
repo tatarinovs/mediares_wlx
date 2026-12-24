@@ -122,12 +122,13 @@ fn file_name(path: &Path) -> String {
 /// The viewer configuration a file open needs, bundled so `open` stays under the lint's limit.
 pub struct OpenOptions {
     pub resume: bool,
-    /// Videos shorter than this (seconds) never offer to resume.
+    /// Media shorter than this (seconds) never offers to resume.
     pub resume_threshold: f64,
     pub replay_gain: bool,
     pub seek_preview: bool,
     pub defer_initial_video: bool,
     pub deinterlace: crate::config::Deinterlace,
+    pub mpv_config: String,
 }
 
 impl Drop for MediaView {
@@ -178,7 +179,7 @@ impl MediaView {
                 Content::Video(v) if kind == MediaType::Video => {
                     v.open(path, area, floating_bar, &options)
                 }
-                Content::Audio(a) if kind == MediaType::Audio => a.open(path, options.replay_gain),
+                Content::Audio(a) if kind == MediaType::Audio => a.open(path, &options),
                 _ => false,
             };
             let same_kind = matches!(
@@ -200,6 +201,11 @@ impl MediaView {
                 view.seek_preview_enabled = options.seek_preview;
                 view.ab_loop = (None, None);
                 view.file_name = file_name(path);
+                if let Content::Audio(a) = &mut view.content {
+                    if let Some(t) = a.take_resumed() {
+                        view.show_resumed(t);
+                    }
+                }
                 view.layout();
                 return Some(view);
             }
@@ -213,11 +219,11 @@ impl MediaView {
                 Content::Video(Box::new(video))
             }
             MediaType::Audio => {
-                Content::Audio(Box::new(AudioView::new(viewer, path, options.replay_gain)?))
+                Content::Audio(Box::new(AudioView::new(viewer, path, &options)?))
             }
             _ => return None,
         };
-        let view = MediaView {
+        let mut view = MediaView {
             content,
             viewer,
             bar: BarControl::default(),
@@ -235,6 +241,11 @@ impl MediaView {
             press: None,
             click_toggled: false,
         };
+        if let Content::Audio(a) = &mut view.content {
+            if let Some(t) = a.take_resumed() {
+                view.show_resumed(t);
+            }
+        }
         view.layout();
         Some(view)
     }
@@ -269,7 +280,10 @@ impl MediaView {
                 v.set_resume(options.resume, options.resume_threshold);
                 v.set_deinterlace(options.deinterlace);
             }
-            Content::Audio(a) => a.set_replay_gain(options.replay_gain),
+            Content::Audio(a) => {
+                a.set_replay_gain(options.replay_gain);
+                a.set_resume(options.resume, options.resume_threshold);
+            }
         }
     }
 
@@ -918,21 +932,23 @@ impl MediaView {
         effects
     }
 
+    unsafe fn show_resumed(&mut self, t: f64) {
+        self.show_status(format!(
+            "{} {}",
+            tr("Resuming from"),
+            transport_bar::format_time(t)
+        ));
+    }
+
     pub unsafe fn on_event(&mut self, event: i32, param1: isize) -> EventEffect {
-        match &mut self.content {
-            Content::Video(v) => {
-                let effect = v.on_event(event, param1);
-                if let Some(t) = v.take_resumed() {
-                    self.show_status(format!(
-                        "{} {}",
-                        tr("Resuming from"),
-                        transport_bar::format_time(t)
-                    ));
-                }
-                effect
-            }
-            Content::Audio(a) => a.on_event(event, param1),
+        let (effect, resumed) = match &mut self.content {
+            Content::Video(v) => (v.on_event(event, param1), v.take_resumed()),
+            Content::Audio(a) => (a.on_event(event, param1), a.take_resumed()),
+        };
+        if let Some(t) = resumed {
+            self.show_resumed(t);
         }
+        effect
     }
 
     /// A: sets the loop start, then its end; a third press ends the loop.
@@ -1036,7 +1052,13 @@ impl MediaView {
                 self.start_loupe();
                 Some(EventEffect::None)
             }
-            (Content::Audio(a), PROGRESS_TIMER_ID) => Some(a.on_tick()),
+            (Content::Audio(a), PROGRESS_TIMER_ID) => {
+                let effect = a.on_tick();
+                if let Some(t) = a.take_resumed() {
+                    self.show_resumed(t);
+                }
+                Some(effect)
+            }
             (_, STATUS_TIMER_ID) => {
                 let _ = KillTimer(Some(self.viewer), STATUS_TIMER_ID);
                 self.status = None;

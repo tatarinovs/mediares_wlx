@@ -3,14 +3,15 @@
 use std::cell::RefCell;
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, IntersectClipRect,
-    Polygon, SelectClipRgn, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_QUALITY,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    NULL_PEN, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW, FillRect, GdiFlush,
+    GetDC, IntersectClipRect, Polygon, ReleaseDC, SelectClipRgn, SelectObject, SetBkMode,
+    SetDCBrushColor, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    DC_BRUSH, DEFAULT_CHARSET, DEFAULT_QUALITY, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, FW_BOLD,
+    FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, NULL_PEN, OUT_DEFAULT_PRECIS,
+    SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -52,6 +53,54 @@ pub unsafe fn create_font(face: &str, height: i32, bold: bool) -> Font {
         0,
         &HSTRING::from(face),
     ))
+}
+
+unsafe extern "system" fn enum_font_proc(
+    lpelfe: *const LOGFONTW,
+    _lpntme: *const TEXTMETRICW,
+    _font_type: u32,
+    lparam: LPARAM,
+) -> i32 {
+    if lpelfe.is_null() || lparam.0 == 0 {
+        return 1;
+    }
+    let fonts = &mut *(lparam.0 as *mut Vec<String>);
+    let face = &(*lpelfe).lfFaceName;
+    let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    let name = String::from_utf16_lossy(&face[..len]);
+    let name = name.trim();
+    if !name.is_empty() && !name.starts_with('@') {
+        fonts.push(name.to_owned());
+    }
+    1
+}
+
+/// Returns all installed horizontal font family names, sorted and deduplicated case-insensitively.
+pub unsafe fn installed_fonts() -> Vec<String> {
+    let dc = GetDC(None);
+    if dc.is_invalid() {
+        return Vec::new();
+    }
+    let lf = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let mut fonts = Vec::<String>::new();
+    EnumFontFamiliesExW(
+        dc,
+        &lf,
+        Some(enum_font_proc),
+        LPARAM(&mut fonts as *mut _ as isize),
+        0,
+    );
+    ReleaseDC(None, dc);
+    fonts.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    fonts
 }
 
 pub unsafe fn solid_brush(color: u32) -> Brush {
@@ -323,4 +372,21 @@ pub unsafe fn with_buffer(hdc: HDC, width: i32, height: i32, dirty: RECT, paint:
             list.remove(0);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_fonts_are_non_empty_sorted_unique_and_horizontal() {
+        let fonts = unsafe { installed_fonts() };
+        assert!(!fonts.is_empty());
+        assert!(fonts.iter().all(|f| !f.is_empty() && !f.starts_with('@')));
+        for pair in fonts.windows(2) {
+            let a = pair[0].to_ascii_lowercase();
+            let b = pair[1].to_ascii_lowercase();
+            assert!(a < b, "expected sorted unique fonts: {pair:?}");
+        }
+    }
 }

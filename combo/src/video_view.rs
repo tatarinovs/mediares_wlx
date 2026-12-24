@@ -189,9 +189,9 @@ impl Player {
         }
     }
 
-    unsafe fn new(surface: HWND, viewer: HWND) -> Option<Self> {
+    unsafe fn new(surface: HWND, viewer: HWND, mpv_config: &str) -> Option<Self> {
         if playback_mpv::available() {
-            if let Some(p) = MpvPlayer::new(surface, viewer) {
+            if let Some(p) = MpvPlayer::new(surface, viewer, mpv_config) {
                 return Some(Self::Mpv(p));
             }
         }
@@ -510,9 +510,21 @@ struct Step {
 }
 
 /// Playback speeds `[` / `]` step through.
-const RATES: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const RATES: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// Speed while stepping: frames arrive slower than the render tick, so it stops on the next one.
 const STEP_RATE: f64 = 0.25;
+
+fn step_rate(current: f64, faster: Option<bool>) -> f64 {
+    let at = RATES
+        .iter()
+        .position(|&r| r >= current)
+        .unwrap_or(RATES.len() - 1);
+    match faster {
+        None => 1.0,
+        Some(true) => RATES[(at + 1).min(RATES.len() - 1)],
+        Some(false) => RATES[at.saturating_sub(1)],
+    }
+}
 
 /// Font and colour of the OSD (the viewer config's OSD settings).
 #[derive(Clone, PartialEq)]
@@ -548,6 +560,7 @@ impl VideoView {
         path: &Path,
         area: RECT,
         floating_bar: bool,
+        mpv_config: &str,
     ) -> Option<(Surface, Player, VideoMeta, bool)> {
         let (mut info, mut write_sharing) = Player::probe_meta(path)?;
         let (x, y, w, h) = surface_rect(area, floating_bar, playback_mpv::available());
@@ -561,7 +574,7 @@ impl VideoView {
             },
             true,
         )?;
-        let player = Player::new(surface.0, viewer)?;
+        let player = Player::new(surface.0, viewer, mpv_config)?;
         player.resize(w, h);
         if matches!(player, Player::Mf(_)) {
             path.extension()?;
@@ -581,7 +594,7 @@ impl VideoView {
         options: &crate::media_view::OpenOptions,
     ) -> Option<Self> {
         let (surface, player, info, write_sharing) =
-            Self::create_player(viewer, path, area, false)?;
+            Self::create_player(viewer, path, area, false, &options.mpv_config)?;
         transport_bar::restore_audio_level(&*player);
         if let Player::Mpv(mpv) = &player {
             mpv.set_deinterlace(options.deinterlace);
@@ -645,7 +658,7 @@ impl VideoView {
         // engine/mailbox, so even a callback delivered late cannot acquire the next file's token.
         // A flip-model swap chain is exclusive to its HWND while the old engine shuts down.
         let Some((surface, player, info, write_sharing)) =
-            Self::create_player(self.viewer, path, area, floating_bar)
+            Self::create_player(self.viewer, path, area, floating_bar, &options.mpv_config)
         else {
             return false;
         };
@@ -715,15 +728,7 @@ impl VideoView {
     /// One step slower / faster through [`RATES`], or back to normal (`None`). Returns the speed.
     pub unsafe fn change_rate(&mut self, faster: Option<bool>) -> f64 {
         self.end_frame_step();
-        let at = RATES
-            .iter()
-            .position(|&r| r >= self.rate)
-            .unwrap_or(RATES.len() - 1);
-        self.rate = match faster {
-            None => 1.0,
-            Some(true) => RATES[(at + 1).min(RATES.len() - 1)],
-            Some(false) => RATES[at.saturating_sub(1)],
-        };
+        self.rate = step_rate(self.rate, faster);
         self.player.set_rate(self.rate);
         self.rate
     }
@@ -1661,4 +1666,21 @@ pub fn engine_error_text(code: u16) -> String {
         tr("code"),
         code
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_steps_include_175_25_and_30_and_clamp() {
+        assert_eq!(step_rate(1.5, Some(true)), 1.75);
+        assert_eq!(step_rate(1.75, Some(true)), 2.0);
+        assert_eq!(step_rate(2.0, Some(true)), 2.5);
+        assert_eq!(step_rate(2.5, Some(true)), 3.0);
+        assert_eq!(step_rate(3.0, Some(true)), 3.0);
+        assert_eq!(step_rate(0.25, Some(false)), 0.25);
+        assert_eq!(step_rate(2.5, Some(false)), 2.0);
+        assert_eq!(step_rate(2.5, None), 1.0);
+    }
 }

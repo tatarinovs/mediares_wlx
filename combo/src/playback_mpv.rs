@@ -121,6 +121,7 @@ struct Api {
     terminate_destroy: unsafe extern "C" fn(Handle),
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    load_config_file: Option<unsafe extern "C" fn(Handle, *const c_char) -> c_int>,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
     command_ret: unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int,
@@ -211,6 +212,8 @@ unsafe fn load_api() -> Option<Api> {
         terminate_destroy: entry!("mpv_terminate_destroy"),
         set_option_string: entry!("mpv_set_option_string"),
         set_property_string: entry!("mpv_set_property_string"),
+        load_config_file: GetProcAddress(module, s!("mpv_load_config_file"))
+            .map(|f| std::mem::transmute_copy(&f)),
         get_property: entry!("mpv_get_property"),
         command: entry!("mpv_command"),
         command_ret: entry!("mpv_command_ret"),
@@ -238,6 +241,27 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
     ("input-media-keys", "no"),
 ];
 
+/// Options re-applied after loading a user `mpv.conf` so it cannot hijack embedded hosting,
+/// input, cursor handling, or OSD overlay ownership.
+const VIEWER_INVARIANT_OPTIONS: &[(&str, &str)] = &[
+    ("config", "no"),
+    ("terminal", "no"),
+    ("load-scripts", "no"),
+    ("ytdl", "no"),
+    ("osc", "no"),
+    ("input-default-bindings", "no"),
+    ("input-vo-keyboard", "no"),
+    ("input-media-keys", "no"),
+    ("idle", "yes"),
+    ("keep-open", "yes"),
+    ("volume-max", "100"),
+    ("input-cursor", "no"),
+    ("input-cursor-passthrough", "yes"),
+    ("cursor-autohide", "no"),
+    ("osd-level", "0"),
+    ("osd-bar", "no"),
+];
+
 /// An initialized handle with [`BASE_OPTIONS`] and `options`.
 unsafe fn create_handle(api: &Api, options: &[(&str, &str)]) -> Option<Handle> {
     let _fp = crate::fp_env::Scope::new();
@@ -253,6 +277,77 @@ unsafe fn create_handle(api: &Api, options: &[(&str, &str)]) -> Option<Handle> {
         return None;
     }
     Some(handle)
+}
+
+/// An initialized video handle, optionally loading a user `mpv.conf` (and falling back to the
+/// built-in defaults if initialization fails with that config).
+unsafe fn create_video_handle(
+    api: &Api,
+    wid: &str,
+    shader_cache: &str,
+    mpv_config: &str,
+) -> Option<Handle> {
+    let try_build = |config_path: Option<&Path>| -> Option<Handle> {
+        let _fp = crate::fp_env::Scope::new();
+        let handle = (api.create)();
+        if handle.is_null() {
+            return None;
+        }
+        let defaults = [
+            ("wid", wid),
+            ("gpu-shader-cache-dir", shader_cache),
+            // Clicks and the cursor belong to the viewer (the surface is transparent to them).
+            ("input-cursor", "no"),
+            ("input-cursor-passthrough", "yes"),
+            ("cursor-autohide", "no"),
+            ("osd-level", "0"),
+            ("osd-bar", "no"),
+            ("vo", "gpu-next"),
+            ("hwdec", "auto-safe"),
+            ("deinterlace", "auto"),
+            // Keep reading video packets ahead through brief stalls on a busy disk.
+            ("demuxer-readahead-secs", "8"),
+            ("gpu-shader-cache", "yes"),
+            ("screenshot-sw", "no"),
+        ];
+        for &(name, value) in BASE_OPTIONS
+            .iter()
+            .chain(PLAYER_OPTIONS)
+            .chain(&defaults)
+        {
+            (api.set_option_string)(handle, cstr(name).as_ptr(), cstr(value).as_ptr());
+        }
+        if let (Some(path), Some(load_cfg)) = (config_path, api.load_config_file) {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                (api.set_option_string)(
+                    handle,
+                    cstr("config-dir").as_ptr(),
+                    cstr(&parent.to_string_lossy()).as_ptr(),
+                );
+            }
+            // Non-zero returns (e.g. MPV_ERROR_OPTION_ERROR for options missing in compact builds)
+            // still apply the recognized options; only `mpv_initialize` decides fatal failure.
+            let _ = load_cfg(handle, cstr(&path.to_string_lossy()).as_ptr());
+            for &(name, value) in VIEWER_INVARIANT_OPTIONS {
+                (api.set_option_string)(handle, cstr(name).as_ptr(), cstr(value).as_ptr());
+            }
+            (api.set_option_string)(handle, cstr("wid").as_ptr(), cstr(wid).as_ptr());
+        }
+        if (api.initialize)(handle) < 0 {
+            (api.terminate_destroy)(handle);
+            return None;
+        }
+        Some(handle)
+    };
+    let trimmed = mpv_config.trim();
+    let user_cfg = (!trimmed.is_empty())
+        .then(|| Path::new(trimmed))
+        .filter(|p| p.is_file());
+    if user_cfg.is_some() {
+        try_build(user_cfg).or_else(|| try_build(None))
+    } else {
+        try_build(None)
+    }
 }
 
 unsafe fn command(api: &Api, handle: Handle, args: &[&str]) -> bool {
@@ -925,30 +1020,13 @@ const PLAYER_OPTIONS: &[(&str, &str)] = &[
 
 impl MpvPlayer {
     /// A video player rendering into `surface` and notifying `events_to`.
-    pub unsafe fn new(surface: HWND, events_to: HWND) -> Option<Self> {
+    pub unsafe fn new(surface: HWND, events_to: HWND, mpv_config: &str) -> Option<Self> {
         let api = api()?;
         let wid = (surface.0 as isize).to_string();
         let cache = crate::config::local_path("mpv_shader_cache");
         let _ = std::fs::create_dir_all(&cache);
         let cache = cache.to_string_lossy();
-        let video = [
-            ("wid", wid.as_str()),
-            ("gpu-shader-cache-dir", &cache),
-            // Clicks and the cursor belong to the viewer (the surface is transparent to them).
-            ("input-cursor", "no"),
-            ("input-cursor-passthrough", "yes"),
-            ("cursor-autohide", "no"),
-            ("osd-level", "0"),
-            ("osd-bar", "no"),
-            ("vo", "gpu-next"),
-            ("hwdec", "auto-safe"),
-            ("deinterlace", "auto"),
-            // Keep reading video packets ahead through brief stalls on a busy disk.
-            ("demuxer-readahead-secs", "8"),
-            ("gpu-shader-cache", "yes"),
-            ("screenshot-sw", "no"),
-        ];
-        let handle = create_handle(api, &[PLAYER_OPTIONS, &video].concat())?;
+        let handle = create_video_handle(api, &wid, &cache, mpv_config)?;
         Self::start(api, handle, events_to)
     }
 

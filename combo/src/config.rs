@@ -322,6 +322,8 @@ pub struct ViewerConfig {
     pub video_osd: String,
     /// Deinterlacing mode for libmpv video playback.
     pub deinterlace: Deinterlace,
+    /// Optional path to a user `mpv.conf` loaded by libmpv for video rendering profiles/shaders.
+    pub mpv_config: String,
 }
 
 /// Deinterlacing mode for libmpv.
@@ -392,6 +394,7 @@ impl Default for ViewerConfig {
             photo_osd: osd_template::DEFAULT_PHOTO.to_string(),
             video_osd: osd_template::DEFAULT_VIDEO.to_string(),
             deinterlace: Deinterlace::Auto,
+            mpv_config: String::new(),
         }
     }
 }
@@ -596,11 +599,12 @@ impl ViewerConfig {
             photo_osd: template(string("PhotoOSDTemplate", ""), osd_template::DEFAULT_PHOTO),
             video_osd: template(string("VideoOSDTemplate", ""), osd_template::DEFAULT_VIDEO),
             deinterlace: Deinterlace::from_ini(&string("Deinterlace", "")),
+            mpv_config: string("MpvConfig", "").trim().to_string(),
         }
     }
 
     /// The settings as INI key / value pairs.
-    fn entries(&self) -> [(PCWSTR, String); 39] {
+    fn entries(&self) -> [(PCWSTR, String); 40] {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
         [
             (w!("Language"), self.language.to_ini().to_string()),
@@ -658,6 +662,7 @@ impl ViewerConfig {
                 template_to_ini(&self.video_osd, osd_template::DEFAULT_VIDEO),
             ),
             (w!("Deinterlace"), self.deinterlace.as_mpv().to_string()),
+            (w!("MpvConfig"), self.mpv_config.clone()),
         ]
     }
 
@@ -699,6 +704,14 @@ impl FolderPlaylistVisibility {
             audio: true,
             photo: false,
             video: false,
+        }
+    }
+
+    pub(crate) fn test_all() -> Self {
+        Self {
+            audio: true,
+            photo: true,
+            video: true,
         }
     }
 }
@@ -1047,5 +1060,29 @@ mod tests {
         let section = Section::read(&HSTRING::from(path.as_os_str()));
         let _ = std::fs::remove_file(&path);
         assert_eq!(section.int("Checkerboard", -1), 0);
+    }
+
+    #[test]
+    fn mpv_config_defaults_empty_and_round_trips() {
+        let default = ViewerConfig::default();
+        assert!(default.mpv_config.is_empty());
+
+        let path =
+            std::env::temp_dir().join(format!("mediares_mpv_config_{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let sample = r"C:\Users\Test User\mpv portable\mpv.conf".to_string();
+        let updated = ViewerConfig {
+            mpv_config: sample.clone(),
+            ..default.clone()
+        };
+        assert!(updated.save_to(&default, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(section.string("MpvConfig", ""), sample);
+
+        assert!(default.save_to(&updated, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(section.string("MpvConfig", "fallback"), "");
     }
 }

@@ -97,9 +97,9 @@ commands! {
     DeinterlaceOff,
     Close,
     ToggleFolderPlaylist,
-    RemoveFromAudioQueue,
-    MoveAudioQueueUp,
-    MoveAudioQueueDown,
+    RemoveFromQueue,
+    MoveQueueUp,
+    MoveQueueDown,
 }
 
 impl Command {
@@ -116,9 +116,9 @@ impl Command {
         Some((Command::ToggleMute, n("Mute\tM"))),
         Some((Command::ToggleFullscreen, n("Full screen\tEnter / F"))),
         Some((Command::ToggleFolderPlaylist, n("Folder playlist\tCtrl+L"))),
-        Some((Command::RemoveFromAudioQueue, n("Remove from playlist\tDel"))),
-        Some((Command::MoveAudioQueueUp, n("Move track up\tCtrl+Up"))),
-        Some((Command::MoveAudioQueueDown, n("Move track down\tCtrl+Down"))),
+        Some((Command::RemoveFromQueue, n("Remove from playlist\tDel"))),
+        Some((Command::MoveQueueUp, n("Move up\tCtrl+Up"))),
+        Some((Command::MoveQueueDown, n("Move down\tCtrl+Down"))),
         Some((Command::Copy, n("Copy image\tCtrl+C"))),
         Some((Command::SaveAs, n("Save as...\tCtrl+S"))),
         Some((

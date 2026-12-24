@@ -5,7 +5,7 @@
 //! with libmpv APE, WavPack, DSD...) fall back to libmpv if installed, otherwise to the Media
 //! Foundation engine with a hidden surface.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mediares_core::audio_tags::{read_tags, AudioTags};
@@ -30,6 +30,7 @@ use crate::osd_template;
 use crate::playback_audio::AudioPlayer;
 use crate::playback_mpv::{self, MpvPlayer};
 use crate::playback_video::VideoPlayer;
+use crate::resume;
 use crate::transport_bar::{self, format_time, Transport};
 use crate::video_view::{engine_error_text, is_progress_event, Surface};
 
@@ -141,6 +142,7 @@ const LYRICS_HOLD: f64 = 0.1;
 pub struct AudioView {
     backend: Backend,
     viewer: HWND,
+    path: PathBuf,
     pub tags: AudioTags,
     file_stem: String,
     /// "MP3", "FLAC"...
@@ -155,6 +157,11 @@ pub struct AudioView {
     fonts: Option<Fonts>,
     /// Apply the tracks' ReplayGain.
     replay_gain: bool,
+    resume: bool,
+    resume_threshold: f64,
+    resume_pending: bool,
+    resumed_to: Option<f64>,
+    loaded: bool,
     /// The next file was asked for (once per track).
     preload_asked: bool,
     /// Y: the song text in place of the album art; kept for the next tracks.
@@ -171,12 +178,18 @@ impl AudioView {
         }
     }
     /// Starts playing `path`; `None` if neither decoder can play it.
-    pub unsafe fn new(viewer: HWND, path: &Path, replay_gain: bool) -> Option<Self> {
+    pub unsafe fn new(
+        viewer: HWND,
+        path: &Path,
+        options: &crate::media_view::OpenOptions,
+    ) -> Option<Self> {
         let backend = Backend::create(viewer, path)?;
+        let loaded = matches!(backend, Backend::Native(_));
         SetTimer(Some(viewer), PROGRESS_TIMER_ID, PROGRESS_INTERVAL_MS, None);
         let mut view = Self {
             backend,
             viewer,
+            path: path.to_path_buf(),
             tags: AudioTags::default(),
             file_stem: String::new(),
             format: String::new(),
@@ -188,12 +201,20 @@ impl AudioView {
             error: None,
             end_reported: false,
             fonts: None,
-            replay_gain,
+            replay_gain: options.replay_gain,
+            resume: options.resume,
+            resume_threshold: options.resume_threshold,
+            resume_pending: options.resume,
+            resumed_to: None,
+            loaded,
             preload_asked: false,
             show_lyrics: false,
             lyrics_box: LyricsBox::default(),
         };
         view.load_meta(path);
+        if view.loaded {
+            view.try_resume();
+        }
         Some(view)
     }
 
@@ -207,8 +228,15 @@ impl AudioView {
     }
 
     /// Switches to another file, reusing the output device when possible.
-    pub unsafe fn open(&mut self, path: &Path, replay_gain: bool) -> bool {
-        self.replay_gain = replay_gain;
+    pub unsafe fn open(&mut self, path: &Path, options: &crate::media_view::OpenOptions) -> bool {
+        let prev = (self.resume && self.loaded).then(|| {
+            (
+                self.path.clone(),
+                self.transport().position(),
+                self.transport().duration().max(self.known_duration()),
+                self.resume_threshold,
+            )
+        });
         if let Backend::Native(player) = &mut self.backend {
             if !player.open(path) {
                 let Some(backend) = Backend::fallback(self.viewer, path) else {
@@ -222,8 +250,61 @@ impl AudioView {
             };
             self.backend = backend;
         }
+        if let Some((old_path, pos, dur, threshold)) = prev {
+            resume::store(&old_path, pos, dur, threshold);
+        }
+        self.path = path.to_path_buf();
+        self.replay_gain = options.replay_gain;
+        self.resume = options.resume;
+        self.resume_threshold = options.resume_threshold;
+        self.resume_pending = options.resume;
+        self.resumed_to = None;
+        self.loaded = matches!(self.backend, Backend::Native(_));
         self.load_meta(path);
+        if self.loaded {
+            self.try_resume();
+        }
         true
+    }
+
+    fn remember_position(&self) {
+        if self.resume && self.loaded {
+            let duration = self.transport().duration().max(self.known_duration());
+            resume::store(
+                &self.path,
+                self.transport().position(),
+                duration,
+                self.resume_threshold,
+            );
+        }
+    }
+
+    fn try_resume(&mut self) {
+        if !self.resume_pending {
+            return;
+        }
+        let duration = self.transport().duration().max(self.known_duration());
+        if duration <= 0.0 {
+            return;
+        }
+        self.resume_pending = false;
+        if duration >= self.resume_threshold {
+            if let Some(t) = resume::load(&self.path) {
+                self.transport().seek(t, false);
+                self.resumed_to = Some(t);
+            }
+        }
+    }
+
+    /// The resume settings changed: they decide whether this file's position is remembered.
+    pub fn set_resume(&mut self, resume: bool, threshold: f64) {
+        self.resume = resume;
+        self.resume_threshold = threshold;
+    }
+
+    /// Where playback continued from, once (for a status message).
+    pub fn take_resumed(&mut self) -> Option<f64> {
+        self.resumed_to.take()
     }
 
     fn load_meta(&mut self, path: &Path) {
@@ -358,6 +439,9 @@ impl AudioView {
             self.has_external_lyrics = has_external_lyrics;
             self.metadata = None;
             self.apply_replay_gain();
+            if self.resume_pending && self.loaded && self.transport().position() < 2.0 {
+                self.try_resume();
+            }
             return EventEffect::Relayout;
         }
         self.follow_playback();
@@ -417,9 +501,11 @@ impl AudioView {
             // The caption shows the duration.
             e if e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 => {
                 self.error = None;
+                self.loaded = true;
                 if let Backend::Mpv(player) = &self.backend {
                     player.fill_tags(&mut self.tags);
                 }
+                self.try_resume();
                 EventEffect::Relayout
             }
             e if is_progress_event(e) => {
@@ -993,6 +1079,7 @@ fn parse_lrc(text: &str) -> Option<Vec<(f64, String)>> {
 
 impl Drop for AudioView {
     fn drop(&mut self) {
+        self.remember_position();
         unsafe {
             let _ = KillTimer(Some(self.viewer), PROGRESS_TIMER_ID);
         }
