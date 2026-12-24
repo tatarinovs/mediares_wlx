@@ -26,9 +26,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, KillTimer, MoveWindow,
-    SetTimer, ShowWindow, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindow, IsWindow, KillTimer,
+    MoveWindow, SetTimer, SetWindowPos, ShowWindow, GW_CHILD, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
 };
 
 use crate::gdi;
@@ -56,6 +57,19 @@ pub struct Surface(pub HWND);
 impl Surface {
     /// A hidden surface serves the engine when it only plays audio.
     pub unsafe fn new(viewer: HWND, visible: bool) -> Option<Self> {
+        Self::with_bounds(
+            viewer,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            },
+            visible,
+        )
+    }
+
+    pub unsafe fn with_bounds(viewer: HWND, area: RECT, visible: bool) -> Option<Self> {
         register_surface_class();
         // mpv creates its render window on another thread. Disabling input on the
         // parent surface also covers that child from its first frame.
@@ -63,15 +77,17 @@ impl Surface {
             | WS_CLIPSIBLINGS
             | WS_DISABLED
             | if visible { WS_VISIBLE } else { WINDOW_STYLE(0) };
+        let w = (area.right - area.left).max(1);
+        let h = (area.bottom - area.top).max(1);
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             SURFACE_CLASS,
             None,
             style,
-            0,
-            0,
-            1,
-            1,
+            area.left,
+            area.top,
+            w,
+            h,
             Some(viewer),
             None,
             Some(module()),
@@ -79,6 +95,43 @@ impl Surface {
         )
         .ok()
         .map(Self)
+    }
+}
+
+fn surface_rect(area: RECT, floating_bar: bool, is_mpv: bool) -> (i32, i32, i32, i32) {
+    // A monitor-sized WGL drawable can trigger exclusive presentation on Windows
+    // and cover the floating bar and popup menus. Keep the fullscreen viewer at
+    // monitor size and leave one row below the embedded mpv drawable.
+    let bottom_inset = i32::from(floating_bar && is_mpv);
+    let w = (area.right - area.left).max(1);
+    let h = (area.bottom - area.top - bottom_inset).max(1);
+    (area.left, area.top, w, h)
+}
+
+/// Ensures mpv's child window matches `surface` even if a resize raced with
+/// `gui_thread` startup before its `WH_CALLWNDPROC` hook was installed.
+unsafe fn sync_mpv_child_size(surface: HWND, w: i32, h: i32) {
+    let Ok(child) = GetWindow(surface, GW_CHILD) else {
+        return;
+    };
+    if child.0.is_null() {
+        return;
+    }
+    let mut rc = RECT::default();
+    if GetClientRect(child, &mut rc).is_ok() && (rc.right != w || rc.bottom != h) {
+        let _ = SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_ASYNCWINDOWPOS
+                | SWP_NOACTIVATE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOSENDCHANGING,
+        );
     }
 }
 
@@ -493,10 +546,23 @@ impl VideoView {
     unsafe fn create_player(
         viewer: HWND,
         path: &Path,
+        area: RECT,
+        floating_bar: bool,
     ) -> Option<(Surface, Player, VideoMeta, bool)> {
         let (mut info, mut write_sharing) = Player::probe_meta(path)?;
-        let surface = Surface::new(viewer, true)?;
+        let (x, y, w, h) = surface_rect(area, floating_bar, playback_mpv::available());
+        let surface = Surface::with_bounds(
+            viewer,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            true,
+        )?;
         let player = Player::new(surface.0, viewer)?;
+        player.resize(w, h);
         if matches!(player, Player::Mf(_)) {
             path.extension()?;
             if playback_mpv::available() {
@@ -511,13 +577,16 @@ impl VideoView {
     pub unsafe fn new(
         viewer: HWND,
         path: &Path,
-        resume: bool,
-        resume_threshold: f64,
-        defer_initial_video: bool,
+        area: RECT,
+        options: &crate::media_view::OpenOptions,
     ) -> Option<Self> {
-        let (surface, player, info, write_sharing) = Self::create_player(viewer, path)?;
+        let (surface, player, info, write_sharing) =
+            Self::create_player(viewer, path, area, false)?;
         transport_bar::restore_audio_level(&*player);
-        let deferred = defer_initial_video && matches!(player, Player::Mpv(_));
+        if let Player::Mpv(mpv) = &player {
+            mpv.set_deinterlace(options.deinterlace);
+        }
+        let deferred = options.defer_initial_video && matches!(player, Player::Mpv(_));
         if !deferred && !player.open(path, write_sharing) {
             return None;
         }
@@ -540,9 +609,9 @@ impl VideoView {
             error: None,
             osd: None,
             rate: 1.0,
-            resume,
-            resume_threshold,
-            resume_pending: resume,
+            resume: options.resume,
+            resume_threshold: options.resume_threshold,
+            resume_pending: options.resume,
             resumed_to: None,
             loaded: false,
             stepping: None,
@@ -565,11 +634,18 @@ impl VideoView {
     }
 
     /// Switches to another file, preserving the speed and audio level.
-    pub unsafe fn open(&mut self, path: &Path, resume: bool, resume_threshold: f64) -> bool {
+    pub unsafe fn open(
+        &mut self,
+        path: &Path,
+        area: RECT,
+        floating_bar: bool,
+        options: &crate::media_view::OpenOptions,
+    ) -> bool {
         // Neither engine identifies the source of every callback. Give each file its own
         // engine/mailbox, so even a callback delivered late cannot acquire the next file's token.
         // A flip-model swap chain is exclusive to its HWND while the old engine shuts down.
-        let Some((surface, player, info, write_sharing)) = Self::create_player(self.viewer, path)
+        let Some((surface, player, info, write_sharing)) =
+            Self::create_player(self.viewer, path, area, floating_bar)
         else {
             return false;
         };
@@ -581,20 +657,24 @@ impl VideoView {
         player.set_volume(self.player.volume());
         player.set_muted(self.player.is_muted());
         player.set_rate(self.rate);
-        if !player.open(path, write_sharing) {
-            return false;
+        if let Player::Mpv(mpv) = &player {
+            mpv.set_deinterlace(options.deinterlace);
         }
         player.set_frame_rate(info.frame_rate);
+        // Tear down the old player and surface before the new player starts `loadfile`.
         self.player = player;
         self.surface = surface;
+        if !self.player.open(path, write_sharing) {
+            return false;
+        }
         self.seek_profile = SeekProfile::of(&self.player, path);
         self.preview.set(None);
         self.settle_check.set(None);
         self.back_target = None;
         self.key_seek = None;
-        self.resume = resume;
-        self.resume_threshold = resume_threshold;
-        self.resume_pending = resume;
+        self.resume = options.resume;
+        self.resume_threshold = options.resume_threshold;
+        self.resume_pending = options.resume;
         self.resumed_to = None;
         self.info = info;
         self.audio_tracks.clear();
@@ -1009,16 +1089,13 @@ impl VideoView {
     /// Stretches the surface over `area` (viewer client coordinates). The engine letterboxes the
     /// frame inside it, so the OSD sits in the corner of the area, on the black bars if any.
     pub unsafe fn layout(&self, area: RECT, floating_bar: bool) {
-        // A monitor-sized WGL drawable can trigger exclusive presentation on Windows
-        // and cover the floating bar and popup menus. Keep the fullscreen viewer at
-        // monitor size and leave one row below the embedded mpv drawable.
-        let bottom_inset = i32::from(floating_bar && matches!(self.player, Player::Mpv(_)));
-        let (w, h) = (
-            (area.right - area.left).max(1),
-            (area.bottom - area.top - bottom_inset).max(1),
-        );
-        let _ = MoveWindow(self.surface.0, area.left, area.top, w, h, true);
+        let is_mpv = matches!(self.player, Player::Mpv(_));
+        let (x, y, w, h) = surface_rect(area, floating_bar, is_mpv);
+        let _ = MoveWindow(self.surface.0, x, y, w, h, true);
         self.player.resize(w, h);
+        if is_mpv {
+            sync_mpv_child_size(self.surface.0, w, h);
+        }
         if let Some(player) = self.player.mf() {
             let inset = if floating_bar {
                 transport_bar::height(gdi::dpi_scale(self.viewer))

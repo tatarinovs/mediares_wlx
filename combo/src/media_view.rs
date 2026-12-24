@@ -140,6 +140,27 @@ impl Drop for MediaView {
 }
 
 impl MediaView {
+    unsafe fn initial_content_area(viewer: HWND) -> RECT {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(viewer, &mut rc);
+        let bar_top = transport_bar::layout(
+            rc.right,
+            rc.bottom,
+            gdi::dpi_scale(viewer),
+            false,
+            false,
+            false,
+        )
+        .bar
+        .top;
+        RECT {
+            left: 0,
+            top: 0,
+            right: rc.right.max(1),
+            bottom: bar_top.max(1),
+        }
+    }
+
     /// Opens `path` (`kind` must be playable), reusing `previous` when it shows the same kind of
     /// content. `None` if the file can't be played.
     pub unsafe fn open(
@@ -151,10 +172,11 @@ impl MediaView {
     ) -> Option<MediaView> {
         let kind = playable_kind(path, kind);
         if let Some(mut view) = previous {
+            let area = view.content_area();
+            let floating_bar = view.bar_host.is_some();
             let reused = match &mut view.content {
                 Content::Video(v) if kind == MediaType::Video => {
-                    v.set_deinterlace(options.deinterlace);
-                    v.open(path, options.resume, options.resume_threshold)
+                    v.open(path, area, floating_bar, &options)
                 }
                 Content::Audio(a) if kind == MediaType::Audio => a.open(path, options.replay_gain),
                 _ => false,
@@ -186,14 +208,8 @@ impl MediaView {
         }
         let content = match kind {
             MediaType::Video => {
-                let video = VideoView::new(
-                    viewer,
-                    path,
-                    options.resume,
-                    options.resume_threshold,
-                    options.defer_initial_video,
-                )?;
-                video.set_deinterlace(options.deinterlace);
+                let area = Self::initial_content_area(viewer);
+                let video = VideoView::new(viewer, path, area, &options)?;
                 Content::Video(Box::new(video))
             }
             MediaType::Audio => {
