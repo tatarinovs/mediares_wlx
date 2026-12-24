@@ -95,8 +95,10 @@ fetch() {
   local dir="$src/$1" url="$2" revision="$3"
   if [[ ! -d "$dir/.git" ]]; then
     git init "$dir"
+  fi
+  if [[ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" != "$revision" ]]; then
     git -C "$dir" fetch --depth 1 "$url" "$revision"
-    git -C "$dir" checkout --detach FETCH_HEAD
+    git -C "$dir" checkout --force --detach FETCH_HEAD
   fi
   test "$(git -C "$dir" rev-parse HEAD)" = "$revision"
 }
@@ -110,16 +112,19 @@ meson_setup() {
 }
 
 prepare_worktree() {
-  local repo="$1" tree="$2"
+  local repo="$1" tree="$2" target
+  target="$(git -C "$repo" rev-parse HEAD)"
   if [[ ! -f "$tree/.git" ]]; then
-    git -C "$repo" worktree add --detach "$tree" HEAD
+    git -C "$repo" worktree add --detach "$tree" "$target"
+  elif [[ "$(git -C "$tree" rev-parse HEAD)" != "$target" ]]; then
+    git -C "$tree" checkout --force --detach "$target"
   fi
-  test "$(git -C "$tree" rev-parse HEAD)" = "$(git -C "$repo" rev-parse HEAD)"
+  test "$(git -C "$tree" rev-parse HEAD)" = "$target"
   git -C "$tree" restore --source=HEAD --worktree -- .
 }
 
 fetch mpv https://github.com/mpv-player/mpv.git b0841e8c4d156b8403dc1876c4cbd9011eb583f3
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 1041abdc962f4cc4f394aa8de9dc5236c0c3b9e7
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 74e4393595cf2b5857f0da925c4e0dd74ea306e5
 fetch libplacebo https://github.com/haasn/libplacebo.git 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
 git -C "$src/libplacebo" submodule update --init --depth 1 -- 3rdparty/fast_float 3rdparty/glad 3rdparty/jinja 3rdparty/markupsafe
 
@@ -129,13 +134,13 @@ prepare_worktree "$src/mpv" "$mpv_src"
 git -C "$mpv_src" apply "$base/scripts/mpv-embedded-theme.patch"
 if $compact; then
   fetch spirv-cross https://github.com/KhronosGroup/SPIRV-Cross.git 1a6169566c73d3da552748fc372fe2bbb856e46e
-  fetch glslang https://github.com/KhronosGroup/glslang.git f0bd0257c308b9a26562c1a30c4748a0219cc951
+  fetch glslang https://github.com/KhronosGroup/glslang.git d1af4663be4afac702c852479b233a93272165b9
   fetch win-iconv https://github.com/win-iconv/win-iconv.git 70a279dcfe6318bbe63e019e33b3230b55c19762
   fetch freetype https://github.com/freetype/freetype.git 0a0221a1347e2f1e07c395263540026e9a0aa7c7
-  fetch harfbuzz https://github.com/harfbuzz/harfbuzz.git 56feae4035bdd48f62ba2b8d8c16232d4d89b3a4
-  fetch libass https://github.com/libass/libass.git bbb3c7f1570a4a021e52683f3fbdf74fe492ae84
-  fetch libjxl https://github.com/libjxl/libjxl.git 332feb17d17311c748445f7ee75c4fb55cc38530
-  fetch dav1d https://github.com/videolan/dav1d.git b546257f770768b2c88258c533da38b91a06f737
+  fetch harfbuzz https://github.com/harfbuzz/harfbuzz.git ed51d202cfd0c29372d3ee056eb0dc715688a410
+  fetch libass https://github.com/libass/libass.git 4a05d8127f525943ebf45fdc6497c9e665947f0d
+  fetch libjxl https://github.com/libjxl/libjxl.git 5a7da83447212fe4900fc29ce97430b881caa67e
+  fetch dav1d https://github.com/videolan/dav1d.git 6c7bee685677fd997a431302be4fea8ea4017606
   git -C "$src/libjxl" submodule update --init --depth 1 -- third_party/skcms
   # gpu-next uses libplacebo for shaders. Keep SPIRV-Cross available to mpv,
   # but omit its legacy shaderc render passes and the unused output drivers.
@@ -161,10 +166,11 @@ if $compact; then
     -DJPEGXL_ENABLE_TOOLS=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
     -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF \
     -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_SJPEG=OFF \
-    -DJPEGXL_ENABLE_OPENEXR=OFF -DJPEGXL_ENABLE_JPEGLI=OFF \
+    -DJPEGXL_ENABLE_OPENEXR=OFF \
     -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF \
     -DJPEGXL_ENABLE_VIEWERS=OFF \
-    -DJPEGXL_ENABLE_AVX512=OFF -DJPEGXL_ENABLE_AVX512_SPR=OFF -DJPEGXL_ENABLE_AVX512_ZEN4=OFF \
+    -DJPEGXL_ENABLE_HWY_AVX3=OFF -DJPEGXL_ENABLE_HWY_AVX3_DL=OFF \
+    -DJPEGXL_ENABLE_HWY_AVX3_SPR=OFF -DJPEGXL_ENABLE_HWY_AVX3_ZEN4=OFF \
     "${cmake_lto_args[@]}" \
     -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $cxx_lto -UHWY_SHARED_DEFINE" \
     -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections -fno-rtti -fno-exceptions $cxx_lto -UHWY_SHARED_DEFINE" \
