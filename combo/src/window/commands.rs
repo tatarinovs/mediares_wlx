@@ -186,13 +186,15 @@ impl Command {
     pub(super) fn available(self, media: bool, video: bool) -> bool {
         use Command::*;
         match self {
-            SaveFrame | Slower | Faster | NormalSpeed | FrameBack | FrameForward
+            SaveFrame | FrameBack | FrameForward
             | NextAudioTrack | ChooseAudioTrack | NextSubtitleTrack | ChooseSubtitleTrack
             | PrevChapter | NextChapter | SaveContactSheet | DeinterlaceAuto | DeinterlaceOn
             | DeinterlaceOff => video,
             RotateLeft | RotateRight => !media || video,
-            TogglePlay | ToggleMute | PlaybackStop | PlaybackOnce | PlaybackRepeatList
-            | PlaybackRepeatFile | ToggleShuffle | AbLoop | SeekStart => media,
+            TogglePlay | ToggleMute | Slower | Faster | NormalSpeed | PlaybackStop | PlaybackOnce
+            | PlaybackRepeatList | PlaybackRepeatFile | ToggleShuffle | AbLoop | SeekStart => {
+                media
+            }
             ShowLyrics => media && !video,
             SaveAs => !media || !video,
             ToggleSlideshow | SaveRotation | SetWallpaper | OpenMap | ToggleKeepZoom

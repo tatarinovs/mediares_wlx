@@ -883,12 +883,12 @@ impl MediaView {
         }
     }
 
-    /// Video speed one step slower / faster, or normal (`None`); the bar shows the new speed.
+    /// Playback speed one step slower / faster, or normal (`None`); the bar shows the new speed.
     pub unsafe fn change_rate(&mut self, faster: Option<bool>) {
-        let Content::Video(v) = &mut self.content else {
-            return;
+        let rate = match &mut self.content {
+            Content::Video(v) => v.change_rate(faster),
+            Content::Audio(a) => a.change_rate(faster),
         };
-        let rate = v.change_rate(faster);
         self.show_status(format!(
             "{} {}×",
             tr("Speed"),

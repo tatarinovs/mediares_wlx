@@ -2396,9 +2396,11 @@ mod tests {
                 && info.available(true, true)
                 && info.available(true, false)
         );
-        // Player keys of video only don't act on audio either.
+        // Speed keys now work on both video and audio; frame-step stays video-only.
         let faster = Command::from_key(0xDD, false, false, true, false).expect("mapped");
-        assert!(faster.available(true, true) && !faster.available(true, false));
+        assert!(faster.available(true, true) && faster.available(true, false));
+        let frame_step = Command::from_key(0xBE, false, false, true, false).expect("mapped");
+        assert!(frame_step.available(true, true) && !frame_step.available(true, false));
 
         // Home/End work on video and audio, not only images.
         let home = Command::from_key(0x24, false, false, false, false).expect("mapped");

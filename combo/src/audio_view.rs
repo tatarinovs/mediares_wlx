@@ -99,6 +99,14 @@ impl Backend {
             Backend::Engine { player, .. } => player,
         }
     }
+
+    unsafe fn set_rate(&self, rate: f64) {
+        match self {
+            Backend::Native(p) => p.set_rate(rate),
+            Backend::Mpv(p) => p.set_rate(rate),
+            Backend::Engine { player, .. } => player.set_rate(rate),
+        }
+    }
 }
 
 struct Fonts {
@@ -157,6 +165,7 @@ pub struct AudioView {
     fonts: Option<Fonts>,
     /// Apply the tracks' ReplayGain.
     replay_gain: bool,
+    rate: f64,
     resume: bool,
     resume_threshold: f64,
     resume_pending: bool,
@@ -202,6 +211,7 @@ impl AudioView {
             end_reported: false,
             fonts: None,
             replay_gain: options.replay_gain,
+            rate: 1.0,
             resume: options.resume,
             resume_threshold: options.resume_threshold,
             resume_pending: options.resume,
@@ -242,12 +252,14 @@ impl AudioView {
                 let Some(backend) = Backend::fallback(self.viewer, path) else {
                     return false;
                 };
+                backend.set_rate(self.rate);
                 self.backend = backend;
             }
         } else {
             let Some(backend) = Backend::create(self.viewer, path) else {
                 return false;
             };
+            backend.set_rate(self.rate);
             self.backend = backend;
         }
         if let Some((old_path, pos, dur, threshold)) = prev {
@@ -341,6 +353,13 @@ impl AudioView {
             self.replay_gain = on;
             self.apply_replay_gain();
         }
+    }
+
+    /// One step slower / faster through the shared speed steps, or back to normal (`None`).
+    pub unsafe fn change_rate(&mut self, faster: Option<bool>) -> f64 {
+        self.rate = crate::video_view::step_rate(self.rate, faster);
+        self.backend.set_rate(self.rate);
+        self.rate
     }
 
     /// The track's ReplayGain (or none) for the player.
@@ -459,7 +478,7 @@ impl AudioView {
         if !self.preload_asked
             && player.is_playing()
             && player.duration() > 0.0
-            && left < PRELOAD_BEFORE_END_SEC
+            && left < PRELOAD_BEFORE_END_SEC * self.rate.max(1.0)
         {
             self.preload_asked = true;
             return EventEffect::PreloadNext;

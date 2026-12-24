@@ -45,6 +45,8 @@ struct Levels {
     muted: AtomicBool,
     /// `f32` bits.
     volume: AtomicU32,
+    /// Playback speed, `f64` bits.
+    rate: AtomicU64,
 }
 
 /// State of one opened file, shared between the UI, the decoder thread and the render thread.
@@ -134,6 +136,7 @@ impl AudioPlayer {
                 paused: AtomicBool::new(false),
                 muted: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
+                rate: AtomicU64::new(1.0f64.to_bits()),
             }),
             next_slot: Arc::new(Mutex::new(None)),
             pending: None,
@@ -173,6 +176,8 @@ impl AudioPlayer {
             buf_epoch: 0,
             buf_start: 0.0,
             frames_played: 0,
+            wsola: crate::wsola::Wsola::new(channels as usize, rate),
+            eof_pending: false,
         };
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
@@ -251,6 +256,13 @@ impl AudioPlayer {
         if let Some(track) = &self.track {
             track.state.gain.store(gain.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Playback speed (1.0 = normal).
+    pub fn set_rate(&self, rate: f64) {
+        self.levels
+            .rate
+            .store(rate.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
     }
 
     /// The track played to its end (and nobody pressed play since).
@@ -550,6 +562,8 @@ struct TrackSource {
     buf_epoch: u64,
     buf_start: f64,
     frames_played: u64,
+    wsola: crate::wsola::Wsola,
+    eof_pending: bool,
 }
 
 impl TrackSource {
@@ -560,29 +574,125 @@ impl TrackSource {
         } else {
             f32::from_bits(self.levels.volume.load(Ordering::Relaxed))
         };
+        let speed = f64::from_bits(self.levels.rate.load(Ordering::Relaxed));
+        let bypass = (speed - 1.0).abs() < 1e-6;
         let mut gain = volume * f32::from_bits(self.state.gain.load(Ordering::Relaxed));
         let mut played = false;
+        let mut last_used_wsola = false;
         for frame in out.chunks_exact_mut(self.channels) {
-            let before = Arc::as_ptr(&self.state);
-            if !self.next_frame_has_data() {
+            if self.levels.paused.load(Ordering::Relaxed) {
                 frame.fill(0.0);
                 continue;
             }
-            if !std::ptr::eq(before, Arc::as_ptr(&self.state)) {
-                // Went on with the next track: its own gain from here.
-                gain = volume * f32::from_bits(self.state.gain.load(Ordering::Relaxed));
+            let before = Arc::as_ptr(&self.state);
+            let mut epoch = self.state.epoch.load(Ordering::Acquire);
+            if self.buf_epoch != epoch {
+                self.buf.clear();
+                self.pos = 0;
+                self.wsola.reset();
+                self.eof_pending = false;
+                self.buf_epoch = epoch;
             }
-            played = true;
-            for sample in frame {
-                *sample = self.buf.get(self.pos).copied().unwrap_or(0.0) * gain;
-                self.pos += 1;
+            if bypass && self.wsola.is_active() {
+                if self.wsola.pop_frame(frame, gain) {
+                    played = true;
+                    last_used_wsola = true;
+                    continue;
+                }
+                if let Some((ts, remaining)) = self.wsola.drain_to_bypass() {
+                    self.buf = remaining;
+                    self.pos = 0;
+                    self.buf_start = ts;
+                    self.frames_played = 0;
+                }
+                if self.eof_pending && self.buf.is_empty() {
+                    self.eof_pending = false;
+                    if self.go_on_with_next() {
+                        gain = volume * f32::from_bits(self.state.gain.load(Ordering::Relaxed));
+                    } else {
+                        self.state.ended.store(true, Ordering::Relaxed);
+                        frame.fill(0.0);
+                        continue;
+                    }
+                }
             }
-            self.frames_played += 1;
+            if bypass {
+                if !self.next_frame_has_data() {
+                    frame.fill(0.0);
+                    continue;
+                }
+                if !std::ptr::eq(before, Arc::as_ptr(&self.state)) {
+                    // Went on with the next track: its own gain from here.
+                    gain = volume * f32::from_bits(self.state.gain.load(Ordering::Relaxed));
+                }
+                played = true;
+                last_used_wsola = false;
+                for sample in frame {
+                    *sample = self.buf.get(self.pos).copied().unwrap_or(0.0) * gain;
+                    self.pos += 1;
+                }
+                self.frames_played += 1;
+                continue;
+            }
+
+            // Speed != 1.0: move any buffered bypass audio into WSOLA before processing.
+            if self.pos < self.buf.len() {
+                let start = self.buf_start + self.frames_played as f64 / self.rate as f64;
+                self.wsola.push_input(start, &self.buf[self.pos..]);
+                self.buf.clear();
+                self.pos = 0;
+            }
+            while !self.wsola.has_output() {
+                self.wsola.process(speed);
+                if self.wsola.has_output() {
+                    break;
+                }
+                if self.eof_pending {
+                    self.eof_pending = false;
+                    if self.go_on_with_next() {
+                        gain = volume * f32::from_bits(self.state.gain.load(Ordering::Relaxed));
+                        epoch = self.state.epoch.load(Ordering::Acquire);
+                        self.buf_epoch = epoch;
+                        continue;
+                    }
+                    self.buf_epoch = epoch;
+                    self.state.ended.store(true, Ordering::Relaxed);
+                    break;
+                }
+                match self.chunks.try_recv() {
+                    Ok(chunk) if chunk.epoch != epoch => continue,
+                    Ok(chunk) if chunk.end => {
+                        self.eof_pending = true;
+                        self.wsola.flush();
+                    }
+                    Ok(chunk) if chunk.samples.is_empty() => continue,
+                    Ok(chunk) => {
+                        self.buf_epoch = chunk.epoch;
+                        self.wsola.push_input(chunk.start, &chunk.samples);
+                    }
+                    // Not decoded yet (just after a seek), or the decoder has gone.
+                    Err(_) => break,
+                }
+            }
+            if self.wsola.pop_frame(frame, gain) {
+                played = true;
+                last_used_wsola = true;
+            } else {
+                frame.fill(0.0);
+            }
         }
         // A seek during this call already set its own position: don't overwrite it with the old one.
         if played && self.buf_epoch == self.state.epoch.load(Ordering::Acquire) {
-            self.state
-                .set_position(self.buf_start + self.frames_played as f64 / self.rate as f64);
+            if last_used_wsola {
+                if !self.eof_pending {
+                    if let Some(pos) = self.wsola.current_position(speed) {
+                        self.state.set_position(pos);
+                    }
+                }
+            } else {
+                self.state
+                    .set_position(self.buf_start + self.frames_played as f64 / self.rate as f64);
+            }
         }
     }
 
@@ -598,6 +708,16 @@ impl TrackSource {
         }
         if self.pos >= self.buf.len() {
             loop {
+                if self.eof_pending {
+                    self.eof_pending = false;
+                    if self.go_on_with_next() {
+                        epoch = self.state.epoch.load(Ordering::Acquire);
+                        continue;
+                    }
+                    self.buf_epoch = epoch;
+                    self.state.ended.store(true, Ordering::Relaxed);
+                    return false;
+                }
                 match self.chunks.try_recv() {
                     Ok(chunk) if chunk.epoch != epoch => continue,
                     Ok(chunk) if chunk.end => {
@@ -641,6 +761,8 @@ impl TrackSource {
         self.buf_epoch = 0;
         self.buf_start = 0.0;
         self.frames_played = 0;
+        self.wsola.reset();
+        self.eof_pending = false;
         true
     }
 }
@@ -660,6 +782,7 @@ mod tests {
                 paused: AtomicBool::new(false),
                 muted: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
+                rate: AtomicU64::new(1.0f64.to_bits()),
             }),
             next_slot: Arc::new(Mutex::new(Some(NextTrack {
                 state: state.clone(),
@@ -703,6 +826,7 @@ mod tests {
             paused: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU64::new(1.0f64.to_bits()),
         });
         let current_state = TrackState::new(true, 1.0);
         let (tx, chunks) = mpsc::sync_channel(4);
@@ -733,6 +857,8 @@ mod tests {
             buf_epoch: 0,
             buf_start: 0.0,
             frames_played: 0,
+            wsola: crate::wsola::Wsola::new(2, 44100),
+            eof_pending: false,
         };
 
         let mut out = [1.0f32; 4];
@@ -755,6 +881,7 @@ mod tests {
             paused: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU64::new(1.0f64.to_bits()),
         });
         let state = TrackState::new(true, 1.0);
         let (tx, chunks) = mpsc::sync_channel(4);
@@ -785,10 +912,210 @@ mod tests {
             buf_epoch: 0,
             buf_start: 0.0,
             frames_played: 0,
+            wsola: crate::wsola::Wsola::new(2, 44100),
+            eof_pending: false,
         };
 
         let mut out = [0.0f32; 2];
         source.fill(&mut out);
         assert_eq!(out, [0.5, -0.5]);
+    }
+
+    fn sine_chunks(rate: u32, duration_sec: f64, freq: f64) -> Vec<Chunk> {
+        let total_frames = (rate as f64 * duration_sec) as usize;
+        let chunk_frames = 2048;
+        let mut chunks = Vec::new();
+        let mut start_frame = 0;
+        while start_frame < total_frames {
+            let n = chunk_frames.min(total_frames - start_frame);
+            let mut samples = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let s = (2.0 * std::f64::consts::PI * freq * (start_frame + i) as f64
+                    / rate as f64)
+                    .sin() as f32
+                    * 0.5;
+                samples.push(s);
+                samples.push(s);
+            }
+            chunks.push(Chunk {
+                epoch: 0,
+                start: start_frame as f64 / rate as f64,
+                samples,
+                end: false,
+            });
+            start_frame += n;
+        }
+        chunks.push(Chunk {
+            epoch: 0,
+            start: 0.0,
+            samples: Vec::new(),
+            end: true,
+        });
+        chunks
+    }
+
+    #[test]
+    fn double_speed_advances_position_and_reaches_eof() {
+        let rate = 44100;
+        let levels = Arc::new(Levels {
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU64::new(2.0f64.to_bits()),
+        });
+        let state = TrackState::new(true, 1.0);
+        let input = sine_chunks(rate, 1.0, 440.0);
+        let (tx, chunks) = mpsc::sync_channel(input.len() + 1);
+        for c in input {
+            tx.send(c).unwrap();
+        }
+        let mut source = TrackSource {
+            levels,
+            state: state.clone(),
+            chunks,
+            next: Arc::new(Mutex::new(None)),
+            channels: 2,
+            rate,
+            buf: Vec::new(),
+            pos: 0,
+            buf_epoch: 0,
+            buf_start: 0.0,
+            frames_played: 0,
+            wsola: crate::wsola::Wsola::new(2, rate),
+            eof_pending: false,
+        };
+
+        let mut out = vec![0.0f32; 512 * 2];
+        let mut non_silent_frames = 0usize;
+        let mut mid_pos = 0.0;
+        let mut mid_wall = 0.0;
+        for step in 0..80 {
+            source.fill(&mut out);
+            non_silent_frames += out
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|f| f[0] != 0.0 || f[1] != 0.0)
+                .count();
+            if step == 20 {
+                mid_pos = f64::from_bits(state.position.load(Ordering::Relaxed));
+                mid_wall = (step + 1) as f64 * 512.0 / rate as f64;
+            }
+            if state.ended.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(state.ended.load(Ordering::Relaxed), "track did not reach EOF");
+        assert!(non_silent_frames > 0);
+        let speed_ratio = mid_pos / mid_wall;
+        assert!(
+            (speed_ratio - 2.0).abs() < 0.35,
+            "mid_pos={mid_pos:.3}s, mid_wall={mid_wall:.3}s, ratio={speed_ratio:.2}"
+        );
+    }
+
+    #[test]
+    fn gapless_transition_works_above_normal_speed() {
+        let rate = 44100;
+        let levels = Arc::new(Levels {
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU64::new(1.5f64.to_bits()),
+        });
+        let first_state = TrackState::new(true, 1.0);
+        let first_input = sine_chunks(rate, 0.3, 440.0);
+        let (tx1, rx1) = mpsc::sync_channel(first_input.len() + 1);
+        for c in first_input {
+            tx1.send(c).unwrap();
+        }
+        let second_state = TrackState::new(false, 1.0);
+        let second_input = sine_chunks(rate, 0.3, 660.0);
+        let (tx2, rx2) = mpsc::sync_channel(second_input.len() + 1);
+        for c in second_input {
+            tx2.send(c).unwrap();
+        }
+        let next = Arc::new(Mutex::new(Some(NextTrack {
+            state: second_state.clone(),
+            chunks: rx2,
+        })));
+        let mut source = TrackSource {
+            levels,
+            state: first_state.clone(),
+            chunks: rx1,
+            next,
+            channels: 2,
+            rate,
+            buf: Vec::new(),
+            pos: 0,
+            buf_epoch: 0,
+            buf_start: 0.0,
+            frames_played: 0,
+            wsola: crate::wsola::Wsola::new(2, rate),
+            eof_pending: false,
+        };
+
+        let mut out = vec![0.0f32; 512 * 2];
+        for _ in 0..80 {
+            source.fill(&mut out);
+            if second_state.ended.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(first_state.ended.load(Ordering::Relaxed));
+        assert!(second_state.started.load(Ordering::Relaxed));
+        assert!(second_state.ended.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn switching_speed_mid_stream_round_trips_cleanly() {
+        let rate = 44100;
+        let levels = Arc::new(Levels {
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU64::new(1.0f64.to_bits()),
+        });
+        let state = TrackState::new(true, 1.0);
+        let input = sine_chunks(rate, 1.5, 440.0);
+        let (tx, chunks) = mpsc::sync_channel(input.len() + 1);
+        for c in input {
+            tx.send(c).unwrap();
+        }
+        let mut source = TrackSource {
+            levels: levels.clone(),
+            state: state.clone(),
+            chunks,
+            next: Arc::new(Mutex::new(None)),
+            channels: 2,
+            rate,
+            buf: Vec::new(),
+            pos: 0,
+            buf_epoch: 0,
+            buf_start: 0.0,
+            frames_played: 0,
+            wsola: crate::wsola::Wsola::new(2, rate),
+            eof_pending: false,
+        };
+
+        let mut out = vec![0.0f32; 1024 * 2];
+        // 1.0x
+        for _ in 0..5 {
+            source.fill(&mut out);
+            assert!(out.iter().any(|&s| s.abs() > 0.01));
+        }
+        // 1.5x
+        levels.rate.store(1.5f64.to_bits(), Ordering::Relaxed);
+        for _ in 0..10 {
+            source.fill(&mut out);
+            assert!(out.iter().any(|&s| s.abs() > 0.01));
+        }
+        // Back to 1.0x
+        levels.rate.store(1.0f64.to_bits(), Ordering::Relaxed);
+        for _ in 0..10 {
+            source.fill(&mut out);
+            assert!(out.iter().any(|&s| s.abs() > 0.01));
+        }
+        assert!(!source.wsola.is_active());
     }
 }

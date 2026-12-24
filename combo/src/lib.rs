@@ -40,6 +40,7 @@ mod tc_register;
 mod transport_bar;
 mod video_view;
 mod window;
+mod wsola;
 
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;

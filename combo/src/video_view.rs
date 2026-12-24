@@ -514,7 +514,7 @@ const RATES: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// Speed while stepping: frames arrive slower than the render tick, so it stops on the next one.
 const STEP_RATE: f64 = 0.25;
 
-fn step_rate(current: f64, faster: Option<bool>) -> f64 {
+pub(crate) fn step_rate(current: f64, faster: Option<bool>) -> f64 {
     let at = RATES
         .iter()
         .position(|&r| r >= current)
