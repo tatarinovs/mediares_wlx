@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Once};
 
@@ -110,7 +110,8 @@ impl Layout {
 
 struct Appearance {
     names: Vec<String>,
-    previews: BTreeMap<usize, Option<DecodedImage>>,
+    paths: Vec<PathBuf>,
+    previews: Vec<(PathBuf, Option<DecodedImage>)>,
     layout: Layout,
     background: gdi::Brush,
     foreground: u32,
@@ -139,7 +140,8 @@ impl Appearance {
         let blend = |amount| mix(bg, foreground, amount);
         Self {
             names: Vec::new(),
-            previews: BTreeMap::new(),
+            paths: Vec::new(),
+            previews: Vec::new(),
             layout,
             background: gdi::solid_brush(bg),
             foreground,
@@ -199,7 +201,13 @@ impl Appearance {
                 top,
                 bottom: top + h as i32,
             };
-            if let Some(Some(image)) = self.previews.get(&row) {
+            let decoded = self.paths.get(row).and_then(|path| {
+                self.previews
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .and_then(|(_, img)| img.as_ref())
+            });
+            if let Some(image) = decoded {
                 crate::image_view::draw_fitted(dc, image, preview, false);
             } else {
                 gdi::fill(dc, preview, self.current);
@@ -233,7 +241,7 @@ fn mix(bg: u32, fg: u32, amount: u32) -> u32 {
 struct Batch {
     layout: Layout,
     visible: Range<usize>,
-    results: mpsc::Receiver<(usize, Option<DecodedImage>)>,
+    results: mpsc::Receiver<(PathBuf, Option<DecodedImage>)>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -405,12 +413,23 @@ impl Panel {
                     {
                         self.rows.push(idx);
                         style.names.push(name.to_string_lossy().into_owned());
+                        style.paths.push(entry.target.clone());
                     }
                 }
             }
             if let Some(target) = appearance(self.host) {
                 if !rebuild {
                     style.names = std::mem::take(&mut target.names);
+                    style.paths = std::mem::take(&mut target.paths);
+                    style.previews = std::mem::take(&mut target.previews);
+                } else if self.layout.is_some_and(|old| {
+                    old.photos()
+                        && layout.photos()
+                        && old.preview_size() == layout.preview_size()
+                        && old.background == layout.background
+                        && old.rotate == layout.rotate
+                }) {
+                    style.previews = std::mem::take(&mut target.previews);
                 }
                 style.resize_anchor = target.resize_anchor;
                 *target = style;
@@ -611,11 +630,21 @@ impl Panel {
         self.rows.get(row as usize).copied()
     }
 
-    pub(super) unsafe fn select_entry(&self, index: usize) {
+    pub(super) unsafe fn top_index(&self) -> Option<usize> {
+        (self.width > 0).then(|| {
+            SendMessageW(self.list, LB_GETTOPINDEX, None, None).0.max(0) as usize
+        })
+    }
+
+    pub(super) unsafe fn select_entry(&self, index: usize, top_index: Option<usize>) {
         if self.width > 0 {
             if let Ok(row) = self.rows.binary_search(&index) {
+                if let Some(top) = top_index {
+                    SendMessageW(self.list, LB_SETTOPINDEX, Some(WPARAM(top)), None);
+                }
                 SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(row)), None);
                 let _ = InvalidateRect(Some(self.list), None, false);
+                let _ = InvalidateRect(Some(self.host), None, false);
             }
         }
     }
@@ -645,10 +674,18 @@ impl Panel {
             let mut changed = false;
             let finished = loop {
                 match batch.results.try_recv() {
-                    Ok((row, preview)) if keep => {
+                    Ok((path, preview)) if keep => {
                         if let Some(style) = appearance(self.host) {
-                            style.previews.insert(row, preview);
-                            changed |= visible.contains(&row);
+                            let is_visible =
+                                visible.clone().any(|row| style.paths.get(row) == Some(&path));
+                            if let Some((_, slot)) =
+                                style.previews.iter_mut().find(|(p, _)| p == &path)
+                            {
+                                *slot = preview;
+                            } else {
+                                style.previews.push((path, preview));
+                            }
+                            changed |= is_visible;
                         }
                     }
                     Ok(_) => {}
@@ -675,17 +712,19 @@ impl Panel {
         let Some(style) = appearance(self.host) else {
             return;
         };
-        let nearby =
-            visible.start.saturating_sub(VISIBLE_ROWS_LIMIT)..visible.end + VISIBLE_ROWS_LIMIT;
-        style.previews.retain(|row, _| nearby.contains(row));
-        let wanted = visible
-            .clone()
-            .filter(|row| !style.previews.contains_key(row))
-            .map(|row| {
-                let entry = &entries[self.rows[row]];
-                (row, entry.kind, entry.target.clone())
-            })
-            .collect::<Vec<_>>();
+        let nearby = visible.start.saturating_sub(VISIBLE_ROWS_LIMIT)
+            ..(visible.end + VISIBLE_ROWS_LIMIT).min(style.paths.len());
+        let keep = &style.paths[nearby];
+        style.previews.retain(|(path, _)| keep.contains(path));
+        let mut wanted: Vec<(mediares_core::probe::MediaType, PathBuf)> = Vec::new();
+        for row in visible.clone() {
+            let entry = &entries[self.rows[row]];
+            if !style.previews.iter().any(|(p, _)| p == &entry.target)
+                && !wanted.iter().any(|(_, p)| p == &entry.target)
+            {
+                wanted.push((entry.kind, entry.target.clone()));
+            }
+        }
         if wanted.is_empty() {
             return;
         }
@@ -712,7 +751,7 @@ impl Panel {
                         LPARAM(0),
                     );
                 };
-                for (row, kind, path) in wanted {
+                for (kind, path) in wanted {
                     if stop.load(Relaxed) {
                         break;
                     }
@@ -721,7 +760,7 @@ impl Panel {
                     })
                     .ok()
                     .flatten();
-                    if stop.load(Relaxed) || sender.send((row, preview)).is_err() {
+                    if stop.load(Relaxed) || sender.send((path, preview)).is_err() {
                         break;
                     }
                     notify();

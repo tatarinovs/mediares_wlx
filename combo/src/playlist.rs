@@ -72,6 +72,34 @@ fn is_playable_in(entry: &MediaEntry, group: Option<MediaGroup>) -> bool {
     entry.kind.is_playable() && group.is_none_or(|g| entry.group() == Some(g))
 }
 
+/// Indices of entries after (`forward`) or before `current` matching `group` (or any entry if
+/// `None`), wrapping around if `wrap`.
+pub fn group_following(
+    files: &[MediaEntry],
+    current: usize,
+    forward: bool,
+    wrap: bool,
+    group: Option<MediaGroup>,
+) -> impl Iterator<Item = usize> + '_ {
+    let n = files.len();
+    (1..n)
+        .filter_map(move |k| {
+            if forward {
+                let i = current + k;
+                if i < n {
+                    Some(i)
+                } else {
+                    wrap.then_some(i - n)
+                }
+            } else if current >= k {
+                Some(current - k)
+            } else {
+                wrap.then(|| n + current - k)
+            }
+        })
+        .filter(move |&i| group.is_none_or(|g| files[i].group() == Some(g)))
+}
+
 /// Nearest playable file after (`forward`) or before `current`, wrapping around if `wrap`.
 /// Photos in between are skipped; when `group` is `Some`, only that group is considered.
 pub fn step(
@@ -91,18 +119,8 @@ fn following(
     wrap: bool,
     group: Option<MediaGroup>,
 ) -> impl Iterator<Item = usize> + '_ {
-    let n = files.len() as isize;
-    let dir = if forward { 1 } else { -1 };
-    (1..n)
-        .map(move |k| current as isize + dir * k)
-        .filter_map(move |i| {
-            if (0..n).contains(&i) || wrap {
-                Some(i.rem_euclid(n) as usize)
-            } else {
-                None
-            }
-        })
-        .filter(move |&i| is_playable_in(&files[i], group))
+    group_following(files, current, forward, wrap, group)
+        .filter(move |&i| files[i].kind.is_playable())
 }
 
 /// Try each successor at most once; opening, rather than a directory probe, decides availability.

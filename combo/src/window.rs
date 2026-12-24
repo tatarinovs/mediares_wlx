@@ -1076,9 +1076,10 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 Command::MoveQueueDown => Some(true),
                 _ => None,
             };
+            let top = state.folder_playlist.top_index();
             if let Some(selected) = state.edit_media_queue(index, direction) {
                 refresh(state);
-                state.folder_playlist.select_entry(selected);
+                state.folder_playlist.select_entry(selected, top);
             }
         }
         Command::PlaybackStop
@@ -1424,13 +1425,8 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                 && (!matches!(
                     cmd,
                     Command::RemoveFromQueue | Command::MoveQueueUp | Command::MoveQueueDown
-                ) || (matches!(
-                    state.enabled_folder_playlist_group(),
-                    Some(
-                        mediares_core::probe::MediaGroup::Audio
-                            | mediares_core::probe::MediaGroup::Video
-                    )
-                ) && state.folder_playlist.selected_entry().is_some()))
+                ) || (state.enabled_folder_playlist_group().is_some()
+                    && state.folder_playlist.selected_entry().is_some()))
                 && (!matches!(cmd, Command::NextPage | Command::PreviousPage) || pages)
                 && (!matches!(
                     cmd,

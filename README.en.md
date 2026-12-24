@@ -88,7 +88,7 @@ In the **F3** viewer, press **Ctrl+L** or select **Folder playlist** in the cont
 
 ![Folder playlist](docs/screenshots/audio+pl.png)
 
-Select an audio track and press **Ctrl+↑** or **Ctrl+↓** to move it, or **Del** to remove it from the queue. Edits apply to the current viewer window and leave the files on disk. The video and audio settings also let you hide the placeholder for tracks without a cover.
+Select an item in the playlist and press **Ctrl+↑** or **Ctrl+↓** to move it, or **Del** to remove it from the queue. Edits apply to the current viewer window and leave the files on disk. The video and audio settings also let you hide the placeholder for tracks without a cover.
 
 Features:
 

@@ -14,13 +14,13 @@ use crate::i18n::{n, tr};
 pub const DEFAULT_PHOTO: &str = "{name} ( {width} x {height} = {mp} MP , {size_kb} KB )< [ {index} / {count} ]><  {page_of}><  {zoom}%><  [{preview}]>";
 /// Photo status bar default template (`|` separates sections; `||` is a literal `|`).
 pub const DEFAULT_PHOTO_STATUS_BAR: &str =
-    "{name} | <{width} × {height}>< ({mp} MP)> | {size} | <{zoom}%> | <{page_of}> | <{index} / {count}> | <{preview}>";
+    "<{width} × {height}< × {bpp} BPP> ><({mp} MP)> | {size} | <{zoom}%> | <{page_of}> | <{index} / {count}> | <{date} / {time}> | <{preview}>";
 /// Video status bar default template (`|` separates sections; `||` is a literal `|`).
 pub const DEFAULT_VIDEO_STATUS_BAR: &str =
-    "{name} | <{width} × {height}>< {fps} fps> | <{codec}>< {audio_codec}> | <{bitrate} kbps> | {size} | <{index} / {count}>";
+    "<{width} × {height}>< {fps} fps> | <{codec}>< {audio_codec}> | <{bitrate} kbps> | {size} | <{index} / {count}>";
 /// Audio status bar default template (`|` separates sections; `||` is a literal `|`).
 pub const DEFAULT_AUDIO_STATUS_BAR: &str =
-    "{name} | <{codec}>< {bitrate} kbps>< {sample_rate} Hz>< {bit_depth}-bit>< {channels}> | {size} | <{index} / {count}>";
+    "<{codec}>< {bitrate} kbps>< {sample_rate} Hz>< {bit_depth}-bit>< {channels}> | {size} | <{index} / {count}>";
 /// Video OSD as it was before templates.
 pub const DEFAULT_VIDEO: &str =
     "{name} ( {width} x {height} , {size} )< [ {index} / {count} ]>   {time} / {duration}";
@@ -171,8 +171,13 @@ pub const AUDIO_FIELDS: FieldGroups = &[
 ];
 
 /// Status bar keys that change while a video plays.
-pub const VIDEO_STATUS_LIVE_KEYS: &[&str] =
-    &["time", "duration", "hwdec", "video_bitrate", "audio_bitrate"];
+pub const VIDEO_STATUS_LIVE_KEYS: &[&str] = &[
+    "time",
+    "duration",
+    "hwdec",
+    "video_bitrate",
+    "audio_bitrate",
+];
 /// Status bar keys that change while audio plays.
 pub const AUDIO_STATUS_LIVE_KEYS: &[&str] = &["time", "duration"];
 

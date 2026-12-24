@@ -751,14 +751,6 @@ impl ViewerConfig {
 
 #[cfg(test)]
 impl FolderPlaylistVisibility {
-    pub(crate) fn test_audio() -> Self {
-        Self {
-            audio: true,
-            photo: false,
-            video: false,
-        }
-    }
-
     pub(crate) fn test_all() -> Self {
         Self {
             audio: true,

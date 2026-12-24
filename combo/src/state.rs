@@ -775,17 +775,15 @@ impl ViewerState {
     }
 
     pub fn edit_media_queue(&mut self, index: usize, move_forward: Option<bool>) -> Option<usize> {
-        let group = self
-            .enabled_folder_playlist_group()
-            .filter(|g| matches!(g, MediaGroup::Audio | MediaGroup::Video))?;
-        let group = Some(group);
+        let group = Some(self.enabled_folder_playlist_group()?);
         if self.scan.is_some()
             || self.dir_files.get(index).and_then(MediaEntry::group) != group
         {
             return None;
         }
-        let target = move_forward
-            .and_then(|forward| playlist::step(&self.dir_files, index, forward, false, group));
+        let target = move_forward.and_then(|forward| {
+            playlist::group_following(&self.dir_files, index, forward, false, group).next()
+        });
         if move_forward.is_some() && target.is_none() {
             return None;
         }
@@ -802,22 +800,30 @@ impl ViewerState {
             target
         } else {
             if self.current_idx == index {
-                let next = playlist::step(&self.dir_files, index, true, true, group)?;
-                if !self.go_to(next) {
+                let n = self.dir_files.len();
+                let mut found = false;
+                let mut opened = false;
+                for k in 1..n {
+                    let next = (index + k) % n;
+                    if self.dir_files[next].group() == group {
+                        found = true;
+                        if self.go_to(next) {
+                            opened = true;
+                            break;
+                        }
+                    }
+                }
+                if !found {
+                    return None;
+                }
+                if !opened {
                     self.go_to(index);
                     return None;
                 }
             }
             self.dir_files.remove(index);
             self.current_idx -= usize::from(index < self.current_idx);
-            let next_item = self.dir_files[index..]
-                .iter()
-                .position(|e| e.group() == group)
-                .map(|off| index + off);
-            let prev_item = self.dir_files[..index]
-                .iter()
-                .rposition(|e| e.group() == group);
-            next_item.or(prev_item).unwrap_or(self.current_idx)
+            index_after_delete(&self.dir_files, index, group).unwrap_or(self.current_idx)
         };
         self.dir_revision = self.dir_revision.wrapping_add(1);
         self.shuffle_played.clear();
@@ -918,9 +924,10 @@ impl ViewerState {
 
     /// Slideshow step: the next photo in the list (wrapping). False if there is no other photo.
     pub fn next_photo(&mut self) -> bool {
-        let next = navigable_from(
+        let next = playlist::group_following(
             &self.dir_files,
             self.current_idx,
+            true,
             true,
             Some(MediaGroup::Photo),
         )
@@ -1077,7 +1084,8 @@ impl ViewerState {
         let group = self.active_group();
         if self.playlist.is_some() {
             let candidates: Vec<_> =
-                navigable_from(&self.dir_files, self.current_idx, forward, group).collect();
+                playlist::group_following(&self.dir_files, self.current_idx, forward, true, group)
+                    .collect();
             if candidates.is_empty() {
                 return false;
             }
@@ -1085,7 +1093,9 @@ impl ViewerState {
             self.shuffle_played.clear();
             return self.show_first(candidates);
         }
-        let Some(idx) = navigable_from(&self.dir_files, self.current_idx, forward, group).next()
+        let Some(idx) =
+            playlist::group_following(&self.dir_files, self.current_idx, forward, true, group)
+                .next()
         else {
             return false;
         };
@@ -1329,18 +1339,9 @@ impl ViewerState {
                     MediaView::open(self.hwnd, self.media.take(), &self.file_path, kind, options)
                 }
             };
-            let can_skip = playlist::step(
-                &self.dir_files,
-                self.current_idx,
-                true,
-                true,
-                self.active_group(),
-            )
-            .is_some();
-            match self.media.as_mut() {
-                Some(media) => media.set_skip(can_skip),
-                // Said in the window: moved onto from another file, the viewer stays open.
-                None => self.load_failed = true,
+            // Said in the window: moved onto from another file, the viewer stays open.
+            if self.media.is_none() {
+                self.load_failed = true;
             }
         } else {
             self.media = None;
@@ -1377,7 +1378,7 @@ impl ViewerState {
         }
 
         if kind != MediaType::Playlist {
-            image_cache::prefetch(self.prefetch_candidates());
+            self.update_queue_neighbors();
         }
     }
 
@@ -1418,32 +1419,14 @@ impl ViewerState {
     }
 }
 
-fn navigable_from(
-    files: &[MediaEntry],
-    current: usize,
-    forward: bool,
-    group: Option<MediaGroup>,
-) -> impl Iterator<Item = usize> + '_ {
-    let total = files.len();
-    (1..total)
-        .map(move |k| {
-            if forward {
-                (current + k) % total
-            } else {
-                (current + total - k) % total
-            }
-        })
-        .filter(move |&i| group.is_none_or(|g| files[i].group() == Some(g)))
-}
-
 fn neighbor_indices(
     files: &[MediaEntry],
     current: usize,
     forward: bool,
     group: Option<MediaGroup>,
 ) -> Vec<usize> {
-    let mut ahead = navigable_from(files, current, forward, group);
-    let mut behind = navigable_from(files, current, !forward, group);
+    let mut ahead = playlist::group_following(files, current, forward, true, group);
+    let mut behind = playlist::group_following(files, current, !forward, true, group);
     let mut indices = Vec::with_capacity(3);
     for idx in [ahead.next(), behind.next(), ahead.next()]
         .into_iter()
@@ -1889,7 +1872,7 @@ impl ViewerState {
             dir_files: Vec::new(),
             dir_revision: 0,
             folder_playlist: Default::default(),
-            playlist_visibility: crate::config::FolderPlaylistVisibility::test_audio(),
+            playlist_visibility: crate::config::FolderPlaylistVisibility::test_all(),
             standalone: true,
             folder_playback_ended: false,
             current_idx: 0,
@@ -1973,23 +1956,27 @@ mod tests {
         .collect();
 
         assert_eq!(
-            navigable_from(&entries, 0, true, Some(MediaGroup::Photo)).collect::<Vec<_>>(),
+            playlist::group_following(&entries, 0, true, true, Some(MediaGroup::Photo))
+                .collect::<Vec<_>>(),
             [3, 5]
         );
         assert_eq!(
-            navigable_from(&entries, 0, false, Some(MediaGroup::Photo)).collect::<Vec<_>>(),
+            playlist::group_following(&entries, 0, false, true, Some(MediaGroup::Photo))
+                .collect::<Vec<_>>(),
             [5, 3]
         );
         assert_eq!(
-            navigable_from(&entries, 1, true, Some(MediaGroup::Video)).collect::<Vec<_>>(),
+            playlist::group_following(&entries, 1, true, true, Some(MediaGroup::Video))
+                .collect::<Vec<_>>(),
             [4]
         );
         assert_eq!(
-            navigable_from(&entries, 2, true, Some(MediaGroup::Audio)).collect::<Vec<_>>(),
+            playlist::group_following(&entries, 2, true, true, Some(MediaGroup::Audio))
+                .collect::<Vec<_>>(),
             [6]
         );
         assert_eq!(
-            navigable_from(&entries, 0, true, None).collect::<Vec<_>>(),
+            playlist::group_following(&entries, 0, true, true, None).collect::<Vec<_>>(),
             [1, 2, 3, 4, 5, 6]
         );
 
@@ -2127,13 +2114,24 @@ mod tests {
     }
 
     #[test]
-    fn video_queue_is_editable_and_photo_queue_is_not() {
+    fn queue_editing_works_uniformly_for_audio_video_and_photo() {
+        let dir =
+            std::env::temp_dir().join(format!("mediares_photo_queue_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiny = mediares_core::image::DynamicImage::new_rgba8(1, 1);
+        let p1 = dir.join("1.png");
+        let p2 = dir.join("2.png");
+        let p3 = dir.join("3.png");
+        for p in [&p1, &p2, &p3] {
+            tiny.save(p).unwrap();
+        }
+
         let entries: Vec<_> = ["a.mp4", "b.mkv", "c.avi"]
             .into_iter()
             .filter_map(|p| MediaEntry::resolve(PathBuf::from(p)))
             .collect();
         let mut state = ViewerState::test_stub(PathBuf::from("a.mp4"));
-        state.playlist_visibility = crate::config::FolderPlaylistVisibility::test_all();
         state.dir_files = entries;
         state.current_idx = 0;
 
@@ -2144,15 +2142,29 @@ mod tests {
         assert_eq!(state.edit_media_queue(1, None), Some(1));
         assert_eq!(state.dir_files.len(), 2);
 
-        let photos: Vec<_> = ["1.jpg", "2.jpg"]
+        let photos: Vec<_> = [p1.clone(), p2.clone(), p3.clone()]
             .into_iter()
-            .filter_map(|p| MediaEntry::resolve(PathBuf::from(p)))
+            .filter_map(MediaEntry::resolve)
             .collect();
-        let mut photo_state = ViewerState::test_stub(PathBuf::from("1.jpg"));
-        photo_state.playlist_visibility = crate::config::FolderPlaylistVisibility::test_all();
+        let mut photo_state = ViewerState::test_stub(p1.clone());
         photo_state.dir_files = photos;
         photo_state.current_idx = 0;
-        assert_eq!(photo_state.edit_media_queue(1, None), None);
-        assert_eq!(photo_state.edit_media_queue(1, Some(false)), None);
+        // Move 3.png up and down, and move the current photo (1.png) down.
+        assert_eq!(photo_state.edit_media_queue(2, Some(false)), Some(1));
+        assert_eq!(photo_state.dir_files[1].source(), p3);
+        assert_eq!(photo_state.edit_media_queue(0, Some(true)), Some(1));
+        assert_eq!(photo_state.current_idx, 1);
+        assert_eq!(photo_state.dir_files[1].source(), p1);
+        // Remove non-current photo, then remove the currently viewed photo.
+        assert_eq!(photo_state.edit_media_queue(0, None), Some(0));
+        assert_eq!(photo_state.current_idx, 0);
+        assert_eq!(photo_state.dir_files.len(), 2);
+        assert_eq!(photo_state.edit_media_queue(0, None), Some(0));
+        assert_eq!(photo_state.dir_files.len(), 1);
+        assert_eq!(photo_state.dir_files[0].source(), p2);
+        // Cannot remove the only remaining photo.
+        assert_eq!(photo_state.edit_media_queue(0, None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
