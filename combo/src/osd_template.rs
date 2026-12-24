@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use mediares_core::audio_tags::AudioTags;
 use mediares_core::exif::{parse_exif_datetime, ExifInfo};
 use mediares_core::video_frame::VideoMeta;
 use mediares_core::video_tags::VideoTags;
@@ -11,6 +12,15 @@ use crate::i18n::{n, tr};
 
 /// Photo OSD as it was before templates.
 pub const DEFAULT_PHOTO: &str = "{name} ( {width} x {height} = {mp} MP , {size_kb} KB )< [ {index} / {count} ]><  {page_of}><  {zoom}%><  [{preview}]>";
+/// Photo status bar default template (`|` separates sections; `||` is a literal `|`).
+pub const DEFAULT_PHOTO_STATUS_BAR: &str =
+    "{name} | <{width} × {height}>< ({mp} MP)> | {size} | <{zoom}%> | <{page_of}> | <{index} / {count}> | <{preview}>";
+/// Video status bar default template (`|` separates sections; `||` is a literal `|`).
+pub const DEFAULT_VIDEO_STATUS_BAR: &str =
+    "{name} | <{width} × {height}>< {fps} fps> | <{codec}>< {audio_codec}> | <{bitrate} kbps> | {size} | <{index} / {count}>";
+/// Audio status bar default template (`|` separates sections; `||` is a literal `|`).
+pub const DEFAULT_AUDIO_STATUS_BAR: &str =
+    "{name} | <{codec}>< {bitrate} kbps>< {sample_rate} Hz>< {bit_depth}-bit>< {channels}> | {size} | <{index} / {count}>";
 /// Video OSD as it was before templates.
 pub const DEFAULT_VIDEO: &str =
     "{name} ( {width} x {height} , {size} )< [ {index} / {count} ]>   {time} / {duration}";
@@ -123,6 +133,49 @@ pub const VIDEO_FIELDS: FieldGroups = &[
     ),
 ];
 
+pub const AUDIO_FIELDS: FieldGroups = &[
+    (n("File"), FILE_FIELDS),
+    (
+        n("Playback"),
+        &[
+            f("time", n("Current position")),
+            f("duration", n("Duration")),
+        ],
+    ),
+    (
+        n("Audio"),
+        &[
+            f("codec", n("Audio codec")),
+            f("bitrate", n("Bitrate, kbps")),
+            f("sample_rate", n("Sample rate, Hz")),
+            f("bit_depth", n("Bit depth")),
+            f("channels", n("Audio channels")),
+            f("lossless", n("\"Lossless\" for lossless audio")),
+        ],
+    ),
+    (
+        n("Tags"),
+        &[
+            f("title", n("Title")),
+            f("artist", n("Artist")),
+            f("album", n("Album")),
+            f("album_artist", n("Album artist")),
+            f("year", n("Date / year")),
+            f("track", n("Track")),
+            f("disc", n("Disc")),
+            f("genre", n("Genre")),
+            f("composer", n("Composer")),
+            f("comment", n("Comment")),
+        ],
+    ),
+];
+
+/// Status bar keys that change while a video plays.
+pub const VIDEO_STATUS_LIVE_KEYS: &[&str] =
+    &["time", "duration", "hwdec", "video_bitrate", "audio_bitrate"];
+/// Status bar keys that change while audio plays.
+pub const AUDIO_STATUS_LIVE_KEYS: &[&str] = &["time", "duration"];
+
 /// Fields every file has. `position`: (index from 0, count), `None` outside a list.
 /// Outer `None`: not a file field.
 pub fn file_field(
@@ -218,6 +271,61 @@ pub fn exif_field(exif: Option<&ExifInfo>, key: &str) -> Option<String> {
 
 /// Video fields that need the file's tags (read on demand).
 pub const VIDEO_TAG_KEYS: &[&str] = &["title", "artist", "director", "year", "genre", "comment"];
+
+fn format_numbered(index: Option<u32>, total: Option<u32>) -> String {
+    match (index.filter(|&v| v > 0), total.filter(|&v| v > 0)) {
+        (Some(i), Some(t)) => format!("{i}/{t}"),
+        (Some(i), None) => i.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Stream and tag fields of an audio file; `""` when unknown. `None`: not such a field.
+pub fn audio_field(tags: &AudioTags, fallback_format: &str, key: &str) -> Option<String> {
+    let text = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().to_string();
+    let num = |v: Option<u32>| {
+        v.filter(|&v| v > 0)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
+    Some(match key {
+        "codec" => tags
+            .codec
+            .map(|c| c.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_format.to_string()),
+        "bitrate" => num(tags.bitrate_kbps),
+        "sample_rate" => num(tags.sample_rate),
+        "bit_depth" => tags
+            .bit_depth
+            .filter(|&v| v > 0)
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        "channels" => tags
+            .channels
+            .filter(|&v| v > 0)
+            .map(|v| channels(u32::from(v)))
+            .unwrap_or_default(),
+        "lossless" => {
+            if tags.lossless == Some(true) {
+                tr("Lossless").to_string()
+            } else {
+                String::new()
+            }
+        }
+        "title" => text(&tags.title),
+        "artist" => text(&tags.artist),
+        "album" => text(&tags.album),
+        "album_artist" => text(&tags.album_artist),
+        "year" => num(tags.year),
+        "track" => format_numbered(tags.track, tags.track_total),
+        "disc" => format_numbered(tags.disc, tags.disc_total),
+        "genre" => text(&tags.genre),
+        "composer" => text(&tags.composer),
+        "comment" => text(&tags.comment),
+        _ => return None,
+    })
+}
 
 /// Stream and tag fields of a video; `""` when unknown. `None`: not such a field.
 pub fn video_field(meta: Option<&VideoMeta>, tags: &VideoTags, key: &str) -> Option<String> {
@@ -621,9 +729,49 @@ mod tests {
     }
 
     #[test]
+    fn audio_values() {
+        let tags = AudioTags {
+            title: Some(" Track ".into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            year: Some(2024),
+            track: Some(3),
+            track_total: Some(12),
+            disc: Some(1),
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            codec: Some("FLAC"),
+            lossless: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(audio_field(&tags, "MP3", "codec").unwrap(), "FLAC");
+        assert_eq!(audio_field(&tags, "MP3", "bitrate").unwrap(), "1411");
+        assert_eq!(audio_field(&tags, "MP3", "sample_rate").unwrap(), "44100");
+        assert_eq!(audio_field(&tags, "MP3", "bit_depth").unwrap(), "16");
+        assert_eq!(audio_field(&tags, "MP3", "channels").unwrap(), "стерео");
+        assert_eq!(audio_field(&tags, "MP3", "lossless").unwrap(), "Без потерь");
+        assert_eq!(audio_field(&tags, "MP3", "title").unwrap(), "Track");
+        assert_eq!(audio_field(&tags, "MP3", "track").unwrap(), "3/12");
+        assert_eq!(audio_field(&tags, "MP3", "disc").unwrap(), "1");
+        assert_eq!(audio_field(&tags, "MP3", "year").unwrap(), "2024");
+        assert_eq!(audio_field(&tags, "MP3", "unknown"), None);
+
+        let empty = AudioTags::default();
+        assert_eq!(audio_field(&empty, "WAV", "codec").unwrap(), "WAV");
+        assert_eq!(audio_field(&empty, "WAV", "bitrate").unwrap(), "");
+        assert_eq!(audio_field(&empty, "WAV", "lossless").unwrap(), "");
+        assert_eq!(audio_field(&empty, "WAV", "track").unwrap(), "");
+    }
+
+    #[test]
     fn defaults_parse() {
         let all = |_: &str| Some("x".to_string());
         assert!(!render(DEFAULT_PHOTO, all).contains('{'));
+        assert!(!render(DEFAULT_PHOTO_STATUS_BAR, all).contains('{'));
+        assert!(!render(DEFAULT_VIDEO_STATUS_BAR, all).contains('{'));
+        assert!(!render(DEFAULT_AUDIO_STATUS_BAR, all).contains('{'));
         assert!(!render(DEFAULT_VIDEO, all).contains('{'));
     }
 }

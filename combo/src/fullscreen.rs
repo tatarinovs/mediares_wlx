@@ -98,8 +98,27 @@ pub unsafe fn sync_overlay(state: &mut ViewerState) {
     } else {
         None
     };
+    let in_fullscreen = state.fullscreen.is_some();
     if let Some(media) = state.media.as_mut() {
         media.set_bar_host(bar_host);
+        let (enabled, live) = if media.is_video() {
+            (
+                !in_fullscreen && config.video_status_bar,
+                crate::osd_template::uses_any(
+                    &config.video_status_bar_template,
+                    crate::osd_template::VIDEO_STATUS_LIVE_KEYS,
+                ),
+            )
+        } else {
+            (
+                !in_fullscreen && config.audio_status_bar,
+                crate::osd_template::uses_any(
+                    &config.audio_status_bar_template,
+                    crate::osd_template::AUDIO_STATUS_LIVE_KEYS,
+                ),
+            )
+        };
+        media.set_status_bar(enabled, live);
     }
 }
 

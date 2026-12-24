@@ -21,6 +21,7 @@ macro_rules! commands {
 commands! {
     ToggleFullscreen,
     ToggleOsd,
+    ToggleStatusBar,
     ShowExif,
     ShowSettings,
     Next,
@@ -130,6 +131,7 @@ impl Command {
             n("Save contact sheet next to the video\tCtrl+Shift+S"),
         )),
         Some((Command::ToggleOsd, n("Show OSD\tO"))),
+        Some((Command::ToggleStatusBar, n("Show status bar"))),
         Some((Command::ToggleSlideshow, n("Slideshow\tF5"))),
         Some((Command::ToggleAnimPause, n("Pause animation\tK"))),
         Some((Command::AnimFrameBack, n("Previous animation frame\t,"))),

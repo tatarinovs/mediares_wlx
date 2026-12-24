@@ -36,6 +36,7 @@ mod shortcut;
 mod smooth;
 mod snapshot;
 mod state;
+mod status_bar;
 mod tc_register;
 mod transport_bar;
 mod video_view;

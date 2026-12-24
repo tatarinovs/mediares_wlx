@@ -47,6 +47,7 @@ const DIVIDER: i32 = 2;
 pub unsafe fn view_size(state: &ViewerState) -> Option<(f32, f32)> {
     let (w, h) = client_size(state.hwnd)?;
     let w = (w - state.folder_playlist.width() as f32).max(1.0);
+    let h = (h - crate::status_bar::height(state, h as i32) as f32).max(1.0);
     if state.compare.is_none() {
         return Some((w, h));
     }
@@ -409,11 +410,16 @@ pub unsafe fn paint(
     let bg = state
         .as_ref()
         .map_or(BACKGROUND, |s| s.config.photo_background);
-    gdi::with_buffer(hdc, win_w, win_h, dirty, |dc| unsafe {
-        let win_w = state.as_ref().map_or(win_w, |state| {
-            (win_w - state.folder_playlist.width()).max(1)
+    let (full_w, full_h) = (win_w, win_h);
+    gdi::with_buffer(hdc, full_w, full_h, dirty, |dc| unsafe {
+        let bar_h = state
+            .as_ref()
+            .map_or(0, |s| crate::status_bar::height(s, full_h));
+        let content_w = state.as_ref().map_or(full_w, |state| {
+            (full_w - state.folder_playlist.width()).max(1)
         });
-        let window = gdi::rect(win_w, win_h);
+        let content_h = (full_h - bar_h).max(1);
+        let window = gdi::rect(content_w, content_h);
         let Some(state) = state else {
             gdi::fill(dc, window, bg);
             return;
@@ -436,10 +442,10 @@ pub unsafe fn paint(
         let compare = state.compare.clone();
         let (view, at) = match &compare {
             Some(_) => {
-                let pane = ((win_w - DIVIDER) / 2).max(1);
-                ((pane as f32, win_h as f32), (pane + DIVIDER, 0))
+                let pane = ((content_w - DIVIDER) / 2).max(1);
+                ((pane as f32, content_h as f32), (pane + DIVIDER, 0))
             }
-            None => ((win_w as f32, win_h as f32), (0, 0)),
+            None => ((content_w as f32, content_h as f32), (0, 0)),
         };
         let area = view_rect(view, at);
         if let Some(reference) = &compare {
@@ -512,6 +518,16 @@ pub unsafe fn paint(
         if let Some(rect) = loading {
             draw_loading(dc, state.hwnd, rect);
         }
+        if bar_h > 0 {
+            let bar_rect = RECT {
+                left: 0,
+                top: full_h - bar_h,
+                right: full_w,
+                bottom: full_h,
+            };
+            let text = status_bar_text(state, zoom_percent(state));
+            crate::status_bar::draw(dc, state, bar_rect, &text);
+        }
     });
 }
 
@@ -520,6 +536,7 @@ pub unsafe fn invalidate_loading(state: &ViewerState) {
     let mut window = RECT::default();
     if GetClientRect(hwnd, &mut window).is_ok() {
         window.right -= state.folder_playlist.width();
+        window.bottom -= crate::status_bar::height(state, window.bottom - window.top);
         let _ = InvalidateRect(Some(hwnd), Some(&loading_rect(hwnd, window)), false);
     }
 }
@@ -870,18 +887,55 @@ pub fn format_thousands(n: u64) -> String {
 }
 
 fn osd_text(state: &ViewerState, zoom: Option<i32>) -> String {
+    render_photo_template(state, &state.config.photo_osd, zoom, true)
+}
+
+fn status_bar_text(state: &ViewerState, zoom: Option<i32>) -> String {
+    render_photo_template(state, &state.config.photo_status_bar_template, zoom, false)
+}
+
+fn render_photo_template(
+    state: &ViewerState,
+    template: &str,
+    zoom: Option<i32>,
+    loading_fallback: bool,
+) -> String {
     let position = state.list_position();
     let file =
         |key: &str| osd_template::file_field(&state.file_path, state.file_size, position, key);
     let Some(img) = &state.image else {
-        // Still decoding: only what is known without the picture.
-        return osd_template::render("{name}< [ {index} / {count} ]>", file);
+        if loading_fallback {
+            // Still decoding: only what is known without the picture.
+            return osd_template::render("{name}< [ {index} / {count} ]>", file);
+        }
+        return osd_template::render(template, |key| {
+            file(key)
+                .or_else(|| osd_template::exif_field(None, key))
+                .or_else(|| {
+                    matches!(
+                        key,
+                        "page"
+                            | "pages"
+                            | "page_of"
+                            | "width"
+                            | "height"
+                            | "mp"
+                            | "bpp"
+                            | "compression"
+                            | "zoom"
+                            | "preview"
+                    )
+                    .then(String::new)
+                })
+        });
     };
     // Page fields are empty in a file of one page, dropping their `<...>` block.
     let paged = state.pages > 1;
     let page = |text: String| if paged { text } else { String::new() };
-    let pixel = mediares_core::cache::get_pixel_format(&state.file_path);
-    osd_template::render(&state.config.photo_osd, |key| {
+    let pixel = osd_template::uses_any(template, &["bpp", "compression"])
+        .then(|| mediares_core::cache::get_pixel_format(&state.file_path))
+        .flatten();
+    osd_template::render(template, |key| {
         file(key)
             .or_else(|| osd_template::exif_field(img.exif.as_ref(), key))
             .or_else(|| {

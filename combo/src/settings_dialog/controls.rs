@@ -699,6 +699,65 @@ pub(super) unsafe fn build_controls(
         IDC_VIDEO_OSD,
     );
 
+    let status_bar = below(osd, 4);
+    section(tr("Status bar"), status_bar);
+    let sb_show = row(status_bar, 0);
+    control(
+        w!("STATIC"),
+        tr("Show status bar:"),
+        SS_LEFT,
+        (GROUPED, sb_show + 3, FIELD - GROUPED - 10, 20),
+        0,
+    );
+    let sb_tip = tr("Visible in windowed mode and Quick View; hidden in full screen");
+    for (x, text, id, checked) in [
+        (FIELD, tr("Photo"), IDC_PHOTO_STATUS_BAR, cfg.photo_status_bar),
+        (
+            FIELD + 82,
+            tr("Video"),
+            IDC_VIDEO_STATUS_BAR,
+            cfg.video_status_bar,
+        ),
+        (
+            FIELD + 164,
+            tr("Audio"),
+            IDC_AUDIO_STATUS_BAR,
+            cfg.audio_status_bar,
+        ),
+    ] {
+        let cb = checkbox(x, sb_show, 78, text, id, checked);
+        add_tip(current_parent(), cb, sb_tip);
+    }
+    let sb_contents = row(status_bar, 1);
+    control(
+        w!("STATIC"),
+        tr("Contents:"),
+        SS_LEFT,
+        (GROUPED, sb_contents + 3, FIELD - GROUPED - 10, 20),
+        0,
+    );
+    button(
+        FIELD,
+        sb_contents - 1,
+        76,
+        tr("Photo..."),
+        IDC_PHOTO_STATUS_BAR_TEMPLATE,
+    );
+    button(
+        FIELD + 82,
+        sb_contents - 1,
+        76,
+        tr("Video..."),
+        IDC_VIDEO_STATUS_BAR_TEMPLATE,
+    );
+    button(
+        FIELD + 164,
+        sb_contents - 1,
+        76,
+        tr("Audio..."),
+        IDC_AUDIO_STATUS_BAR_TEMPLATE,
+    );
+
     // Page 3: General
     page.set(3);
     let interface = PAGE_TOP;

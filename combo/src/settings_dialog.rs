@@ -111,6 +111,12 @@ const IDC_SECTION_TITLE: i32 = 158;
 const IDC_MPV_CONFIG: i32 = 159;
 const IDC_CLEAR_MPV_CONFIG: i32 = 160;
 const IDC_BROWSE_MPV_CONFIG: i32 = 161;
+const IDC_PHOTO_STATUS_BAR: i32 = 162;
+const IDC_PHOTO_STATUS_BAR_TEMPLATE: i32 = 163;
+const IDC_VIDEO_STATUS_BAR: i32 = 164;
+const IDC_AUDIO_STATUS_BAR: i32 = 165;
+const IDC_VIDEO_STATUS_BAR_TEMPLATE: i32 = 166;
+const IDC_AUDIO_STATUS_BAR_TEMPLATE: i32 = 167;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_TITLES: [&str; PAGE_COUNT] =
@@ -973,6 +979,51 @@ unsafe fn edit_osd_template(dlg: HWND, ctx: &Context, video: bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StatusBarKind {
+    Photo,
+    Video,
+    Audio,
+}
+
+unsafe fn edit_status_bar_template(dlg: HWND, ctx: &Context, kind: StatusBarKind) {
+    let cfg = ctx.config.borrow();
+    let (title, template, default, fields) = match kind {
+        StatusBarKind::Photo => (
+            tr("Photo status bar"),
+            cfg.photo_status_bar_template.clone(),
+            osd_template::DEFAULT_PHOTO_STATUS_BAR,
+            osd_template::PHOTO_FIELDS,
+        ),
+        StatusBarKind::Video => (
+            tr("Video status bar"),
+            cfg.video_status_bar_template.clone(),
+            osd_template::DEFAULT_VIDEO_STATUS_BAR,
+            osd_template::VIDEO_FIELDS,
+        ),
+        StatusBarKind::Audio => (
+            tr("Audio status bar"),
+            cfg.audio_status_bar_template.clone(),
+            osd_template::DEFAULT_AUDIO_STATUS_BAR,
+            osd_template::AUDIO_FIELDS,
+        ),
+    };
+    drop(cfg);
+    let hint = tr("{field} — the field's value. <…> — a block hidden when a field in it is empty.\n| — section separator (|| for a literal |). {{ }} << >> — the characters themselves.");
+    if let Some(edited) =
+        osd_template_dialog::show_with_hint(dlg, title, &template, default, fields, hint)
+    {
+        let mut cfg = ctx.config.borrow_mut();
+        match kind {
+            StatusBarKind::Photo => cfg.photo_status_bar_template = edited,
+            StatusBarKind::Video => cfg.video_status_bar_template = edited,
+            StatusBarKind::Audio => cfg.audio_status_bar_template = edited,
+        }
+        drop(cfg);
+        sync_control_states(dlg, ctx);
+    }
+}
+
 fn registered_label() -> &'static str {
     tr("WDX registered")
 }
@@ -1138,6 +1189,9 @@ unsafe fn collect_config(dlg: HWND, ctx: &Context) -> ViewerConfig {
     cfg.video_editor = edit_text(dlg, pages, IDC_VIDEO_EDITOR);
     cfg.audio_editor = edit_text(dlg, pages, IDC_AUDIO_EDITOR);
     cfg.mpv_config = edit_text(dlg, pages, IDC_MPV_CONFIG);
+    cfg.photo_status_bar = is_checked(dlg, pages, IDC_PHOTO_STATUS_BAR);
+    cfg.video_status_bar = is_checked(dlg, pages, IDC_VIDEO_STATUS_BAR);
+    cfg.audio_status_bar = is_checked(dlg, pages, IDC_AUDIO_STATUS_BAR);
     cfg
 }
 
@@ -1165,6 +1219,14 @@ unsafe fn sync_control_states(dlg: HWND, ctx: &Context) {
         IDC_VIDEO_OSD,
     ] {
         set_enabled(dlg, pages, id, osd_on);
+    }
+
+    for (check_id, btn_id) in [
+        (IDC_PHOTO_STATUS_BAR, IDC_PHOTO_STATUS_BAR_TEMPLATE),
+        (IDC_VIDEO_STATUS_BAR, IDC_VIDEO_STATUS_BAR_TEMPLATE),
+        (IDC_AUDIO_STATUS_BAR, IDC_AUDIO_STATUS_BAR_TEMPLATE),
+    ] {
+        set_enabled(dlg, pages, btn_id, is_checked(dlg, pages, check_id));
     }
 
     for (edit_id, clear_id) in [
@@ -1236,6 +1298,9 @@ unsafe fn reset_defaults(dlg: HWND, ctx: &Context) {
         let mut cfg = ctx.config.borrow_mut();
         cfg.photo_osd = d.photo_osd.clone();
         cfg.video_osd = d.video_osd.clone();
+        cfg.photo_status_bar_template = d.photo_status_bar_template.clone();
+        cfg.video_status_bar_template = d.video_status_bar_template.clone();
+        cfg.audio_status_bar_template = d.audio_status_bar_template.clone();
     }
     ctx.color.set(d.osd_font_color);
     ctx.background.set(d.photo_background);
@@ -1259,6 +1324,9 @@ unsafe fn reset_defaults(dlg: HWND, ctx: &Context) {
         (IDC_OVERLAY_PHOTO, d.overlay_photo),
         (IDC_OVERLAY_VIDEO, d.overlay_video),
         (IDC_OVERLAY_AUTOHIDE, d.overlay_autohide),
+        (IDC_PHOTO_STATUS_BAR, d.photo_status_bar),
+        (IDC_VIDEO_STATUS_BAR, d.video_status_bar),
+        (IDC_AUDIO_STATUS_BAR, d.audio_status_bar),
         (IDC_SEPARATE_MEDIA_TYPES, d.separate_media_types),
         (IDC_CONFIRM_DELETE, d.confirm_delete),
     ] {
@@ -1596,6 +1664,15 @@ unsafe extern "system" fn wnd_proc(
                     IDC_UPDATE_DETECT => update_detect_string(hwnd, ctx),
                     IDC_PHOTO_OSD => edit_osd_template(hwnd, ctx, false),
                     IDC_VIDEO_OSD => edit_osd_template(hwnd, ctx, true),
+                    IDC_PHOTO_STATUS_BAR_TEMPLATE => {
+                        edit_status_bar_template(hwnd, ctx, StatusBarKind::Photo)
+                    }
+                    IDC_VIDEO_STATUS_BAR_TEMPLATE => {
+                        edit_status_bar_template(hwnd, ctx, StatusBarKind::Video)
+                    }
+                    IDC_AUDIO_STATUS_BAR_TEMPLATE => {
+                        edit_status_bar_template(hwnd, ctx, StatusBarKind::Audio)
+                    }
                     IDC_OSD_FONT_FAMILY if code == CBN_SELCHANGE => {
                         update_preview_font(hwnd, ctx);
                         sync_control_states(hwnd, ctx);

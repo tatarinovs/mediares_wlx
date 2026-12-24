@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_APPCOMMAND, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
-    WS_CHILD, WS_CLIPCHILDREN,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WS_CHILD, WS_CLIPCHILDREN,
 };
 
 use mediares_core::tc_api::{
@@ -181,6 +181,7 @@ pub unsafe fn load_next(lister: HWND, hwnd: HWND, path: &Path, show_flags: i32) 
         };
         state.lister = lister;
         state.show_flags = show_flags;
+        state.dark_mode = dialog::tc_dark_mode();
         if !state.set_file(path) {
             return false;
         }
@@ -251,6 +252,11 @@ unsafe fn redraw(hwnd: HWND) {
 unsafe fn refresh(state: &mut ViewerState) {
     fullscreen::sync_overlay(state);
     folder_playlist::Panel::sync(state);
+    if state.media.is_none() {
+        if let (Some(img), Some(view)) = (state.image.clone(), view_size(state)) {
+            image_view::clamp_offset(state, &img, view);
+        }
+    }
     sync_video_osd(state);
     update_title(state);
     redraw(state.hwnd);
@@ -311,6 +317,86 @@ unsafe fn sync_video_osd(state: &mut ViewerState) {
         }
     }
     video.set_osd(style, crate::video_view::OsdText { template, fields });
+}
+
+fn media_status_bar_text(state: &ViewerState) -> String {
+    let position = state.list_position();
+    let file =
+        |key: &str| osd_template::file_field(&state.file_path, state.file_size, position, key);
+    let Some(media) = &state.media else {
+        return String::new();
+    };
+    let duration_sec = media.transport().duration();
+    let format_opt = |sec: f64| {
+        if sec > 0.0 {
+            crate::transport_bar::format_time(sec)
+        } else {
+            String::new()
+        }
+    };
+    match &media.content {
+        Content::Video(v) => {
+            let template = &state.config.video_status_bar_template;
+            let tags = osd_template::uses_any(template, osd_template::VIDEO_TAG_KEYS)
+                .then(|| v.tags())
+                .flatten()
+                .unwrap_or_default();
+            let pos = crate::transport_bar::format_time(v.transport().position());
+            let dur = format_opt(duration_sec.max(v.info.duration_sec));
+            osd_template::render(template, |key| {
+                file(key)
+                    .or_else(|| osd_template::video_field(Some(&v.info), &tags, key))
+                    .or_else(|| {
+                        Some(match key {
+                            "width" => {
+                                if v.info.width > 0 {
+                                    v.info.width.to_string()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            "height" => {
+                                if v.info.height > 0 {
+                                    v.info.height.to_string()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            "fps" => osd_template::format_fps(v.info.frame_rate),
+                            "time" => pos.clone(),
+                            "duration" => dur.clone(),
+                            "hwdec" => v.decoding_mode().unwrap_or_default(),
+                            _ => return None,
+                        })
+                    })
+                    .map(|val| match key {
+                        "video_bitrate" if val.is_empty() => v
+                            .live_video_bitrate_kbps()
+                            .map(|k| k.to_string())
+                            .unwrap_or_default(),
+                        "audio_bitrate" if val.is_empty() => v
+                            .live_audio_bitrate_kbps()
+                            .map(|k| k.to_string())
+                            .unwrap_or_default(),
+                        _ => val,
+                    })
+            })
+        }
+        Content::Audio(a) => {
+            let template = &state.config.audio_status_bar_template;
+            let pos = crate::transport_bar::format_time(a.transport().position());
+            let dur = format_opt(duration_sec.max(a.known_duration()));
+            osd_template::render(template, |key| {
+                file(key)
+                    .or_else(|| osd_template::audio_field(&a.tags, a.format_name(), key))
+                    .or_else(|| match key {
+                        "time" => Some(pos.clone()),
+                        "duration" => Some(dur.clone()),
+                        _ => None,
+                    })
+            })
+        }
+    }
 }
 
 /// "name - [details] [3/12]" for the Lister caption.
@@ -629,6 +715,16 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                 (false, true) => osd.with(!osd.photo(), osd.video()),
                 (false, false) => return,
             };
+            state.config.save(&before);
+            refresh(state);
+        }
+        Command::ToggleStatusBar => {
+            let before = state.config.clone();
+            match &state.media {
+                None => state.config.photo_status_bar = !before.photo_status_bar,
+                Some(m) if m.is_video() => state.config.video_status_bar = !before.video_status_bar,
+                Some(_) => state.config.audio_status_bar = !before.audio_status_bar,
+            }
             state.config.save(&before);
             refresh(state);
         }
@@ -1323,6 +1419,7 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
         item.is_none_or(|(cmd, _)| {
             cmd.available(media, video)
                 && (cmd != Command::OpenMap || gps)
+                && (cmd != Command::ToggleStatusBar || !fullscreen)
                 && (cmd != Command::ToggleFolderPlaylist || state.folder_playlist_group().is_some())
                 && (!matches!(
                     cmd,
@@ -1398,6 +1495,7 @@ unsafe fn show_context_menu(hwnd: HWND, screen: POINT) {
                     let checked = match cmd {
                         Command::ToggleFullscreen => fullscreen,
                         Command::ToggleOsd => osd,
+                        Command::ToggleStatusBar => crate::status_bar::enabled(state),
                         Command::ToggleFolderPlaylist => {
                             state.enabled_folder_playlist_group().is_some()
                         }
@@ -1492,6 +1590,7 @@ unsafe extern "system" fn wnd_proc(
             | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
             | WM_LBUTTONDBLCLK | WM_SETCURSOR | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_KEYDOWN
             | WM_SYSKEYDOWN | WM_NAVIGATION_KEY | WM_PLAYLIST_KEY | WM_COMMAND | WM_CONTEXTMENU
+            | WM_SETTINGCHANGE | WM_THEMECHANGED
             | WM_FOLDER_PREVIEWS | WM_FOLDER_MOUSEMOVE | WM_FOLDER_RESIZE => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -1518,11 +1617,28 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let _ = GetClientRect(hwnd, &mut rc);
                 let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
                 match get_state(hwnd) {
-                    Some(ViewerState {
-                        media: Some(media),
-                        config,
-                        ..
-                    }) => media.paint(hdc, w, h, ps.rcPaint, config),
+                    Some(state) if state.media.is_some() => {
+                        let status_text = (crate::status_bar::height(state, h) > 0)
+                            .then(|| media_status_bar_text(state));
+                        let ViewerState {
+                            media: Some(media),
+                            config,
+                            dark_mode,
+                            status_font,
+                            ..
+                        } = state
+                        else {
+                            unreachable!()
+                        };
+                        let status = status_text.as_deref().map(|text| {
+                            crate::media_view::StatusBarPaint {
+                                text,
+                                dark_mode: *dark_mode,
+                                font: status_font,
+                            }
+                        });
+                        media.paint(hdc, w, h, ps.rcPaint, config, status);
+                    }
                     state => image_view::paint(hdc, state, w, h, ps.rcPaint),
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -1606,6 +1722,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     fullscreen::sync_overlay(state);
                     sync_video_osd(state);
                     update_title(state);
+                    if (state.media.is_none() && state.config.osd.photo())
+                        || crate::status_bar::enabled(state)
+                    {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
         }
@@ -1675,6 +1796,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 Some(effect) => apply_effect(hwnd, effect),
                 None => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let dark_mode = dialog::tc_dark_mode();
+            if state.dark_mode != dark_mode {
+                state.dark_mode = dark_mode;
+                redraw(hwnd);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_SHOWWINDOW => {
             // Lister minimized: don't keep playing a video unseen (music may go on). Plain
@@ -1758,6 +1887,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_LBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
             let pt = point_from_lparam(lparam.0);
+            if crate::status_bar::over(state, pt.y) {
+                return LRESULT(0);
+            }
             let loupe_scale = state.config.loupe_scale;
             if let Some(media) = state.media.as_mut() {
                 match media.mouse_down(pt.x, pt.y) {
@@ -1826,6 +1958,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 image_view::loupe_follow(state, &img, view, at);
                 redraw(hwnd);
             } else if state.color_picker {
+                if crate::status_bar::over(state, pt.y) {
+                    if state.picker_cursor.take().is_some() {
+                        redraw(hwnd);
+                    }
+                    return LRESULT(0);
+                }
                 state.picker_cursor = Some((pt.x, pt.y));
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1868,6 +2006,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_LBUTTONDBLCLK => {
             let pt = point_from_lparam(lparam.0);
+            if crate::status_bar::over(state, pt.y) {
+                return LRESULT(0);
+            }
             if let Some(media) = state.media.as_mut() {
                 match media.mouse_down(pt.x, pt.y) {
                     // The first click of the pair played or paused: undo that (not after holding
@@ -1897,8 +2038,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 SetCursor(None);
                 return LRESULT(1);
             }
+            let on_status_bar =
+                state.drag.is_none() && crate::status_bar::over(state, cursor_in(hwnd).y);
             let cursor = if state.drag.is_some() {
                 IDC_SIZEALL
+            } else if on_status_bar {
+                IDC_ARROW
             } else if state.color_picker && state.media.is_none() {
                 IDC_CROSS
             } else if state.zoom != ZoomMode::Fit {

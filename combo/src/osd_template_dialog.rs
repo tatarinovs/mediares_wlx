@@ -41,6 +41,19 @@ pub unsafe fn show(
     default: &'static str,
     fields: FieldGroups,
 ) -> Option<String> {
+    let hint = tr("{field} — the field's value. <…> — a block hidden when a field in it is empty.\n{{ }} << >> — the characters themselves. Enter — a new OSD line.");
+    show_with_hint(owner, title, current, default, fields, hint)
+}
+
+/// Edits `current` with a custom instruction line; returns the new template if OK was pressed.
+pub unsafe fn show_with_hint(
+    owner: HWND,
+    title: &str,
+    current: &str,
+    default: &'static str,
+    fields: FieldGroups,
+    hint: &str,
+) -> Option<String> {
     dialog::register_class(CLASS_NAME, Some(wnd_proc));
     let dlg = dialog::create_frame(owner, CLASS_NAME, title, 660, 390)?;
     let ctx = Box::into_raw(Box::new(Context {
@@ -53,7 +66,6 @@ pub unsafe fn show(
     let font = dialog::font(dlg, "Segoe UI", -12);
     let mono = dialog::font(dlg, "Consolas", -14);
     let tab = WS_TABSTOP.0;
-    let hint = tr("{field} — the field's value. <…> — a block hidden when a field in it is empty.\n{{ }} << >> — the characters themselves. Enter — a new OSD line.");
     dialog::control(
         dlg,
         w!("STATIC"),
@@ -230,6 +242,7 @@ mod tests {
         for fields in [
             crate::osd_template::PHOTO_FIELDS,
             crate::osd_template::VIDEO_FIELDS,
+            crate::osd_template::AUDIO_FIELDS,
         ] {
             assert!(fields.iter().all(|(_, f)| f.len() < FIELDS_PER_GROUP));
         }

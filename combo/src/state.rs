@@ -140,6 +140,10 @@ pub struct ViewerState {
     pub show_flags: i32,
     /// Lazily created OSD font and the DPI it was made for; dropped whenever the config changes.
     pub osd_font: Option<(i32, Font)>,
+    /// Lazily created photo status bar font and the DPI it was made for.
+    pub status_font: Option<(i32, Font)>,
+    /// Cached Total Commander dark mode flag (follows TC's `DarkMode` setting).
+    pub dark_mode: bool,
     /// Keeps the image cache while this window lives.
     _cache_hold: image_cache::ViewerHold,
 }
@@ -212,6 +216,8 @@ impl ViewerState {
             config,
             show_flags: 0,
             osd_font: None,
+            status_font: None,
+            dark_mode: crate::dialog::tc_dark_mode(),
             _cache_hold: image_cache::ViewerHold::new(),
         };
         let opened = state.set_entry(entry);
@@ -1155,6 +1161,8 @@ impl ViewerState {
         i18n::set(config.language.resolve());
         self.config = config;
         self.osd_font = None;
+        self.status_font = None;
+        self.dark_mode = crate::dialog::tc_dark_mode();
         let options = self.open_options();
         if let Some(media) = self.media.as_mut() {
             media.apply_options(&options);
@@ -1179,6 +1187,16 @@ impl ViewerState {
             defer_initial_video: self.defer_initial_video,
             deinterlace: self.config.deinterlace,
             mpv_config: self.config.mpv_config.clone(),
+            video_status_bar: self.config.video_status_bar,
+            audio_status_bar: self.config.audio_status_bar,
+            video_status_bar_live: crate::osd_template::uses_any(
+                &self.config.video_status_bar_template,
+                crate::osd_template::VIDEO_STATUS_LIVE_KEYS,
+            ),
+            audio_status_bar_live: crate::osd_template::uses_any(
+                &self.config.audio_status_bar_template,
+                crate::osd_template::AUDIO_STATUS_LIVE_KEYS,
+            ),
         }
     }
 
@@ -1888,6 +1906,8 @@ impl ViewerState {
             config: ViewerConfig::default(),
             show_flags: 0,
             osd_font: None,
+            status_font: None,
+            dark_mode: false,
             _cache_hold: image_cache::ViewerHold::new(),
         }
     }

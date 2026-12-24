@@ -438,6 +438,10 @@ impl AudioView {
         self.has_external_lyrics
     }
 
+    pub fn format_name(&self) -> &str {
+        &self.format
+    }
+
     /// "Artist — Title" for the window caption, if tagged.
     pub fn display_title(&self) -> Option<String> {
         self.tags.display_title()

@@ -320,6 +320,13 @@ pub struct ViewerConfig {
     /// OSD templates (see [`crate::osd_template`]).
     pub photo_osd: String,
     pub video_osd: String,
+    /// Photo, video, and audio status bars in windowed mode and Quick View (hidden in full screen).
+    pub photo_status_bar: bool,
+    pub video_status_bar: bool,
+    pub audio_status_bar: bool,
+    pub photo_status_bar_template: String,
+    pub video_status_bar_template: String,
+    pub audio_status_bar_template: String,
     /// Deinterlacing mode for libmpv video playback.
     pub deinterlace: Deinterlace,
     /// Optional path to a user `mpv.conf` loaded by libmpv for video rendering profiles/shaders.
@@ -393,6 +400,12 @@ impl Default for ViewerConfig {
             audio_editor: String::new(),
             photo_osd: osd_template::DEFAULT_PHOTO.to_string(),
             video_osd: osd_template::DEFAULT_VIDEO.to_string(),
+            photo_status_bar: true,
+            video_status_bar: true,
+            audio_status_bar: true,
+            photo_status_bar_template: osd_template::DEFAULT_PHOTO_STATUS_BAR.to_string(),
+            video_status_bar_template: osd_template::DEFAULT_VIDEO_STATUS_BAR.to_string(),
+            audio_status_bar_template: osd_template::DEFAULT_AUDIO_STATUS_BAR.to_string(),
             deinterlace: Deinterlace::Auto,
             mpv_config: String::new(),
         }
@@ -598,13 +611,28 @@ impl ViewerConfig {
             audio_editor: section.editor("AudioEditor"),
             photo_osd: template(string("PhotoOSDTemplate", ""), osd_template::DEFAULT_PHOTO),
             video_osd: template(string("VideoOSDTemplate", ""), osd_template::DEFAULT_VIDEO),
+            photo_status_bar: int("PhotoStatusBar", d.photo_status_bar as i32) != 0,
+            video_status_bar: int("VideoStatusBar", d.video_status_bar as i32) != 0,
+            audio_status_bar: int("AudioStatusBar", d.audio_status_bar as i32) != 0,
+            photo_status_bar_template: template(
+                string("PhotoStatusBarTemplate", ""),
+                osd_template::DEFAULT_PHOTO_STATUS_BAR,
+            ),
+            video_status_bar_template: template(
+                string("VideoStatusBarTemplate", ""),
+                osd_template::DEFAULT_VIDEO_STATUS_BAR,
+            ),
+            audio_status_bar_template: template(
+                string("AudioStatusBarTemplate", ""),
+                osd_template::DEFAULT_AUDIO_STATUS_BAR,
+            ),
             deinterlace: Deinterlace::from_ini(&string("Deinterlace", "")),
             mpv_config: string("MpvConfig", "").trim().to_string(),
         }
     }
 
     /// The settings as INI key / value pairs.
-    fn entries(&self) -> [(PCWSTR, String); 40] {
+    fn entries(&self) -> [(PCWSTR, String); 46] {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
         [
             (w!("Language"), self.language.to_ini().to_string()),
@@ -660,6 +688,30 @@ impl ViewerConfig {
             (
                 w!("VideoOSDTemplate"),
                 template_to_ini(&self.video_osd, osd_template::DEFAULT_VIDEO),
+            ),
+            (w!("PhotoStatusBar"), flag(self.photo_status_bar)),
+            (w!("VideoStatusBar"), flag(self.video_status_bar)),
+            (w!("AudioStatusBar"), flag(self.audio_status_bar)),
+            (
+                w!("PhotoStatusBarTemplate"),
+                template_to_ini(
+                    &self.photo_status_bar_template,
+                    osd_template::DEFAULT_PHOTO_STATUS_BAR,
+                ),
+            ),
+            (
+                w!("VideoStatusBarTemplate"),
+                template_to_ini(
+                    &self.video_status_bar_template,
+                    osd_template::DEFAULT_VIDEO_STATUS_BAR,
+                ),
+            ),
+            (
+                w!("AudioStatusBarTemplate"),
+                template_to_ini(
+                    &self.audio_status_bar_template,
+                    osd_template::DEFAULT_AUDIO_STATUS_BAR,
+                ),
             ),
             (w!("Deinterlace"), self.deinterlace.as_mpv().to_string()),
             (w!("MpvConfig"), self.mpv_config.clone()),
@@ -1084,5 +1136,127 @@ mod tests {
         let section = Section::read(&HSTRING::from(path.as_os_str()));
         let _ = std::fs::remove_file(&path);
         assert_eq!(section.string("MpvConfig", "fallback"), "");
+    }
+
+    #[test]
+    fn photo_status_bar_defaults_and_round_trips() {
+        let default = ViewerConfig::default();
+        assert!(default.photo_status_bar);
+        assert!(default.video_status_bar);
+        assert!(default.audio_status_bar);
+        assert_eq!(
+            default.photo_status_bar_template,
+            osd_template::DEFAULT_PHOTO_STATUS_BAR
+        );
+        assert_eq!(
+            default.video_status_bar_template,
+            osd_template::DEFAULT_VIDEO_STATUS_BAR
+        );
+        assert_eq!(
+            default.audio_status_bar_template,
+            osd_template::DEFAULT_AUDIO_STATUS_BAR
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "mediares_photo_status_bar_{}.ini",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let updated = ViewerConfig {
+            photo_status_bar: false,
+            video_status_bar: false,
+            audio_status_bar: false,
+            photo_status_bar_template: "{name} | {size}".into(),
+            video_status_bar_template: "{name} | {codec}".into(),
+            audio_status_bar_template: "{artist} | {title}".into(),
+            ..default.clone()
+        };
+        assert!(updated.save_to(&default, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(section.int("PhotoStatusBar", 1), 0);
+        assert_eq!(section.int("VideoStatusBar", 1), 0);
+        assert_eq!(section.int("AudioStatusBar", 1), 0);
+        assert_eq!(
+            template(
+                section.string("PhotoStatusBarTemplate", ""),
+                osd_template::DEFAULT_PHOTO_STATUS_BAR
+            ),
+            "{name} | {size}"
+        );
+        assert_eq!(
+            template(
+                section.string("VideoStatusBarTemplate", ""),
+                osd_template::DEFAULT_VIDEO_STATUS_BAR
+            ),
+            "{name} | {codec}"
+        );
+        assert_eq!(
+            template(
+                section.string("AudioStatusBarTemplate", ""),
+                osd_template::DEFAULT_AUDIO_STATUS_BAR
+            ),
+            "{artist} | {title}"
+        );
+
+        // Intentionally blank templates stay distinct from defaults.
+        let blank = ViewerConfig {
+            photo_status_bar_template: String::new(),
+            video_status_bar_template: String::new(),
+            audio_status_bar_template: String::new(),
+            ..updated.clone()
+        };
+        assert!(blank.save_to(&updated, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        assert_eq!(
+            template(
+                section.string("PhotoStatusBarTemplate", ""),
+                osd_template::DEFAULT_PHOTO_STATUS_BAR
+            ),
+            ""
+        );
+        assert_eq!(
+            template(
+                section.string("VideoStatusBarTemplate", ""),
+                osd_template::DEFAULT_VIDEO_STATUS_BAR
+            ),
+            ""
+        );
+        assert_eq!(
+            template(
+                section.string("AudioStatusBarTemplate", ""),
+                osd_template::DEFAULT_AUDIO_STATUS_BAR
+            ),
+            ""
+        );
+
+        // Restoring defaults clears templates back to empty (default-on-load).
+        assert!(default.save_to(&blank, &path));
+        let section = Section::read(&HSTRING::from(path.as_os_str()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(section.int("PhotoStatusBar", 0), 1);
+        assert_eq!(section.int("VideoStatusBar", 0), 1);
+        assert_eq!(section.int("AudioStatusBar", 0), 1);
+        assert_eq!(
+            template(
+                section.string("PhotoStatusBarTemplate", ""),
+                osd_template::DEFAULT_PHOTO_STATUS_BAR
+            ),
+            osd_template::DEFAULT_PHOTO_STATUS_BAR
+        );
+        assert_eq!(
+            template(
+                section.string("VideoStatusBarTemplate", ""),
+                osd_template::DEFAULT_VIDEO_STATUS_BAR
+            ),
+            osd_template::DEFAULT_VIDEO_STATUS_BAR
+        );
+        assert_eq!(
+            template(
+                section.string("AudioStatusBarTemplate", ""),
+                osd_template::DEFAULT_AUDIO_STATUS_BAR
+            ),
+            osd_template::DEFAULT_AUDIO_STATUS_BAR
+        );
     }
 }

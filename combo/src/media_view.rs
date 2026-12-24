@@ -84,6 +84,10 @@ pub struct MediaView {
     file_name: String,
     /// Fullscreen: the bar lives in this overlay window and the content takes the whole viewer.
     bar_host: Option<HWND>,
+    /// Whether the status bar is enabled below the transport bar (hidden in full screen).
+    status_bar_enabled: bool,
+    /// Whether the status bar template uses live fields that update on progress ticks.
+    status_bar_live: bool,
     /// Last arrow-key step (key auto-repeat is thinned out).
     last_seek_step: Option<Instant>,
     /// The frame under the cursor on the timeline (video only), made on first hover.
@@ -119,6 +123,12 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+pub struct StatusBarPaint<'a> {
+    pub text: &'a str,
+    pub dark_mode: bool,
+    pub font: &'a mut Option<(i32, Font)>,
+}
+
 /// The viewer configuration a file open needs, bundled so `open` stays under the lint's limit.
 pub struct OpenOptions {
     pub resume: bool,
@@ -129,6 +139,10 @@ pub struct OpenOptions {
     pub defer_initial_video: bool,
     pub deinterlace: crate::config::Deinterlace,
     pub mpv_config: String,
+    pub video_status_bar: bool,
+    pub audio_status_bar: bool,
+    pub video_status_bar_live: bool,
+    pub audio_status_bar_live: bool,
 }
 
 impl Drop for MediaView {
@@ -141,19 +155,19 @@ impl Drop for MediaView {
 }
 
 impl MediaView {
-    unsafe fn initial_content_area(viewer: HWND) -> RECT {
+    unsafe fn initial_content_area(viewer: HWND, status_bar: bool) -> RECT {
         let mut rc = RECT::default();
         let _ = GetClientRect(viewer, &mut rc);
-        let bar_top = transport_bar::layout(
-            rc.right,
-            rc.bottom,
-            gdi::dpi_scale(viewer),
-            false,
-            false,
-            false,
-        )
-        .bar
-        .top;
+        let scale = gdi::dpi_scale(viewer);
+        let status_h = if status_bar {
+            crate::status_bar::media_height_px(scale, rc.bottom)
+        } else {
+            0
+        };
+        let bar_top =
+            transport_bar::layout(rc.right, rc.bottom - status_h, scale, false, false, false)
+                .bar
+                .top;
         RECT {
             left: 0,
             top: 0,
@@ -199,6 +213,13 @@ impl MediaView {
                 view.seek_preview = None;
                 view.contact_sheet = None;
                 view.seek_preview_enabled = options.seek_preview;
+                let (sb_enabled, sb_live) = if kind == MediaType::Video {
+                    (options.video_status_bar, options.video_status_bar_live)
+                } else {
+                    (options.audio_status_bar, options.audio_status_bar_live)
+                };
+                view.status_bar_enabled = !floating_bar && sb_enabled;
+                view.status_bar_live = sb_live;
                 view.ab_loop = (None, None);
                 view.file_name = file_name(path);
                 if let Content::Audio(a) = &mut view.content {
@@ -212,9 +233,15 @@ impl MediaView {
             // Stop the old player before starting the new one.
             drop(view);
         }
+        let (sb_enabled, sb_live) = if kind == MediaType::Video {
+            (options.video_status_bar, options.video_status_bar_live)
+        } else {
+            (options.audio_status_bar, options.audio_status_bar_live)
+        };
+        let initial_status_bar = !options.defer_initial_video && sb_enabled;
         let content = match kind {
             MediaType::Video => {
-                let area = Self::initial_content_area(viewer);
+                let area = Self::initial_content_area(viewer, initial_status_bar);
                 let video = VideoView::new(viewer, path, area, &options)?;
                 Content::Video(Box::new(video))
             }
@@ -232,6 +259,8 @@ impl MediaView {
             status: None,
             file_name: file_name(path),
             bar_host: None,
+            status_bar_enabled: initial_status_bar,
+            status_bar_live: sb_live,
             playlist_width: 0,
             last_seek_step: None,
             seek_preview: None,
@@ -329,6 +358,22 @@ impl MediaView {
         }
     }
 
+    pub unsafe fn set_status_bar(&mut self, enabled: bool, live: bool) {
+        self.status_bar_live = live;
+        if self.status_bar_enabled != enabled {
+            self.status_bar_enabled = enabled;
+            self.layout();
+        }
+    }
+
+    fn status_bar_height(&self, client_h: i32) -> i32 {
+        if self.bar_host.is_some() || !self.status_bar_enabled {
+            0
+        } else {
+            crate::status_bar::media_height_px(self.dpi_scale(), client_h)
+        }
+    }
+
     fn audio_track_badge(&self) -> Option<String> {
         match &self.content {
             Content::Video(v) => AudioTrack::badge_label(v.audio_tracks()),
@@ -347,9 +392,14 @@ impl MediaView {
     unsafe fn bar_layout(&self) -> Layout {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.bar_host.unwrap_or(self.viewer), &mut rc);
+        let bottom = if self.bar_host.is_none() {
+            rc.bottom - self.status_bar_height(rc.bottom)
+        } else {
+            rc.bottom
+        };
         transport_bar::layout(
             rc.right,
-            rc.bottom,
+            bottom,
             self.dpi_scale(),
             self.skip,
             self.audio_track_badge().is_some(),
@@ -385,7 +435,7 @@ impl MediaView {
     }
 
     pub(crate) fn playlist_bottom(&self, height: i32) -> i32 {
-        height - transport_bar::height(self.dpi_scale())
+        height - transport_bar::height(self.dpi_scale()) - self.status_bar_height(height)
     }
 
     pub(crate) unsafe fn set_playlist_width(&mut self, width: i32) {
@@ -408,7 +458,14 @@ impl MediaView {
                 let _ = InvalidateRect(Some(host), None, false);
             }
             None => {
-                let _ = InvalidateRect(Some(self.viewer), Some(&self.bar_layout().bar), false);
+                let mut bar = self.bar_layout().bar;
+                if self.status_bar_live && self.status_bar_enabled {
+                    let mut rc = RECT::default();
+                    if GetClientRect(self.viewer, &mut rc).is_ok() {
+                        bar.bottom = rc.bottom;
+                    }
+                }
+                let _ = InvalidateRect(Some(self.viewer), Some(&bar), false);
             }
         }
     }
@@ -422,10 +479,19 @@ impl MediaView {
 
     /// Paints the part of the client area in `dirty` (a video surface is clipped out by the viewer);
     /// `smooth`: enlarge album art and the loupe's frame with bicubic filtering.
-    pub unsafe fn paint(&mut self, hdc: HDC, width: i32, height: i32, dirty: RECT, config: &crate::config::ViewerConfig) {
+    pub unsafe fn paint(
+        &mut self,
+        hdc: HDC,
+        width: i32,
+        height: i32,
+        dirty: RECT,
+        config: &crate::config::ViewerConfig,
+        status_bar: Option<StatusBarPaint<'_>>,
+    ) {
         let smooth = config.smooth_zoom;
         let scale = self.dpi_scale();
         let area = self.content_area();
+        let status_h = self.status_bar_height(height);
         // Progress updates repaint only the bar: the cover isn't redrawn then (clipped out).
         gdi::with_buffer(hdc, width, height, dirty, |dc| unsafe {
             match &mut self.content {
@@ -438,7 +504,25 @@ impl MediaView {
                 Content::Audio(a) => a.paint(dc, area, scale, smooth, config.audio_cover_placeholder),
             }
             if self.bar_host.is_none() {
-                self.paint_bar(dc, width, height, scale);
+                self.paint_bar(dc, width, height - status_h, scale);
+            }
+            if status_h > 0 {
+                if let Some(sb) = status_bar {
+                    let bar_rect = RECT {
+                        left: 0,
+                        top: height - status_h,
+                        right: width,
+                        bottom: height,
+                    };
+                    crate::status_bar::draw_with_font(
+                        dc,
+                        self.viewer,
+                        sb.dark_mode,
+                        sb.font,
+                        bar_rect,
+                        sb.text,
+                    );
+                }
             }
         });
     }

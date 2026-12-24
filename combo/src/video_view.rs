@@ -1061,6 +1061,27 @@ impl VideoView {
         get_video_tags(&self.path)
     }
 
+    pub fn decoding_mode(&self) -> Option<String> {
+        match &self.player {
+            Player::Mpv(player) => player.decoding_mode(),
+            Player::Mf(_) => None,
+        }
+    }
+
+    pub fn live_video_bitrate_kbps(&self) -> Option<u32> {
+        match &self.player {
+            Player::Mpv(player) => player.live_video_bitrate_kbps(),
+            Player::Mf(_) => None,
+        }
+    }
+
+    pub fn live_audio_bitrate_kbps(&self) -> Option<u32> {
+        match &self.player {
+            Player::Mpv(player) => player.live_audio_bitrate_kbps(),
+            Player::Mf(_) => None,
+        }
+    }
+
     /// Shows (`Some`) or hides the OSD.
     pub unsafe fn set_osd(&mut self, style: Option<OsdStyle>, text: OsdText) {
         let new = style.map(|style| {

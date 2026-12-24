@@ -253,10 +253,12 @@ impl Panel {
         let mut area = RECT::default();
         let _ = GetClientRect(state.hwnd, &mut area);
         let dpi = (gdi::dpi_scale(state.hwnd) * 96.0).round() as i32;
-        let panel = &mut state.folder_playlist;
         if let Some(media) = &state.media {
             area.bottom = media.playlist_bottom(area.bottom);
+        } else {
+            area.bottom -= crate::status_bar::height(state, area.bottom - area.top);
         }
+        let panel = &mut state.folder_playlist;
         let before = panel.width;
         if let Some(group) = group.filter(|_| area.right >= 280 * dpi / 96 && area.bottom > 0) {
             let layout = Layout {
