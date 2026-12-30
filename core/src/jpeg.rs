@@ -263,6 +263,99 @@ pub fn exif_range(jpeg: &[u8]) -> Option<std::ops::Range<usize>> {
     }
 }
 
+/// Maps zigzag scan index `0..64` to natural 8x8 row-major index.
+const ZIGZAG: [usize; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Standard JPEG Annex K luminance quantization table (row-major).
+const STD_LUMA: [u16; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99,
+];
+
+/// Collects JPEG DQT (`0xFFDB`) quantization tables and estimates the IJG quality factor (1..=100).
+#[derive(Default)]
+pub struct DqtCollector {
+    luma: Option<([u16; 64], bool)>,
+    first: Option<([u16; 64], bool)>,
+}
+
+impl DqtCollector {
+    pub fn push_segment(&mut self, payload: &[u8]) {
+        let mut offset = 0;
+        while offset < payload.len() {
+            let pq_tq = payload[offset];
+            let pq = pq_tq >> 4;
+            let tq = pq_tq & 0x0F;
+            offset += 1;
+            if pq > 1 || tq > 3 {
+                break;
+            }
+            let is_16bit = pq == 1;
+            let entry_size = if is_16bit { 2 } else { 1 };
+            let Some(bytes) = payload.get(offset..offset + 64 * entry_size) else {
+                break;
+            };
+            let mut table = [0u16; 64];
+            if is_16bit {
+                for (dst, chunk) in table.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *dst = u16::from_be_bytes([chunk[0], chunk[1]]);
+                }
+            } else {
+                for (dst, &b) in table.iter_mut().zip(bytes) {
+                    *dst = u16::from(b);
+                }
+            }
+            offset += 64 * entry_size;
+            if tq == 0 && self.luma.is_none() {
+                self.luma = Some((table, is_16bit));
+            }
+            if self.first.is_none() {
+                self.first = Some((table, is_16bit));
+            }
+        }
+    }
+
+    pub fn estimate_quality(&self) -> Option<u32> {
+        let (table, is_16bit) = self.luma.or(self.first)?;
+        if table.iter().all(|&v| v <= 1) {
+            return Some(100);
+        }
+        let max_val = if is_16bit { 65535u32 } else { 255u32 };
+        let mut best_q = 100u32;
+        let mut best_dist = u64::MAX;
+        for q in 1u32..=100 {
+            let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+            let dist: u64 = (0..64)
+                .map(|k| {
+                    let expected =
+                        ((u32::from(STD_LUMA[ZIGZAG[k]]) * scale + 50) / 100).clamp(1, max_val);
+                    i64::from(table[k]).abs_diff(i64::from(expected))
+                })
+                .sum();
+            if dist < best_dist || (dist == best_dist && q > best_q) {
+                best_dist = dist;
+                best_q = q;
+            }
+        }
+        Some(best_q)
+    }
+}
+
 /// Reads the marker at `i` (skipping fill bytes); returns the marker code and the index after it.
 fn read_marker(data: &[u8], mut i: usize) -> Option<(u8, usize)> {
     if *data.get(i)? != 0xFF {
@@ -373,5 +466,86 @@ mod tests {
         expected.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x04, 0xCC, 0xDD]);
         expected.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x12, 0x34, 0xFF, 0xD9]);
         assert_eq!(out, expected);
+    }
+
+    fn collect_dqt(jpeg: &[u8]) -> DqtCollector {
+        let mut dqt = DqtCollector::default();
+        let mut i = 2;
+        while let Some((marker, next)) = read_marker(jpeg, i) {
+            if matches!(marker, 0xDA | 0xD9) {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD7) {
+                i = next;
+                continue;
+            }
+            let Some(end) = skip_segment(jpeg, next) else {
+                break;
+            };
+            if marker == 0xDB {
+                dqt.push_segment(&jpeg[next + 2..end]);
+            }
+            i = end;
+        }
+        dqt
+    }
+
+    fn ijg_table(q: u32, is_16bit: bool) -> [u16; 64] {
+        let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+        let max_val = if is_16bit { 65535u32 } else { 255u32 };
+        let mut out = [0u16; 64];
+        for k in 0..64 {
+            out[k] = ((u32::from(STD_LUMA[ZIGZAG[k]]) * scale + 50) / 100).clamp(1, max_val) as u16;
+        }
+        out
+    }
+
+    #[test]
+    fn dqt_estimates_ijg_quality_from_encoded_jpegs() {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+
+        let pixels = vec![128u8; 8 * 8 * 3];
+        for q in [10u8, 25, 50, 75, 85, 92, 95, 100] {
+            let mut buf = Vec::new();
+            let enc = JpegEncoder::new_with_quality(&mut buf, q);
+            enc.write_image(&pixels, 8, 8, ExtendedColorType::Rgb8)
+                .unwrap();
+            assert_eq!(
+                collect_dqt(&buf).estimate_quality(),
+                Some(u32::from(q)),
+                "quality {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn dqt_handles_multi_table_16bit_and_invalid_segments() {
+        // Multi-table segment: table 1 (fake q=10) followed by table 0 (q=85) -> prefers tq=0.
+        let mut multi = Vec::with_capacity(2 * 65);
+        multi.push(0x01); // 8-bit, tq=1
+        multi.extend(ijg_table(10, false).into_iter().map(|v| v as u8));
+        multi.push(0x00); // 8-bit, tq=0
+        multi.extend(ijg_table(85, false).into_iter().map(|v| v as u8));
+        let mut dqt = DqtCollector::default();
+        dqt.push_segment(&multi);
+        assert_eq!(dqt.estimate_quality(), Some(85));
+
+        // 16-bit table (tq=2, no tq=0 fallback).
+        let mut seg16 = Vec::with_capacity(1 + 128);
+        seg16.push(0x12); // 16-bit, tq=2
+        for v in ijg_table(20, true) {
+            seg16.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut dqt16 = DqtCollector::default();
+        dqt16.push_segment(&seg16);
+        assert_eq!(dqt16.estimate_quality(), Some(20));
+
+        // Invalid pq/tq and truncated segments return None safely.
+        let mut bad = DqtCollector::default();
+        bad.push_segment(&[0x20, 1, 2, 3]);
+        bad.push_segment(&[0x04, 1, 2, 3]);
+        bad.push_segment(&[0x00; 10]);
+        assert_eq!(bad.estimate_quality(), None);
     }
 }

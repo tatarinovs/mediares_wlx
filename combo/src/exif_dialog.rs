@@ -409,6 +409,9 @@ fn format_details(file_path: &Path, details: &MediaDetails) -> String {
                 if let Some(dpi) = ex.dpi {
                     rows.push((tr("DPI"), dpi.to_string()));
                 }
+                if let Some(q) = ex.jpeg_quality {
+                    rows.push((tr("JPEG quality"), format!("{q}%")));
+                }
                 if let Some(pages) = ex.pages.filter(|&p| p > 1) {
                     rows.push((tr("Pages"), pages.to_string()));
                 }
@@ -877,6 +880,7 @@ mod tests {
                 exif: None,
                 extra: Some(ImageExtraMeta {
                     dpi: Some(300),
+                    jpeg_quality: Some(85),
                     ai_parameters: Some("Steps: 20, Sampler: Euler".into()),
                     is_animated: Some(false),
                     pages: Some(1),
@@ -894,6 +898,7 @@ mod tests {
         );
         assert!(photo.contains("1024 x 1024"));
         assert!(photo.contains("300"));
+        assert!(photo.contains("85%"));
         assert!(photo.contains("Steps: 20, Sampler: Euler"));
 
         let video = format_details(

@@ -17,6 +17,7 @@ const MAX_AI_PARAM_BYTES: usize = 4096;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageExtraMeta {
     pub dpi: Option<u32>,
+    pub jpeg_quality: Option<u32>,
     pub ai_parameters: Option<String>,
     pub is_animated: Option<bool>,
     pub pages: Option<u32>,
@@ -43,18 +44,43 @@ pub fn read_image_extra_meta(path: &Path) -> Option<ImageExtraMeta> {
         let kind = crate::probe::probe_file(path);
         Some(ImageExtraMeta {
             dpi: crate::exif::read_tiff_dpi(&mut file).and_then(valid_dpi),
+            jpeg_quality: None,
             ai_parameters: None,
             is_animated: Some(false),
             pages: Some(crate::image_decode::page_count(path, kind)),
         })
+    } else if head.len() >= 2 && &head[..2] == b"BM" {
+        Some(ImageExtraMeta {
+            dpi: read_bmp_dpi(&mut file),
+            jpeg_quality: None,
+            ai_parameters: None,
+            is_animated: Some(false),
+            pages: Some(1),
+        })
     } else {
         Some(ImageExtraMeta {
             dpi: None,
+            jpeg_quality: None,
             ai_parameters: None,
             is_animated: Some(crate::image_decode::is_animated_image(path)),
             pages: Some(1),
         })
     }
+}
+
+fn read_bmp_dpi(file: &mut File) -> Option<u32> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut hdr = [0u8; 54];
+    file.read_exact(&mut hdr).ok()?;
+    let dib_size = u32::from_le_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]);
+    if dib_size < 40 {
+        return None;
+    }
+    let x_ppm = i32::from_le_bytes([hdr[38], hdr[39], hdr[40], hdr[41]]);
+    if x_ppm <= 0 {
+        return None;
+    }
+    valid_dpi(((x_ppm as f64) * 0.0254).round() as u32)
 }
 
 fn valid_dpi(v: u32) -> Option<u32> {
@@ -209,6 +235,7 @@ fn read_png_extra(file: &mut File) -> Option<ImageExtraMeta> {
 
     Some(ImageExtraMeta {
         dpi,
+        jpeg_quality: None,
         ai_parameters,
         is_animated: Some(is_animated),
         pages: None,
@@ -275,6 +302,7 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
     let mut r = BufReader::new(file);
     let mut jfif_dpi = None;
     let mut exif_dpi = None;
+    let mut dqt = crate::jpeg::DqtCollector::default();
     let mut user_comment = None;
     let mut com_text = None;
     let mut credentials = c2pa::JpegManifest::default();
@@ -310,7 +338,7 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
             break;
         }
         let payload_len = seg_len - 2;
-        let wants = matches!(marker, 0xE0 | 0xE1 | 0xEB | 0xFE);
+        let wants = matches!(marker, 0xDB | 0xE0 | 0xE1 | 0xEB | 0xFE);
         if !wants || payload_len > MAX_CHUNK_BYTES || scanned + payload_len > MAX_SCAN_BYTES {
             if r.seek_relative(payload_len as i64).is_err() {
                 break;
@@ -323,7 +351,9 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
             break;
         }
 
-        if marker == 0xEB {
+        if marker == 0xDB {
+            dqt.push_segment(&payload);
+        } else if marker == 0xEB {
             credentials.push(&payload);
         } else if marker == 0xE0
             && payload.len() >= 14
@@ -353,6 +383,7 @@ fn read_jpeg_extra(file: &mut File) -> Option<ImageExtraMeta> {
 
     Some(ImageExtraMeta {
         dpi: exif_dpi.or(jfif_dpi),
+        jpeg_quality: dqt.estimate_quality(),
         ai_parameters: user_comment
             .or(com_text)
             .or_else(|| credentials.ai_source()),
@@ -652,6 +683,47 @@ mod tests {
         let meta = read_image_extra_meta(&path).unwrap();
         assert_eq!(meta.dpi, Some(300));
         assert_eq!(meta.ai_parameters.as_deref(), Some("Steps: 30"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_jpeg_quality_png_none_and_bmp_dpi() {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+
+        let dir = std::env::temp_dir().join(format!("mediares_extra_q_bmp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jpg_path = dir.join("q85.jpg");
+        let pixels = vec![100u8; 8 * 8 * 3];
+        let mut buf = Vec::new();
+        JpegEncoder::new_with_quality(&mut buf, 85)
+            .write_image(&pixels, 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&jpg_path, &buf).unwrap();
+        assert_eq!(read_image_extra_meta(&jpg_path).unwrap().jpeg_quality, Some(85));
+
+        let png_path = dir.join("plain.png");
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        std::fs::write(&png_path, &png).unwrap();
+        assert_eq!(read_image_extra_meta(&png_path).unwrap().jpeg_quality, None);
+
+        let make_bmp = |x_ppm: i32| {
+            let mut hdr = [0u8; 54];
+            hdr[..2].copy_from_slice(b"BM");
+            hdr[14..18].copy_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+            hdr[38..42].copy_from_slice(&x_ppm.to_le_bytes());
+            hdr
+        };
+        let bmp300 = dir.join("300.bmp");
+        std::fs::write(&bmp300, make_bmp(11811)).unwrap();
+        assert_eq!(read_image_extra_meta(&bmp300).unwrap().dpi, Some(300));
+
+        let bmp0 = dir.join("0.bmp");
+        std::fs::write(&bmp0, make_bmp(0)).unwrap();
+        assert_eq!(read_image_extra_meta(&bmp0).unwrap().dpi, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

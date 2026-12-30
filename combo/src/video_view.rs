@@ -596,6 +596,10 @@ impl VideoView {
         let (surface, player, info, write_sharing) =
             Self::create_player(viewer, path, area, false, &options.mpv_config)?;
         transport_bar::restore_audio_level(&*player);
+        let rate = crate::config::load_video_speed();
+        if (rate - 1.0).abs() > f64::EPSILON {
+            player.set_rate(rate);
+        }
         if let Player::Mpv(mpv) = &player {
             mpv.set_deinterlace(options.deinterlace);
         }
@@ -621,7 +625,7 @@ impl VideoView {
             subtitle_button: None,
             error: None,
             osd: None,
-            rate: 1.0,
+            rate,
             resume: options.resume,
             resume_threshold: options.resume_threshold,
             resume_pending: options.resume,
@@ -725,11 +729,17 @@ impl VideoView {
         self.resumed_to.take()
     }
 
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
     /// One step slower / faster through [`RATES`], or back to normal (`None`). Returns the speed.
     pub unsafe fn change_rate(&mut self, faster: Option<bool>) -> f64 {
         self.end_frame_step();
         self.rate = step_rate(self.rate, faster);
         self.player.set_rate(self.rate);
+        crate::config::save_video_speed(self.rate);
+        self.push_osd();
         self.rate
     }
 
@@ -1006,6 +1016,7 @@ impl VideoView {
                 let text = osd.template.render(|key| match key {
                     "time" => Some(position.clone()),
                     "duration" => Some(duration.clone()),
+                    "speed" => Some(crate::osd_template::format_speed(self.rate)),
                     "hwdec" => match &self.player {
                         Player::Mpv(player) => player.decoding_mode(),
                         Player::Mf(_) => None,

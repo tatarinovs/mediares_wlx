@@ -365,6 +365,7 @@ fn media_status_bar_text(state: &ViewerState) -> String {
                             "fps" => osd_template::format_fps(v.info.frame_rate),
                             "time" => pos.clone(),
                             "duration" => dur.clone(),
+                            "speed" => osd_template::format_speed(v.rate()),
                             "hwdec" => v.decoding_mode().unwrap_or_default(),
                             _ => return None,
                         })
@@ -392,6 +393,7 @@ fn media_status_bar_text(state: &ViewerState) -> String {
                     .or_else(|| match key {
                         "time" => Some(pos.clone()),
                         "duration" => Some(dur.clone()),
+                        "speed" => Some(osd_template::format_speed(a.rate())),
                         _ => None,
                     })
             })

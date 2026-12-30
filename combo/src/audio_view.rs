@@ -62,21 +62,27 @@ enum Backend {
 
 impl Backend {
     /// The pure-Rust player first, then libmpv or Media Foundation for what it can't decode.
-    unsafe fn create(viewer: HWND, path: &Path) -> Option<Self> {
+    unsafe fn create(viewer: HWND, path: &Path, rate: f64) -> Option<Self> {
         if let Some(mut player) = AudioPlayer::new() {
             transport_bar::restore_audio_level(&player);
+            if (rate - 1.0).abs() > f64::EPSILON {
+                player.set_rate(rate);
+            }
             if player.open(path) {
                 return Some(Backend::Native(player));
             }
         }
-        Self::fallback(viewer, path)
+        Self::fallback(viewer, path, rate)
     }
 
     /// libmpv, else Media Foundation: for what the pure-Rust player can't decode.
-    unsafe fn fallback(viewer: HWND, path: &Path) -> Option<Self> {
+    unsafe fn fallback(viewer: HWND, path: &Path, rate: f64) -> Option<Self> {
         if playback_mpv::available() {
             let player = MpvPlayer::new_audio(viewer)?;
             transport_bar::restore_audio_level(&player);
+            if (rate - 1.0).abs() > f64::EPSILON {
+                player.set_rate(rate);
+            }
             return player.open(path).then_some(Backend::Mpv(player));
         }
         // Validate the current source; a disk-cache hit can outlive access or codec changes.
@@ -84,6 +90,9 @@ impl Backend {
         let surface = Surface::new(viewer, false)?;
         let player = VideoPlayer::new(surface.0, viewer, false).ok()?;
         transport_bar::restore_audio_level(&player);
+        if (rate - 1.0).abs() > f64::EPSILON {
+            player.set_rate(rate);
+        }
         player.open(path, false).ok()?;
         Some(Backend::Engine {
             player,
@@ -192,7 +201,8 @@ impl AudioView {
         path: &Path,
         options: &crate::media_view::OpenOptions,
     ) -> Option<Self> {
-        let backend = Backend::create(viewer, path)?;
+        let rate = crate::config::load_audio_speed();
+        let backend = Backend::create(viewer, path, rate)?;
         let loaded = matches!(backend, Backend::Native(_));
         SetTimer(Some(viewer), PROGRESS_TIMER_ID, PROGRESS_INTERVAL_MS, None);
         let mut view = Self {
@@ -211,7 +221,7 @@ impl AudioView {
             end_reported: false,
             fonts: None,
             replay_gain: options.replay_gain,
-            rate: 1.0,
+            rate,
             resume: options.resume,
             resume_threshold: options.resume_threshold,
             resume_pending: options.resume,
@@ -249,17 +259,15 @@ impl AudioView {
         });
         if let Backend::Native(player) = &mut self.backend {
             if !player.open(path) {
-                let Some(backend) = Backend::fallback(self.viewer, path) else {
+                let Some(backend) = Backend::fallback(self.viewer, path, self.rate) else {
                     return false;
                 };
-                backend.set_rate(self.rate);
                 self.backend = backend;
             }
         } else {
-            let Some(backend) = Backend::create(self.viewer, path) else {
+            let Some(backend) = Backend::create(self.viewer, path, self.rate) else {
                 return false;
             };
-            backend.set_rate(self.rate);
             self.backend = backend;
         }
         if let Some((old_path, pos, dur, threshold)) = prev {
@@ -355,10 +363,15 @@ impl AudioView {
         }
     }
 
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
     /// One step slower / faster through the shared speed steps, or back to normal (`None`).
     pub unsafe fn change_rate(&mut self, faster: Option<bool>) -> f64 {
         self.rate = crate::video_view::step_rate(self.rate, faster);
         self.backend.set_rate(self.rate);
+        crate::config::save_audio_speed(self.rate);
         self.rate
     }
 

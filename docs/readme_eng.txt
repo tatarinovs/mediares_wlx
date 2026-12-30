@@ -402,7 +402,8 @@ Photos:
   Image_Pages                    Number of pages / frames (multipage TIFF or animation)
   Image_Sharpness                Shot sharpness (Laplacian variance): sorting by it finds
                                  blurred and out-of-focus shots of one session (delayed)
-  Image_DPI                      Print resolution, DPI (from EXIF, JFIF, or PNG pHYs)
+  Image_DPI                      Print resolution, DPI (from EXIF, JFIF, PNG pHYs, or BMP)
+  Image_JPEG_Quality             Estimated JPEG compression quality (1-100) from DQT quantization tables
   Image_AI_Parameters            AI generation parameters (PNG text or JPEG UserComment/COM).
                                  Otherwise shows the AI source declared by embedded C2PA (signature not checked).
   Photo_Make, Photo_Model        Camera make and model

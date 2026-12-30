@@ -967,6 +967,24 @@ impl MediaView {
         }
     }
 
+    unsafe fn invalidate_status_bar(&self) {
+        if self.bar_host.is_none() && self.status_bar_enabled {
+            let mut rc = RECT::default();
+            if GetClientRect(self.viewer, &mut rc).is_ok() {
+                let h = self.status_bar_height(rc.bottom);
+                if h > 0 {
+                    let bar = RECT {
+                        left: 0,
+                        top: rc.bottom - h,
+                        right: rc.right,
+                        bottom: rc.bottom,
+                    };
+                    let _ = InvalidateRect(Some(self.viewer), Some(&bar), false);
+                }
+            }
+        }
+    }
+
     /// Playback speed one step slower / faster, or normal (`None`); the bar shows the new speed.
     pub unsafe fn change_rate(&mut self, faster: Option<bool>) {
         let rate = match &mut self.content {
@@ -978,6 +996,7 @@ impl MediaView {
             tr("Speed"),
             i18n::decimal(rate.to_string())
         ));
+        self.invalidate_status_bar();
     }
 
     pub unsafe fn frame_step(&mut self, forward: bool) {

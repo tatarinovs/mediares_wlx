@@ -17,10 +17,10 @@ pub const DEFAULT_PHOTO_STATUS_BAR: &str =
     "<{width} × {height}< × {bpp} BPP> ><({mp} MP)> | {size} | <{zoom}%> | <{page_of}> | <{index} / {count}> | <{date} / {time}> | <{preview}>";
 /// Video status bar default template (`|` separates sections; `||` is a literal `|`).
 pub const DEFAULT_VIDEO_STATUS_BAR: &str =
-    "<{width} × {height}>< {fps} fps> | <{codec}>< {audio_codec}> | <{bitrate} kbps> | {size} | <{index} / {count}>";
+    "<{width} × {height}>< {fps} fps> | <{codec}>< {audio_codec}> | <{bitrate} kbps> | {size} | <{speed}> | <{index} / {count}>";
 /// Audio status bar default template (`|` separates sections; `||` is a literal `|`).
 pub const DEFAULT_AUDIO_STATUS_BAR: &str =
-    "<{codec}>< {bitrate} kbps>< {sample_rate} Hz>< {bit_depth}-bit>< {channels}> | {size} | <{index} / {count}>";
+    "<{codec}>< {bitrate} kbps>< {sample_rate} Hz>< {bit_depth}-bit>< {channels}> | {size} | <{speed}> | <{index} / {count}>";
 /// Video OSD as it was before templates.
 pub const DEFAULT_VIDEO: &str =
     "{name} ( {width} x {height} , {size} )< [ {index} / {count} ]>   {time} / {duration}";
@@ -65,7 +65,9 @@ pub const PHOTO_FIELDS: FieldGroups = &[
             f("height", n("Height")),
             f("mp", n("Megapixels")),
             f("bpp", n("Bits per pixel")),
+            f("dpi", n("DPI")),
             f("compression", n("Compression")),
+            f("jpeg_quality", n("JPEG quality, %")),
             f("zoom", n("Zoom, %")),
             f("preview", n("\"RAW preview\" for an embedded preview")),
             f("page_of", n("\"page 2 / 5\" in a multi-page file")),
@@ -102,6 +104,7 @@ pub const VIDEO_FIELDS: FieldGroups = &[
         &[
             f("time", n("Current position")),
             f("duration", n("Duration")),
+            f("speed", n("Playback speed (when not 1×)")),
         ],
     ),
     (
@@ -140,6 +143,7 @@ pub const AUDIO_FIELDS: FieldGroups = &[
         &[
             f("time", n("Current position")),
             f("duration", n("Duration")),
+            f("speed", n("Playback speed (when not 1×)")),
         ],
     ),
     (
@@ -406,6 +410,15 @@ pub fn format_fps(fps: f64) -> String {
         trim_float(fps, 2)
     } else {
         String::new()
+    }
+}
+
+/// Playback speed ("1,5×", "0,75×"), empty at normal 1× speed.
+pub fn format_speed(rate: f64) -> String {
+    if !rate.is_finite() || (rate - 1.0).abs() < 1e-6 {
+        String::new()
+    } else {
+        format!("{}×", crate::i18n::decimal(trim_float(rate, 2)))
     }
 }
 
@@ -778,5 +791,104 @@ mod tests {
         assert!(!render(DEFAULT_VIDEO_STATUS_BAR, all).contains('{'));
         assert!(!render(DEFAULT_AUDIO_STATUS_BAR, all).contains('{'));
         assert!(!render(DEFAULT_VIDEO, all).contains('{'));
+    }
+
+    #[test]
+    fn speed_formatting_and_status_bars() {
+        assert_eq!(format_speed(1.0), "");
+        assert_eq!(format_speed(f64::NAN), "");
+        assert_eq!(
+            format_speed(1.5),
+            format!("{}×", crate::i18n::decimal("1.5".into()))
+        );
+        assert_eq!(
+            format_speed(0.75),
+            format!("{}×", crate::i18n::decimal("0.75".into()))
+        );
+
+        let video_1x = render(DEFAULT_VIDEO_STATUS_BAR, |k| match k {
+            "speed" => Some(format_speed(1.0)),
+            "width" => Some("1920".into()),
+            "height" => Some("1080".into()),
+            "fps" => Some("25".into()),
+            "codec" => Some("HEVC".into()),
+            "audio_codec" => Some("AAC".into()),
+            "bitrate" => Some("5000".into()),
+            "size" => Some("100 MB".into()),
+            "index" => Some("1".into()),
+            "count" => Some("5".into()),
+            _ => None,
+        });
+        assert!(!video_1x.contains("1×"));
+        assert_eq!(
+            crate::status_bar::split_segments(&video_1x),
+            vec!["1920 × 1080 25 fps", "HEVC AAC", "5000 kbps", "100 MB", "1 / 5"]
+        );
+
+        let video_15x = render(DEFAULT_VIDEO_STATUS_BAR, |k| match k {
+            "speed" => Some(format_speed(1.5)),
+            "width" => Some("1920".into()),
+            "height" => Some("1080".into()),
+            "fps" => Some("25".into()),
+            "codec" => Some("HEVC".into()),
+            "audio_codec" => Some("AAC".into()),
+            "bitrate" => Some("5000".into()),
+            "size" => Some("100 MB".into()),
+            "index" => Some("1".into()),
+            "count" => Some("5".into()),
+            _ => None,
+        });
+        let expected_speed = format_speed(1.5);
+        assert_eq!(
+            crate::status_bar::split_segments(&video_15x),
+            vec![
+                "1920 × 1080 25 fps",
+                "HEVC AAC",
+                "5000 kbps",
+                "100 MB",
+                &expected_speed,
+                "1 / 5"
+            ]
+        );
+
+        let audio_1x = render(DEFAULT_AUDIO_STATUS_BAR, |k| match k {
+            "speed" => Some(format_speed(1.0)),
+            "codec" => Some("FLAC".into()),
+            "bitrate" => Some("900".into()),
+            "sample_rate" => Some("44100".into()),
+            "bit_depth" => Some("16".into()),
+            "channels" => Some("stereo".into()),
+            "size" => Some("30 MB".into()),
+            "index" => Some("2".into()),
+            "count" => Some("10".into()),
+            _ => None,
+        });
+        assert!(!audio_1x.contains('×'));
+        assert_eq!(
+            crate::status_bar::split_segments(&audio_1x),
+            vec!["FLAC 900 kbps 44100 Hz 16-bit stereo", "30 MB", "2 / 10"]
+        );
+
+        let audio_15x = render(DEFAULT_AUDIO_STATUS_BAR, |k| match k {
+            "speed" => Some(format_speed(1.5)),
+            "codec" => Some("FLAC".into()),
+            "bitrate" => Some("900".into()),
+            "sample_rate" => Some("44100".into()),
+            "bit_depth" => Some("16".into()),
+            "channels" => Some("stereo".into()),
+            "size" => Some("30 MB".into()),
+            "index" => Some("2".into()),
+            "count" => Some("10".into()),
+            _ => None,
+        });
+        assert_eq!(
+            crate::status_bar::split_segments(&audio_15x),
+            vec![
+                "FLAC 900 kbps 44100 Hz 16-bit stereo",
+                "30 MB",
+                &expected_speed,
+                "2 / 10"
+            ]
+        );
     }
 }

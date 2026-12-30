@@ -921,7 +921,9 @@ fn render_photo_template(
                             | "height"
                             | "mp"
                             | "bpp"
+                            | "dpi"
                             | "compression"
+                            | "jpeg_quality"
                             | "zoom"
                             | "preview"
                     )
@@ -934,6 +936,9 @@ fn render_photo_template(
     let page = |text: String| if paged { text } else { String::new() };
     let pixel = osd_template::uses_any(template, &["bpp", "compression"])
         .then(|| mediares_core::cache::get_pixel_format(&state.file_path))
+        .flatten();
+    let extra = osd_template::uses_any(template, &["dpi", "jpeg_quality"])
+        .then(|| mediares_core::cache::get_image_extra(&state.file_path))
         .flatten();
     osd_template::render(template, |key| {
         file(key)
@@ -955,9 +960,19 @@ fn render_photo_template(
                         .as_ref()
                         .map(|p| p.bits_per_pixel.to_string())
                         .unwrap_or_default(),
+                    "dpi" => extra
+                        .as_ref()
+                        .and_then(|e| e.dpi)
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
                     "compression" => pixel
                         .as_ref()
                         .and_then(|p| p.compression.clone())
+                        .unwrap_or_default(),
+                    "jpeg_quality" => extra
+                        .as_ref()
+                        .and_then(|e| e.jpeg_quality)
+                        .map(|q| q.to_string())
                         .unwrap_or_default(),
                     "zoom" => zoom.map(|z| z.to_string()).unwrap_or_default(),
                     "preview" => {

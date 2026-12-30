@@ -619,7 +619,7 @@ metadata!(crate::video_tags::VideoTags, 6, 5);
 metadata!((u32, u32), 7, 1);
 metadata!(crate::image_decode::PixelFormat, 8, 2);
 metadata!(Vec<crate::wic_decode::TiffPage>, 9, 1);
-metadata!(crate::image_meta::ImageExtraMeta, 14, 5);
+metadata!(crate::image_meta::ImageExtraMeta, 14, 6);
 
 fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -1430,6 +1430,7 @@ impl JsonCodec for crate::image_meta::ImageExtraMeta {
     fn to_json(&self) -> Option<String> {
         let mut w = ObjWriter::new();
         w.u32_opt("dpi", self.dpi);
+        w.u32_opt("jpeg_quality", self.jpeg_quality);
         w.str_opt("ai_parameters", self.ai_parameters.as_deref());
         w.bool_opt("anim", self.is_animated);
         w.u32_opt("pages", self.pages);
@@ -1442,6 +1443,7 @@ impl JsonCodec for crate::image_meta::ImageExtraMeta {
         p.parse_obj(|k, p| {
             match k {
                 "dpi" => v.dpi = p.parse_opt(JsonParser::parse_u32)?,
+                "jpeg_quality" => v.jpeg_quality = p.parse_opt(JsonParser::parse_u32)?,
                 "ai_parameters" => v.ai_parameters = p.parse_opt(JsonParser::parse_str)?,
                 "anim" => v.is_animated = p.parse_opt(JsonParser::parse_bool)?,
                 "pages" => v.pages = p.parse_opt(JsonParser::parse_u32)?,

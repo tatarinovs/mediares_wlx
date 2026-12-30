@@ -129,6 +129,7 @@ fields! {
     ImageHasAlpha, "Image_Has_Alpha", FT_BOOLEAN, "", PixelFormat, StandardImage;
     ImageSharpness, "Image_Sharpness", FT_NUMERIC_32, "", Sharpness, Image;
     ImageDpi, "Image_DPI", FT_NUMERIC_32, "", ImageExtra, Image;
+    ImageJpegQuality, "Image_JPEG_Quality", FT_NUMERIC_32, "", ImageExtra, StandardImage;
     ImageAiParameters, "Image_AI_Parameters", FT_STRINGW, "", ImageExtra, StandardImage;
     ImageIsAnimated, "Image_Is_Animated", FT_BOOLEAN, "", ImageExtra, StandardImage;
     ImagePages, "Image_Pages", FT_NUMERIC_32, "", ImageExtra, Image;
@@ -619,6 +620,7 @@ fn image_extra_value(path: &Path, field: Field) -> Option<Value> {
     let extra = crate::cache::get_image_extra(path)?;
     match field {
         Field::ImageDpi => extra.dpi.map(int),
+        Field::ImageJpegQuality => extra.jpeg_quality.map(int),
         Field::ImageAiParameters => extra.ai_parameters.clone().map(Value::Text),
         Field::ImageIsAnimated => extra.is_animated.map(Value::Bool),
         Field::ImagePages => extra.pages.map(int),

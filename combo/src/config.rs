@@ -21,6 +21,8 @@ const SECTION: PCWSTR = w!("Settings");
 const AUDIO_PLAYLIST: PCWSTR = w!("AudioPlaylist");
 const PHOTO_PLAYLIST: PCWSTR = w!("PhotoPlaylist");
 const VIDEO_PLAYLIST: PCWSTR = w!("VideoPlaylist");
+const AUDIO_SPEED: PCWSTR = w!("AudioSpeed");
+const VIDEO_SPEED: PCWSTR = w!("VideoSpeed");
 
 pub use mediares_core::config::{dll_path, ini_path, set_tc_ini_path, tc_ini_dir};
 
@@ -57,6 +59,37 @@ pub fn save_volume(volume: f64) {
             &HSTRING::from(percent.to_string()),
             &ini,
         );
+    }
+}
+
+pub fn load_audio_speed() -> f64 {
+    load_speed_from(&ini_path(), AUDIO_SPEED)
+}
+
+pub fn save_audio_speed(rate: f64) {
+    save_speed_to(&ini_path(), AUDIO_SPEED, rate);
+}
+
+pub fn load_video_speed() -> f64 {
+    load_speed_from(&ini_path(), VIDEO_SPEED)
+}
+
+pub fn save_video_speed(rate: f64) {
+    save_speed_to(&ini_path(), VIDEO_SPEED, rate);
+}
+
+fn load_speed_from(path: &Path, key: PCWSTR) -> f64 {
+    let ini = HSTRING::from(path.as_os_str());
+    let pct = unsafe { GetPrivateProfileIntW(SECTION, key, 100, &ini) };
+    f64::from(pct.clamp(25, 300)) / 100.0
+}
+
+fn save_speed_to(path: &Path, key: PCWSTR, rate: f64) {
+    let pct = (rate.clamp(0.25, 3.0) * 100.0).round() as i32;
+    prepare_unicode(path);
+    let ini = HSTRING::from(path.as_os_str());
+    unsafe {
+        let _ = WritePrivateProfileStringW(SECTION, key, &HSTRING::from(pct.to_string()), &ini);
     }
 }
 
@@ -1250,5 +1283,31 @@ mod tests {
             ),
             osd_template::DEFAULT_AUDIO_STATUS_BAR
         );
+    }
+
+    #[test]
+    fn playback_speeds_round_trip_independently_and_clamp() {
+        let path =
+            std::env::temp_dir().join(format!("mediares_speeds_{}.ini", std::process::id()));
+        std::fs::write(&path, "[Settings]\r\n").unwrap();
+
+        assert_eq!(load_speed_from(&path, AUDIO_SPEED), 1.0);
+        assert_eq!(load_speed_from(&path, VIDEO_SPEED), 1.0);
+
+        save_speed_to(&path, AUDIO_SPEED, 1.5);
+        save_speed_to(&path, VIDEO_SPEED, 0.75);
+        assert_eq!(load_speed_from(&path, AUDIO_SPEED), 1.5);
+        assert_eq!(load_speed_from(&path, VIDEO_SPEED), 0.75);
+
+        save_speed_to(&path, AUDIO_SPEED, 1.25);
+        assert_eq!(load_speed_from(&path, AUDIO_SPEED), 1.25);
+        assert_eq!(load_speed_from(&path, VIDEO_SPEED), 0.75);
+
+        save_speed_to(&path, AUDIO_SPEED, 10.0);
+        save_speed_to(&path, VIDEO_SPEED, 0.05);
+        assert_eq!(load_speed_from(&path, AUDIO_SPEED), 3.0);
+        assert_eq!(load_speed_from(&path, VIDEO_SPEED), 0.25);
+
+        std::fs::remove_file(path).unwrap();
     }
 }
